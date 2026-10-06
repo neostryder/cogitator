@@ -1,2 +1,4 @@
+pub mod fetch;
 pub mod gateway;
+pub mod installer;
 pub mod manager;

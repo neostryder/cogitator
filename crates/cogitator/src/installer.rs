@@ -1,0 +1,261 @@
+//! Installs pinned engine builds and records downloaded model weights in a lock file.
+
+use crate::fetch::{self, FetchError};
+use cogitator_core::manifest::{EngineSpec, Manifest, ManifestError, Unpack, host_platform};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, thiserror::Error)]
+pub enum InstallError {
+    #[error(transparent)]
+    Fetch(#[from] FetchError),
+    #[error(transparent)]
+    Manifest(#[from] ManifestError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("request failed: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("{0}")]
+    Other(String),
+}
+
+pub type Progress<'a> = &'a (dyn Fn(&str, u64, Option<u64>) + Sync);
+
+#[derive(Debug, Serialize, Deserialize)]
+struct InstalledMarker {
+    engine: String,
+    version: String,
+    variant: String,
+    files: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
+pub struct EngineInstall {
+    pub dir: PathBuf,
+    pub binary: PathBuf,
+    pub already: bool,
+}
+
+pub fn engine_dir(data_dir: &Path, spec: &EngineSpec, variant: &str) -> PathBuf {
+    data_dir.join("engines").join(&spec.id).join(format!("{}-{}", spec.version, variant))
+}
+
+/// Downloads every artifact of the chosen build, checks each hash, unpacks, and writes a completion marker.
+pub async fn install_engine(
+    client: &reqwest::Client,
+    manifest: &Manifest,
+    data_dir: &Path,
+    id: &str,
+    variant: Option<&str>,
+    progress: Progress<'_>,
+) -> Result<EngineInstall, InstallError> {
+    let spec = manifest.engine(id)?;
+    let set = spec.select(&host_platform(), variant)?;
+    let variant = set[0].variant.clone();
+    let dir = engine_dir(data_dir, spec, &variant);
+    let binary = dir.join(spec.binary_name());
+    let marker = dir.join(".installed.json");
+    if marker.exists() && binary.exists() {
+        return Ok(EngineInstall { dir, binary, already: true });
+    }
+
+    let cache = data_dir.join("cache");
+    let mut files = Vec::new();
+    for a in &set {
+        let archive = cache.join(&a.name);
+        let name = a.name.clone();
+        let report = move |done: u64, total: Option<u64>| progress(&name, done, total);
+        let got = fetch::download(client, &a.url, &archive, Some(&a.sha256), &report).await?;
+        match a.unpack {
+            Unpack::Zip => {
+                let (src, dst) = (archive.clone(), dir.clone());
+                tokio::task::spawn_blocking(move || fetch::unzip(&src, &dst))
+                    .await
+                    .map_err(|e| InstallError::Other(e.to_string()))??;
+            }
+            Unpack::None => {
+                std::fs::create_dir_all(&dir)?;
+                std::fs::copy(&archive, dir.join(&a.name))?;
+            }
+        }
+        files.push((a.name.clone(), got.sha256));
+    }
+    if !binary.exists() {
+        return Err(InstallError::Other(format!("{} is missing after unpacking", binary.display())));
+    }
+    let record = InstalledMarker { engine: spec.id.clone(), version: spec.version.clone(), variant, files };
+    std::fs::write(&marker, serde_json::to_vec_pretty(&record).map_err(|e| InstallError::Other(e.to_string()))?)?;
+    // The downloaded archives are kept in the cache so a reinstall needs no network; `cache clear` removes them.
+    Ok(EngineInstall { dir, binary, already: false })
+}
+
+/// How the weights' hash was established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Trust {
+    /// Matches an entry in Cogitator's shipped catalog.
+    Pinned,
+    /// A hash declared by the publisher (Hugging Face LFS) or by the owner matched the bytes we received.
+    Declared,
+    /// First download of an unknown file: the hash is recorded as seen, nothing vouched for it.
+    FirstDownload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelRecord {
+    pub name: String,
+    pub source: String,
+    pub revision: Option<String>,
+    pub sha256: String,
+    pub size: u64,
+    pub trust: Trust,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ModelLock {
+    pub models: Vec<ModelRecord>,
+}
+
+impl ModelLock {
+    pub fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join("models").join("lock.json")
+    }
+
+    pub fn load(data_dir: &Path) -> Result<Self, InstallError> {
+        match std::fs::read(Self::path(data_dir)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| InstallError::Other(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<(), InstallError> {
+        let path = Self::path(data_dir);
+        std::fs::create_dir_all(path.parent().expect("lock has a parent"))?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(|e| InstallError::Other(e.to_string()))?)?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    pub fn upsert(&mut self, rec: ModelRecord) {
+        self.models.retain(|m| m.name != rec.name);
+        self.models.push(rec);
+    }
+}
+
+fn file_name_of(path: &str) -> Result<String, InstallError> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if name.is_empty() || name == ".." || name.contains('\\') {
+        return Err(InstallError::Other(format!("{path} is not a usable file name")));
+    }
+    Ok(name.to_string())
+}
+
+pub fn hf_endpoint() -> String {
+    std::env::var("COGITATOR_HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".into())
+}
+
+/// Resolves a Hugging Face file to an exact commit and the publisher's SHA-256, without downloading it.
+pub struct HfFile {
+    pub repo: String,
+    pub revision: String,
+    pub path: String,
+    pub size: u64,
+    pub lfs_sha256: Option<String>,
+}
+
+pub async fn resolve_hf(
+    client: &reqwest::Client,
+    endpoint: &str,
+    repo: &str,
+    file: &str,
+    revision: Option<&str>,
+) -> Result<HfFile, InstallError> {
+    let rev = revision.unwrap_or("main");
+    let info: Value = get_json(client, &format!("{endpoint}/api/models/{repo}/revision/{rev}")).await?;
+    let sha = info["sha"].as_str().ok_or_else(|| InstallError::Other("no commit sha in the repo info".into()))?.to_string();
+
+    let dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let tree_url = if dir.is_empty() {
+        format!("{endpoint}/api/models/{repo}/tree/{sha}")
+    } else {
+        format!("{endpoint}/api/models/{repo}/tree/{sha}/{dir}")
+    };
+    let tree: Value = get_json(client, &tree_url).await?;
+    let entry = tree
+        .as_array()
+        .and_then(|items| items.iter().find(|i| i["path"].as_str() == Some(file)))
+        .ok_or_else(|| InstallError::Other(format!("{file} is not in {repo} at {sha}")))?;
+    let size = entry["lfs"]["size"].as_u64().or_else(|| entry["size"].as_u64()).unwrap_or(0);
+    let lfs_sha256 = entry["lfs"]["oid"].as_str().map(str::to_string);
+    Ok(HfFile { repo: repo.to_string(), revision: sha, path: file.to_string(), size, lfs_sha256 })
+}
+
+async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value, InstallError> {
+    let resp = client.get(url).send().await?;
+    if !resp.status().is_success() {
+        return Err(FetchError::Status(resp.status().as_u16()).into());
+    }
+    Ok(resp.json().await?)
+}
+
+/// Downloads a Hugging Face file at its exact commit into `models/<repo>/` and records it in the lock file.
+pub async fn pull_hf(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    endpoint: &str,
+    repo: &str,
+    file: &str,
+    revision: Option<&str>,
+    progress: Progress<'_>,
+) -> Result<ModelRecord, InstallError> {
+    let hf = resolve_hf(client, endpoint, repo, file, revision).await?;
+    let name = file_name_of(&hf.path)?;
+    let dest = data_dir.join("models").join(repo.replace('/', "__")).join(&name);
+    let url = format!("{endpoint}/{}/resolve/{}/{}", hf.repo, hf.revision, hf.path);
+    let label = name.clone();
+    let report = move |done: u64, total: Option<u64>| progress(&label, done, total);
+    let got = fetch::download(client, &url, &dest, hf.lfs_sha256.as_deref(), &report).await?;
+    let trust = if hf.lfs_sha256.is_some() { Trust::Declared } else { Trust::FirstDownload };
+    let rec = ModelRecord {
+        name,
+        source: format!("hf:{}", hf.repo),
+        revision: Some(hf.revision),
+        sha256: got.sha256,
+        size: got.size,
+        trust,
+        path: dest,
+    };
+    let mut lock = ModelLock::load(data_dir)?;
+    lock.upsert(rec.clone());
+    lock.save(data_dir)?;
+    Ok(rec)
+}
+
+/// Downloads a model from a direct URL. A given hash is enforced; without one the file is first-download trust.
+pub async fn pull_url(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    url: &str,
+    name: Option<&str>,
+    sha256: Option<&str>,
+    progress: Progress<'_>,
+) -> Result<ModelRecord, InstallError> {
+    let name = match name {
+        Some(n) => file_name_of(n)?,
+        None => file_name_of(url.split('?').next().unwrap_or(url))?,
+    };
+    let dest = data_dir.join("models").join("url").join(&name);
+    let label = name.clone();
+    let report = move |done: u64, total: Option<u64>| progress(&label, done, total);
+    let got = fetch::download(client, url, &dest, sha256, &report).await?;
+    let trust = if sha256.is_some() { Trust::Declared } else { Trust::FirstDownload };
+    let rec = ModelRecord { name, source: format!("url:{url}"), revision: None, sha256: got.sha256, size: got.size, trust, path: dest };
+    let mut lock = ModelLock::load(data_dir)?;
+    lock.upsert(rec.clone());
+    lock.save(data_dir)?;
+    Ok(rec)
+}

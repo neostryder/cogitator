@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use cogitator::gateway;
+use cogitator::installer;
 use cogitator::manager::{self, Manager};
+use cogitator_core::manifest::Manifest;
 use cogitator_core::config::Config;
 use cogitator_core::keys::{KeyStore, Scope};
 use std::path::PathBuf;
@@ -23,6 +25,43 @@ enum Cmd {
     Check,
     #[command(subcommand)]
     Keys(KeysCmd),
+    #[command(subcommand)]
+    Engines(EnginesCmd),
+    #[command(subcommand)]
+    Models(ModelsCmd),
+}
+
+#[derive(Subcommand)]
+enum EnginesCmd {
+    /// List the pinned engine builds this version can install.
+    Ls,
+    /// Download, verify and unpack a pinned engine build.
+    Install {
+        id: String,
+        #[arg(long)]
+        variant: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelsCmd {
+    /// List downloaded models and how their hashes were established.
+    Ls,
+    /// Download a model file from Hugging Face at an exact commit.
+    Hf {
+        repo: String,
+        file: String,
+        #[arg(long)]
+        revision: Option<String>,
+    },
+    /// Download a model file from a direct URL.
+    Url {
+        url: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        sha256: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -44,6 +83,17 @@ fn parse_scope(s: &str) -> Result<Scope, String> {
         "manage" => Ok(Scope::Manage),
         "admin" => Ok(Scope::Admin),
         _ => Err("scope must be infer, manage or admin".into()),
+    }
+}
+
+fn http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder().user_agent(concat!("cogitator/", env!("CARGO_PKG_VERSION"))).build()?)
+}
+
+fn show_progress(name: &str, done: u64, total: Option<u64>) {
+    match total {
+        Some(t) if t > 0 => eprint!("\r{name}: {} / {} MB ({}%)   ", done / 1_000_000, t / 1_000_000, done * 100 / t),
+        _ => eprint!("\r{name}: {} MB   ", done / 1_000_000),
     }
 }
 
@@ -71,6 +121,40 @@ async fn main() -> Result<()> {
         Cmd::Keys(KeysCmd::Revoke { id }) => {
             KeyStore::open(&keys_path)?.revoke(&id)?;
             println!("revoked {id}");
+        }
+        Cmd::Engines(EnginesCmd::Ls) => {
+            let manifest = Manifest::bundled();
+            for e in &manifest.engines {
+                for a in &e.artifacts {
+                    let dir = installer::engine_dir(&cfg.data_dir, e, &a.variant);
+                    let state = if dir.join(".installed.json").exists() { "installed" } else { "not installed" };
+                    println!("{:<10} {:<8} {:<16} {:<14} {:>9} MB  {}", e.id, e.version, a.platform, a.variant, a.size / 1_000_000, state);
+                }
+            }
+        }
+        Cmd::Engines(EnginesCmd::Install { id, variant }) => {
+            let client = http_client()?;
+            let done = installer::install_engine(&client, &Manifest::bundled(), &cfg.data_dir, &id, variant.as_deref(), &show_progress).await?;
+            eprintln!();
+            println!("{} {}", if done.already { "already installed:" } else { "installed:" }, done.binary.display());
+        }
+        Cmd::Models(ModelsCmd::Ls) => {
+            let lock = installer::ModelLock::load(&cfg.data_dir)?;
+            for m in &lock.models {
+                println!("{:<48} {:>8} MB  {:?}  {}", m.name, m.size / 1_000_000, m.trust, m.source);
+            }
+        }
+        Cmd::Models(ModelsCmd::Hf { repo, file, revision }) => {
+            let client = http_client()?;
+            let rec = installer::pull_hf(&client, &cfg.data_dir, &installer::hf_endpoint(), &repo, &file, revision.as_deref(), &show_progress).await?;
+            eprintln!();
+            println!("{} ({:?}, sha256 {})", rec.path.display(), rec.trust, rec.sha256);
+        }
+        Cmd::Models(ModelsCmd::Url { url, name, sha256 }) => {
+            let client = http_client()?;
+            let rec = installer::pull_url(&client, &cfg.data_dir, &url, name.as_deref(), sha256.as_deref(), &show_progress).await?;
+            eprintln!();
+            println!("{} ({:?}, sha256 {})", rec.path.display(), rec.trust, rec.sha256);
         }
         Cmd::Serve => {
             let manager = Manager::new(&cfg);

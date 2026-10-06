@@ -1,0 +1,150 @@
+//! Downloads with resume and SHA-256 checking, and safe zip unpacking.
+
+use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, thiserror::Error)]
+pub enum FetchError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("request failed: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("server answered {0}")]
+    Status(u16),
+    #[error("hash mismatch for {name}: expected {expected}, got {actual}")]
+    Mismatch { name: String, expected: String, actual: String },
+    #[error("unsafe path in archive: {0}")]
+    UnsafePath(String),
+    #[error("bad archive: {0}")]
+    Archive(String),
+}
+
+pub struct Fetched {
+    pub sha256: String,
+    pub size: u64,
+}
+
+fn part_path(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(".part");
+    dest.with_file_name(name)
+}
+
+/// Downloads `url` to `dest`. With `expected` set, the finished file must hash to it or it is deleted.
+/// Without it (trust on first download) the computed hash is returned for the caller to record.
+/// A partial file from an earlier attempt is resumed when the server honours `Range`.
+pub async fn download(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    expected: Option<&str>,
+    progress: &(dyn Fn(u64, Option<u64>) + Sync),
+) -> Result<Fetched, FetchError> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if dest.exists() {
+        let have = cogitator_core::hashing::sha256_file(dest)?;
+        match expected {
+            Some(want) if have.eq_ignore_ascii_case(want) => {
+                return Ok(Fetched { sha256: have, size: std::fs::metadata(dest)?.len() });
+            }
+            None => return Ok(Fetched { sha256: have, size: std::fs::metadata(dest)?.len() }),
+            _ => std::fs::remove_file(dest)?,
+        }
+    }
+
+    let part = part_path(dest);
+    let mut hasher = Sha256::new();
+    let mut have = 0u64;
+    if part.exists() {
+        let mut f = std::fs::File::open(&part)?;
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            have += n as u64;
+        }
+    }
+
+    let mut req = client.get(url);
+    if have > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+    }
+    let resp = req.send().await?;
+    let status = resp.status().as_u16();
+    let mut out;
+    match status {
+        206 => {
+            out = std::fs::OpenOptions::new().append(true).open(&part)?;
+        }
+        200 => {
+            // The server ignored the range or this is a fresh start: begin again.
+            hasher = Sha256::new();
+            have = 0;
+            out = std::fs::File::create(&part)?;
+        }
+        416 => {
+            // Nothing left to send; the partial file may already be complete.
+            std::fs::remove_file(&part).ok();
+            return Box::pin(download(client, url, dest, expected, progress)).await;
+        }
+        other => return Err(FetchError::Status(other)),
+    }
+    let total = resp.content_length().map(|n| n + have);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        hasher.update(&chunk);
+        out.write_all(&chunk)?;
+        have += chunk.len() as u64;
+        progress(have, total);
+    }
+    out.flush()?;
+    drop(out);
+
+    let actual = hex::encode(hasher.finalize());
+    if let Some(want) = expected
+        && !actual.eq_ignore_ascii_case(want)
+    {
+        std::fs::remove_file(&part).ok();
+        return Err(FetchError::Mismatch {
+            name: dest.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            expected: want.to_lowercase(),
+            actual,
+        });
+    }
+    std::fs::rename(&part, dest)?;
+    Ok(Fetched { sha256: actual, size: have })
+}
+
+/// Unpacks a zip into `into`. Entries that would land outside the folder are refused.
+pub fn unzip(archive: &Path, into: &Path) -> Result<usize, FetchError> {
+    let file = std::fs::File::open(archive)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| FetchError::Archive(e.to_string()))?;
+    std::fs::create_dir_all(into)?;
+    let mut count = 0;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| FetchError::Archive(e.to_string()))?;
+        let Some(rel) = entry.enclosed_name() else {
+            return Err(FetchError::UnsafePath(entry.name().to_string()));
+        };
+        let target = into.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target)?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = std::fs::File::create(&target)?;
+        std::io::copy(&mut entry, &mut out)?;
+        count += 1;
+    }
+    Ok(count)
+}

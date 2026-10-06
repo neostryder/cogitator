@@ -1,0 +1,60 @@
+//! A stand-in engine for tests: health, chat (plain and streamed) and embeddings on one port.
+
+use axum::extract::State;
+use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use clap::Parser;
+use futures_util::stream;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+#[derive(Parser)]
+struct Args {
+    #[arg(long)]
+    port: u16,
+    #[arg(long, default_value_t = 0)]
+    startup_delay_ms: u64,
+    #[arg(long, default_value = "fake")]
+    name: String,
+}
+
+#[tokio::main]
+async fn main() {
+    let args = Args::parse();
+    tokio::time::sleep(Duration::from_millis(args.startup_delay_ms)).await;
+    let app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/embeddings", post(embeddings))
+        .with_state(args.name);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await.expect("bind");
+    axum::serve(listener, app).await.expect("serve");
+}
+
+async fn chat(State(name): State<String>, Json(body): Json<Value>) -> Response {
+    if let Some(ms) = body.get("sleep_ms").and_then(Value::as_u64) {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+    let model = body.get("model").cloned().unwrap_or(Value::Null);
+    if body.get("stream").and_then(Value::as_bool) == Some(true) {
+        let chunks: Vec<Result<Event, std::convert::Infallible>> = ["one ", "two ", "three"]
+            .iter()
+            .map(|w| Ok(Event::default().data(json!({"choices": [{"delta": {"content": w}}]}).to_string())))
+            .chain(std::iter::once(Ok(Event::default().data("[DONE]"))))
+            .collect();
+        let slow = stream::unfold(chunks.into_iter(), |mut it| async move {
+            let next = it.next()?;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Some((next, it))
+        });
+        return Sse::new(slow).into_response();
+    }
+    Json(json!({"model": model, "served_by": name, "choices": [{"message": {"role": "assistant", "content": "hello"}}]}))
+        .into_response()
+}
+
+async fn embeddings(State(name): State<String>, Json(body): Json<Value>) -> Json<Value> {
+    Json(json!({"model": body.get("model"), "served_by": name, "data": [{"embedding": [0.1, 0.2, 0.3]}]}))
+}

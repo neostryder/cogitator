@@ -1,0 +1,110 @@
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Config {
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    pub data_dir: PathBuf,
+    #[serde(default)]
+    pub ledger: LedgerConfig,
+    #[serde(default)]
+    pub engines: Vec<EngineConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LedgerConfig {
+    pub total_mb: u64,
+    pub floor_mb: u64,
+}
+
+impl Default for LedgerConfig {
+    fn default() -> Self {
+        Self { total_mb: 8192, floor_mb: 1024 }
+    }
+}
+
+impl LedgerConfig {
+    pub fn budget_mb(&self) -> u64 {
+        self.total_mb.saturating_sub(self.floor_mb)
+    }
+}
+
+/// One served model and the local process that serves it. `${PORT}` in args is replaced at spawn.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EngineConfig {
+    pub id: String,
+    pub command: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub port: u16,
+    pub memory_mb: u64,
+    #[serde(default = "default_priority")]
+    pub priority: u8,
+    #[serde(default = "default_idle")]
+    pub idle_ttl_secs: u64,
+    #[serde(default = "default_health_path")]
+    pub health_path: String,
+    #[serde(default = "default_startup")]
+    pub startup_timeout_secs: u64,
+}
+
+fn default_listen() -> String {
+    "127.0.0.1:8470".into()
+}
+fn default_priority() -> u8 {
+    1
+}
+fn default_idle() -> u64 {
+    600
+}
+fn default_health_path() -> String {
+    "/health".into()
+}
+fn default_startup() -> u64 {
+    120
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read config: {0}")]
+    Read(#[from] std::io::Error),
+    #[error("invalid config: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("invalid config: {0}")]
+    Invalid(String),
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path)?;
+        let cfg: Config = toml::from_str(&text)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let mut ids = std::collections::HashSet::new();
+        let mut ports = std::collections::HashSet::new();
+        for e in &self.engines {
+            if e.id.trim().is_empty() {
+                return Err(ConfigError::Invalid("engine id is empty".into()));
+            }
+            if !ids.insert(e.id.as_str()) {
+                return Err(ConfigError::Invalid(format!("duplicate engine id {}", e.id)));
+            }
+            if !ports.insert(e.port) {
+                return Err(ConfigError::Invalid(format!("duplicate engine port {}", e.port)));
+            }
+            if e.memory_mb > self.ledger.budget_mb() {
+                return Err(ConfigError::Invalid(format!(
+                    "engine {} needs {} MB but the ledger budget is {} MB",
+                    e.id,
+                    e.memory_mb,
+                    self.ledger.budget_mb()
+                )));
+            }
+        }
+        Ok(())
+    }
+}

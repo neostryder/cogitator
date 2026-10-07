@@ -368,3 +368,29 @@ async fn discovery_is_served_and_names_models_and_roles() {
     assert_eq!(read, doc);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn audio_uploads_route_by_the_model_in_the_form() {
+    let h = start_with("audio", vec![engine("whisper", 1500, 1, 600)], vec![role("listen", &["whisper"])]).await;
+    let boundary = "XBOUNDARYX";
+    let part = |disposition: &str, content: &str| format!("--{boundary}\r\n{disposition}\r\n\r\n{content}\r\n");
+    let body = format!(
+        "{}{}--{boundary}--\r\n",
+        part("Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"", "RIFFfakeaudio"),
+        part("Content-Disposition: form-data; name=\"model\"", "listen"),
+    );
+    let resp = h
+        .client
+        .post(format!("{}/v1/audio/transcriptions", h.base))
+        .bearer_auth(&h.infer)
+        .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-cogitator-model"], "whisper");
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["text"], "hello from audio");
+    h.finish().await;
+}

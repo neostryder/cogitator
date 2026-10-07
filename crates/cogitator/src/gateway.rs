@@ -167,6 +167,22 @@ async fn load_probe(
     }
 }
 
+/// The `model` a request asks for: a JSON field, or the `model` field of a multipart form (audio uploads).
+fn model_of(content_type: Option<&str>, body: &[u8]) -> Option<String> {
+    let ct = content_type.unwrap_or("");
+    if ct.starts_with("multipart/form-data") {
+        let needle = b"name=\"model\"";
+        let at = body.windows(needle.len()).position(|w| w == needle)?;
+        let rest = &body[at + needle.len()..];
+        let start = rest.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+        let value = &rest[start..];
+        let end = value.windows(2).position(|w| w == b"\r\n").unwrap_or(value.len());
+        let text = std::str::from_utf8(&value[..end]).ok()?.trim();
+        return (!text.is_empty()).then(|| text.to_string());
+    }
+    serde_json::from_slice::<serde_json::Value>(body).ok().and_then(|v| v.get("model").and_then(|m| m.as_str().map(String::from)))
+}
+
 /// Routes an OpenAI-style request to the engine that serves its `model`, streaming the answer back.
 async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
@@ -174,9 +190,7 @@ async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>
         Ok(b) => b,
         Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", "request body too large"),
     };
-    let model = serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|v| v.get("model").and_then(|m| m.as_str().map(String::from)));
+    let model = model_of(parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), &bytes);
     let Some(model) = model else {
         return error(StatusCode::BAD_REQUEST, "missing_model", "request needs a model field");
     };

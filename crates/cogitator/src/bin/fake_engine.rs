@@ -37,6 +37,7 @@ async fn main() {
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/audio/transcriptions", post(transcribe))
         .with_state(Fake { name: args.name, crash: args.crash_on_chat });
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await.expect("bind");
     axum::serve(listener, app).await.expect("serve");
@@ -65,6 +66,10 @@ async fn chat(State(Fake { name, crash }): State<Fake>, Json(body): Json<Value>)
     }
     Json(json!({"model": model, "served_by": name, "choices": [{"message": {"role": "assistant", "content": "hello"}}]}))
         .into_response()
+}
+
+async fn transcribe(State(Fake { name, .. }): State<Fake>, body: axum::body::Bytes) -> Json<Value> {
+    Json(json!({"served_by": name, "text": "hello from audio", "bytes": body.len()}))
 }
 
 async fn embeddings(State(Fake { name, .. }): State<Fake>, Json(body): Json<Value>) -> Json<Value> {

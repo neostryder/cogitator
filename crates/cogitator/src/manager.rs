@@ -115,6 +115,10 @@ impl Manager {
         self.started.elapsed().as_millis() as u64
     }
 
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+
     pub fn has_model(&self, id: &str) -> bool {
         self.engines.contains_key(id) || self.roles.contains_key(id)
     }

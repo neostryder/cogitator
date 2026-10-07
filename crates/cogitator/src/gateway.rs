@@ -1,6 +1,8 @@
 //! The one public listener. Engines stay on localhost behind it.
 
 use crate::discovery;
+use crate::installer;
+use crate::installs::{InstallQueue, RequestError};
 use crate::manager::{LoadError, Manager, Probe};
 use axum::body::Body;
 use axum::extract::{Extension, Query, Request, State};
@@ -24,12 +26,19 @@ pub struct AppState {
     pub manager: Arc<Manager>,
     keys: Arc<Mutex<KeyCache>>,
     listen: String,
+    installs: InstallQueue,
 }
 
 impl AppState {
     /// The address clients are told to use in the discovery document.
     pub fn with_listen(mut self, listen: &str) -> Self {
         self.listen = listen.to_string();
+        self
+    }
+
+    /// Replaces the install queue, for a host that downloads from somewhere other than Hugging Face.
+    pub fn with_installs(mut self, installs: InstallQueue) -> Self {
+        self.installs = installs;
         self
     }
 }
@@ -58,10 +67,10 @@ impl KeyCache {
         }
     }
 
-    fn check(&mut self, secret: &str, needed: Scope) -> Result<Class, StatusCode> {
+    fn check(&mut self, secret: &str, needed: Scope) -> Result<(Class, String), StatusCode> {
         self.refresh();
         match self.store.verify(secret) {
-            Some(rec) if rec.scope.allows(needed) => Ok(rec.class),
+            Some(rec) if rec.scope.allows(needed) => Ok((rec.class, rec.name.clone())),
             Some(_) => Err(StatusCode::FORBIDDEN),
             None => Err(StatusCode::UNAUTHORIZED),
         }
@@ -69,7 +78,8 @@ impl KeyCache {
 }
 
 pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, cogitator_core::keys::KeyError> {
-    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into() })
+    let installs = InstallQueue::open(manager.data_dir().to_path_buf(), installer::hf_endpoint());
+    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs })
 }
 
 pub fn router(state: AppState) -> Router {
@@ -77,11 +87,16 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/cogitator/load", get(load_probe))
         .route("/v1/cogitator/discovery", get(discovery_doc))
+        .route("/v1/cogitator/ensure", post(ensure))
+        .route("/v1/cogitator/catalog", get(catalog))
+        .route("/v1/cogitator/installs", get(list_installs).post(request_install))
         .route("/v1/{*rest}", any(proxy))
         .route_layer(middleware::from_fn_with_state(state.clone(), |s, r, n| auth(s, r, n, Scope::Infer)));
     let manage = Router::new()
         .route("/api/v1/ledger", get(ledger))
         .route("/api/v1/yield", post(yield_now))
+        .route("/api/v1/installs/{id}/approve", post(approve_install))
+        .route("/api/v1/installs/{id}/deny", post(deny_install))
         .route_layer(middleware::from_fn_with_state(state.clone(), |s, r, n| auth(s, r, n, Scope::Manage)));
     Router::new().route("/health", get(health)).merge(infer).merge(manage).with_state(state)
 }
@@ -110,12 +125,99 @@ async fn auth(State(state): State<AppState>, mut req: Request, next: Next, neede
     };
     let verdict = state.keys.lock().unwrap().check(secret, needed);
     match verdict {
-        Ok(class) => {
+        Ok((class, name)) => {
             req.extensions_mut().insert(class);
+            req.extensions_mut().insert(Caller(name));
             next.run(req).await
         }
         Err(StatusCode::FORBIDDEN) => error(StatusCode::FORBIDDEN, "insufficient_scope", "key lacks the required scope"),
         Err(_) => error(StatusCode::UNAUTHORIZED, "invalid_key", "invalid key"),
+    }
+}
+
+/// The name of the key that made the request.
+#[derive(Clone)]
+struct Caller(String);
+
+fn load_error(e: LoadError, model: &str) -> Response {
+    match e {
+        LoadError::NotFound => error(StatusCode::NOT_FOUND, "model_not_found", "no such model"),
+        LoadError::Deferred => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "deferred",
+            "low-priority work waits until a model can load without evicting another",
+        ),
+        LoadError::NoCapacity => error(StatusCode::SERVICE_UNAVAILABLE, "no_capacity", "not enough memory right now"),
+        LoadError::StartFailed(why) => {
+            tracing::error!(%model, %why, "engine start failed");
+            error(StatusCode::SERVICE_UNAVAILABLE, "engine_unavailable", "engine failed to start")
+        }
+    }
+}
+
+/// Loads a model (or a role's first workable model) now, so the next request starts warm.
+async fn ensure(State(state): State<AppState>, Extension(class): Extension<Class>, Json(body): Json<serde_json::Value>) -> Response {
+    let Some(model) = body.get("model").and_then(|m| m.as_str()) else {
+        return error(StatusCode::BAD_REQUEST, "missing_model", "request needs a model field");
+    };
+    match state.manager.ensure_any(model, class).await {
+        Ok((_lease, served_by)) => Json(json!({"state": "ready", "serving": served_by})).into_response(),
+        Err(e) => load_error(e, model),
+    }
+}
+
+async fn catalog() -> Json<serde_json::Value> {
+    let c = cogitator_core::catalog::Catalog::bundled();
+    let models: Vec<_> = c
+        .models
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id, "title": m.title, "kind": m.kind, "source": m.source, "license": m.license,
+                "base": m.base, "provenance": m.provenance, "memory_mb": m.memory_mb,
+                "size_mb": m.files.iter().map(|f| f.size).sum::<u64>() / 1_000_000,
+            })
+        })
+        .collect();
+    Json(json!({"models": models}))
+}
+
+fn request_error(e: RequestError) -> Response {
+    let (status, code) = match &e {
+        RequestError::UnknownModel(_) => (StatusCode::NOT_FOUND, "unknown_model"),
+        RequestError::AlreadyInstalled(_) => (StatusCode::CONFLICT, "already_installed"),
+        RequestError::NotFound(_) => (StatusCode::NOT_FOUND, "request_not_found"),
+        RequestError::NotPending(_) => (StatusCode::CONFLICT, "not_pending"),
+        RequestError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "install_error"),
+    };
+    error(status, code, &e.to_string())
+}
+
+async fn list_installs(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({"requests": state.installs.list()}))
+}
+
+async fn request_install(State(state): State<AppState>, Extension(Caller(name)): Extension<Caller>, Json(body): Json<serde_json::Value>) -> Response {
+    let Some(id) = body.get("catalog_id").and_then(|m| m.as_str()) else {
+        return error(StatusCode::BAD_REQUEST, "missing_catalog_id", "request needs a catalog_id field");
+    };
+    match state.installs.request(id, &name) {
+        Ok(r) => (StatusCode::ACCEPTED, Json(json!(r))).into_response(),
+        Err(e) => request_error(e),
+    }
+}
+
+async fn approve_install(State(state): State<AppState>, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+    match state.installs.approve(&id) {
+        Ok(r) => (StatusCode::ACCEPTED, Json(json!(r))).into_response(),
+        Err(e) => request_error(e),
+    }
+}
+
+async fn deny_install(State(state): State<AppState>, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+    match state.installs.deny(&id) {
+        Ok(r) => Json(json!(r)).into_response(),
+        Err(e) => request_error(e),
     }
 }
 
@@ -203,19 +305,7 @@ async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>
             Err(LoadError::NotFound) if !failed.is_empty() => {
                 return error(StatusCode::BAD_GATEWAY, "engine_error", "engine did not answer");
             }
-            Err(LoadError::NotFound) => return error(StatusCode::NOT_FOUND, "model_not_found", "no such model"),
-            Err(LoadError::Deferred) => {
-                return error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "deferred",
-                    "low-priority work waits until a model can load without evicting another",
-                );
-            }
-            Err(LoadError::NoCapacity) => return error(StatusCode::SERVICE_UNAVAILABLE, "no_capacity", "not enough memory right now"),
-            Err(LoadError::StartFailed(why)) => {
-                tracing::error!(%model, %why, "engine start failed");
-                return error(StatusCode::SERVICE_UNAVAILABLE, "engine_unavailable", "engine failed to start");
-            }
+            Err(e) => return load_error(e, &model),
         };
         let url = format!("http://127.0.0.1:{}{}", lease.port, path);
         let mut upstream = state.manager.http().request(parts.method.clone(), url).body(bytes.clone());

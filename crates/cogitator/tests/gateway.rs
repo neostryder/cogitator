@@ -63,7 +63,8 @@ async fn start_with(tag: &str, engines: Vec<EngineConfig>, roles: Vec<RoleConfig
 
     let manager = Manager::new(&cfg);
     cogitator::manager::spawn_idle_sweeper(manager.clone());
-    let state = gateway::app_state(manager.clone(), keys_path).unwrap();
+    let installs = cogitator::installs::InstallQueue::open(dir.clone(), "http://127.0.0.1:9".into());
+    let state = gateway::app_state(manager.clone(), keys_path).unwrap().with_installs(installs);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let state = state.with_listen(&listener.local_addr().unwrap().to_string());
@@ -392,5 +393,63 @@ async fn audio_uploads_route_by_the_model_in_the_form() {
     assert_eq!(resp.headers()["x-cogitator-model"], "whisper");
     let v: Value = resp.json().await.unwrap();
     assert_eq!(v["text"], "hello from audio");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn ensure_loads_a_model_without_running_a_request() {
+    let h = start_with("ensure", vec![engine("a", 2000, 1, 600)], vec![role("r", &["a"])]).await;
+    assert_eq!(Harness::state_of(&h.ledger().await, "a"), "installed");
+    let r = h.client.post(format!("{}/v1/cogitator/ensure", h.base)).bearer_auth(&h.infer).json(&json!({"model": "r"})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<Value>().await.unwrap()["serving"], "a");
+    assert_eq!(Harness::state_of(&h.ledger().await, "a"), "ready");
+    let missing = h.client.post(format!("{}/v1/cogitator/ensure", h.base)).bearer_auth(&h.infer).json(&json!({"model": "zzz"})).send().await.unwrap();
+    assert_eq!(missing.status(), 404);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn installs_are_requested_by_agents_and_decided_by_the_owner() {
+    let h = start("installs", vec![engine("a", 2000, 1, 600)]).await;
+    let post = |path: &str, key: &str, body: Value| h.client.post(format!("{}{}", h.base, path)).bearer_auth(key).json(&body).send();
+
+    let cat: Value = h.client.get(format!("{}/v1/cogitator/catalog", h.base)).bearer_auth(&h.infer).send().await.unwrap().json().await.unwrap();
+    assert!(cat["models"].as_array().unwrap().iter().any(|m| m["id"] == "nomic-embed-text-v1.5"));
+
+    assert_eq!(post("/v1/cogitator/installs", &h.infer, json!({"catalog_id": "not-a-model"})).await.unwrap().status(), 404);
+    let req = post("/v1/cogitator/installs", &h.infer, json!({"catalog_id": "nomic-embed-text-v1.5"})).await.unwrap();
+    assert_eq!(req.status(), 202);
+    let req: Value = req.json().await.unwrap();
+    assert_eq!(req["status"], "pending");
+    assert_eq!(req["requested_by"], "test-infer");
+    let id = req["id"].as_str().unwrap().to_string();
+
+    let again: Value = post("/v1/cogitator/installs", &h.infer, json!({"catalog_id": "nomic-embed-text-v1.5"})).await.unwrap().json().await.unwrap();
+    assert_eq!(again["id"], id, "asking twice returns the open request");
+
+    let by_agent = post(&format!("/api/v1/installs/{id}/approve"), &h.infer, json!({})).await.unwrap();
+    assert_eq!(by_agent.status(), 403, "an agent cannot approve its own request");
+
+    let denied = post(&format!("/api/v1/installs/{id}/deny"), &h.manage, json!({})).await.unwrap();
+    assert_eq!(denied.status(), 200);
+    assert_eq!(denied.json::<Value>().await.unwrap()["status"], "denied");
+    assert_eq!(post(&format!("/api/v1/installs/{id}/approve"), &h.manage, json!({})).await.unwrap().status(), 409);
+
+    // An approved request downloads; this host's download source is unreachable, so it ends failed and says why.
+    let second: Value = post("/v1/cogitator/installs", &h.infer, json!({"catalog_id": "nomic-embed-text-v1.5"})).await.unwrap().json().await.unwrap();
+    let id2 = second["id"].as_str().unwrap().to_string();
+    assert_eq!(post(&format!("/api/v1/installs/{id2}/approve"), &h.manage, json!({})).await.unwrap().status(), 202);
+    let mut last = Value::Null;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let list: Value = h.client.get(format!("{}/v1/cogitator/installs", h.base)).bearer_auth(&h.infer).send().await.unwrap().json().await.unwrap();
+        last = list["requests"].as_array().unwrap().iter().find(|r| r["id"] == id2.as_str()).unwrap().clone();
+        if last["status"] != "approved" {
+            break;
+        }
+    }
+    assert_eq!(last["status"], "failed");
+    assert!(last["error"].as_str().unwrap().len() > 3);
     h.finish().await;
 }

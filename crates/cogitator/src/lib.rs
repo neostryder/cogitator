@@ -1,3 +1,4 @@
+pub mod discovery;
 pub mod fetch;
 pub mod gateway;
 pub mod installer;

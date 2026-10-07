@@ -1,14 +1,15 @@
 //! The one public listener. Engines stay on localhost behind it.
 
-use crate::manager::{LoadError, Manager};
+use crate::discovery;
+use crate::manager::{LoadError, Manager, Probe};
 use axum::body::Body;
-use axum::extract::{Query, Request, State};
+use axum::extract::{Extension, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
-use cogitator_core::keys::{KeyStore, Scope};
+use cogitator_core::keys::{Class, KeyStore, Scope};
 use futures_util::StreamExt;
 use serde_json::json;
 use std::collections::HashMap;
@@ -22,6 +23,15 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 pub struct AppState {
     pub manager: Arc<Manager>,
     keys: Arc<Mutex<KeyCache>>,
+    listen: String,
+}
+
+impl AppState {
+    /// The address clients are told to use in the discovery document.
+    pub fn with_listen(mut self, listen: &str) -> Self {
+        self.listen = listen.to_string();
+        self
+    }
 }
 
 struct KeyCache {
@@ -48,10 +58,10 @@ impl KeyCache {
         }
     }
 
-    fn check(&mut self, secret: &str, needed: Scope) -> Result<(), StatusCode> {
+    fn check(&mut self, secret: &str, needed: Scope) -> Result<Class, StatusCode> {
         self.refresh();
         match self.store.verify(secret) {
-            Some(rec) if rec.scope.allows(needed) => Ok(()),
+            Some(rec) if rec.scope.allows(needed) => Ok(rec.class),
             Some(_) => Err(StatusCode::FORBIDDEN),
             None => Err(StatusCode::UNAUTHORIZED),
         }
@@ -59,13 +69,14 @@ impl KeyCache {
 }
 
 pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, cogitator_core::keys::KeyError> {
-    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)) })
+    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into() })
 }
 
 pub fn router(state: AppState) -> Router {
     let infer = Router::new()
         .route("/v1/models", get(list_models))
         .route("/v1/cogitator/load", get(load_probe))
+        .route("/v1/cogitator/discovery", get(discovery_doc))
         .route("/v1/{*rest}", any(proxy))
         .route_layer(middleware::from_fn_with_state(state.clone(), |s, r, n| auth(s, r, n, Scope::Infer)));
     let manage = Router::new()
@@ -93,13 +104,16 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .map(str::trim)
 }
 
-async fn auth(State(state): State<AppState>, req: Request, next: Next, needed: Scope) -> Response {
+async fn auth(State(state): State<AppState>, mut req: Request, next: Next, needed: Scope) -> Response {
     let Some(secret) = bearer(req.headers()) else {
         return error(StatusCode::UNAUTHORIZED, "missing_key", "missing bearer key");
     };
     let verdict = state.keys.lock().unwrap().check(secret, needed);
     match verdict {
-        Ok(()) => next.run(req).await,
+        Ok(class) => {
+            req.extensions_mut().insert(class);
+            next.run(req).await
+        }
         Err(StatusCode::FORBIDDEN) => error(StatusCode::FORBIDDEN, "insufficient_scope", "key lacks the required scope"),
         Err(_) => error(StatusCode::UNAUTHORIZED, "invalid_key", "invalid key"),
     }
@@ -111,12 +125,19 @@ async fn health() -> Json<serde_json::Value> {
 
 async fn list_models(State(state): State<AppState>) -> Json<serde_json::Value> {
     let view = state.manager.view();
-    let data: Vec<_> = view
+    let mut data: Vec<_> = view
         .models
         .iter()
         .map(|m| json!({"id": m.id, "object": "model", "owned_by": "cogitator", "state": m.state, "memory_mb": m.memory_mb}))
         .collect();
+    for (name, chain) in state.manager.role_names() {
+        data.push(json!({"id": name, "object": "model", "owned_by": "cogitator", "role": true, "chain": chain}));
+    }
     Json(json!({"object": "list", "data": data}))
+}
+
+async fn discovery_doc(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(discovery::build(&state.manager, &state.listen))
 }
 
 async fn ledger(State(state): State<AppState>) -> Json<crate::manager::LedgerView> {
@@ -128,21 +149,26 @@ async fn yield_now(State(state): State<AppState>) -> Json<serde_json::Value> {
 }
 
 /// The busy probe Augur's pool uses: 200 when idle, 503 when the model has requests in flight.
-async fn load_probe(State(state): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn load_probe(
+    State(state): State<AppState>,
+    Extension(class): Extension<Class>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     let Some(model) = q.get("model") else {
         return error(StatusCode::BAD_REQUEST, "missing_model", "model query parameter required");
     };
     if !state.manager.has_model(model) {
         return error(StatusCode::NOT_FOUND, "model_not_found", "no such model");
     }
-    if state.manager.is_busy(model) {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "busy", "model is busy");
+    match state.manager.probe(model, class) {
+        Probe::Idle(id) => Json(json!({"state": "idle", "serving": id})).into_response(),
+        Probe::Loadable(id) => Json(json!({"state": "loadable", "serving": id})).into_response(),
+        Probe::Busy => error(StatusCode::SERVICE_UNAVAILABLE, "busy", "model is busy"),
     }
-    Json(json!({"state": "idle"})).into_response()
 }
 
 /// Routes an OpenAI-style request to the engine that serves its `model`, streaming the answer back.
-async fn proxy(State(state): State<AppState>, req: Request) -> Response {
+async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, MAX_BODY).await {
         Ok(b) => b,
@@ -155,9 +181,16 @@ async fn proxy(State(state): State<AppState>, req: Request) -> Response {
         return error(StatusCode::BAD_REQUEST, "missing_model", "request needs a model field");
     };
 
-    let lease = match state.manager.ensure_loaded(&model).await {
+    let (lease, served_by) = match state.manager.ensure_any(&model, class).await {
         Ok(l) => l,
         Err(LoadError::NotFound) => return error(StatusCode::NOT_FOUND, "model_not_found", "no such model"),
+        Err(LoadError::Deferred) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "deferred",
+                "low-priority work waits until a model can load without evicting another",
+            );
+        }
         Err(LoadError::NoCapacity) => return error(StatusCode::SERVICE_UNAVAILABLE, "no_capacity", "not enough memory right now"),
         Err(LoadError::StartFailed(why)) => {
             tracing::error!(%model, %why, "engine start failed");
@@ -180,6 +213,9 @@ async fn proxy(State(state): State<AppState>, req: Request) -> Response {
     };
 
     let mut out = Response::builder().status(resp.status());
+    if let Ok(v) = HeaderValue::from_str(&served_by) {
+        out = out.header("x-cogitator-model", v);
+    }
     if let Some(ct) = resp.headers().get(header::CONTENT_TYPE) {
         out = out.header(header::CONTENT_TYPE, ct);
     }

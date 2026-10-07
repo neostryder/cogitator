@@ -25,11 +25,22 @@ impl Scope {
     }
 }
 
+/// How a client's work ranks against others. A low-class key never causes another model to be evicted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Class {
+    #[default]
+    Normal,
+    Low,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyRecord {
     pub id: String,
     pub name: String,
     pub scope: Scope,
+    #[serde(default)]
+    pub class: Class,
     pub prefix: String,
     pub hash: String,
     pub created: u64,
@@ -83,6 +94,10 @@ impl KeyStore {
 
     /// Returns the secret once; it is never stored.
     pub fn create(&mut self, name: &str, scope: Scope) -> Result<String, KeyError> {
+        self.create_with_class(name, scope, Class::Normal)
+    }
+
+    pub fn create_with_class(&mut self, name: &str, scope: Scope, class: Class) -> Result<String, KeyError> {
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(|e| KeyError::Random(e.to_string()))?;
         let secret = format!("cog_{}", hex::encode(raw));
@@ -91,6 +106,7 @@ impl KeyStore {
             id,
             name: name.to_string(),
             scope,
+            class,
             prefix: secret[..10].to_string(),
             hash: hash_secret(&secret),
             created: now(),
@@ -133,7 +149,10 @@ mod tests {
     use super::*;
 
     fn temp_store() -> (KeyStore, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("cog-keys-{}-{}", std::process::id(), now()));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("cog-keys-{}-{}", std::process::id(), n));
+        std::fs::remove_dir_all(&dir).ok();
         let path = dir.join("keys.json");
         (KeyStore::open(&path).unwrap(), dir)
     }
@@ -157,6 +176,17 @@ mod tests {
         store.revoke(&id).unwrap();
         assert!(store.verify(&secret).is_none());
         assert!(matches!(store.revoke("zzz"), Err(KeyError::NotFound(_))));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn class_persists_and_defaults_to_normal() {
+        let (mut store, dir) = temp_store();
+        let low = store.create_with_class("scout", Scope::Infer, Class::Low).unwrap();
+        let normal = store.create("augur", Scope::Infer).unwrap();
+        let reopened = KeyStore::open(&dir.join("keys.json")).unwrap();
+        assert_eq!(reopened.verify(&low).unwrap().class, Class::Low);
+        assert_eq!(reopened.verify(&normal).unwrap().class, Class::Normal);
         std::fs::remove_dir_all(&dir).ok();
     }
 

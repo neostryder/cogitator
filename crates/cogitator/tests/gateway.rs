@@ -1,7 +1,7 @@
 use cogitator::gateway;
 use cogitator::manager::Manager;
-use cogitator_core::config::{Config, EngineConfig, LedgerConfig};
-use cogitator_core::keys::{KeyStore, Scope};
+use cogitator_core::config::{Config, EngineConfig, LedgerConfig, RoleConfig};
+use cogitator_core::keys::{Class, KeyStore, Scope};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -10,6 +10,7 @@ struct Harness {
     base: String,
     infer: String,
     manage: String,
+    low: String,
     client: reqwest::Client,
     dir: PathBuf,
     manager: std::sync::Arc<Manager>,
@@ -35,6 +36,14 @@ fn engine(id: &str, mb: u64, priority: u8, idle: u64) -> EngineConfig {
 }
 
 async fn start(tag: &str, engines: Vec<EngineConfig>) -> Harness {
+    start_with(tag, engines, Vec::new()).await
+}
+
+fn role(name: &str, chain: &[&str]) -> RoleConfig {
+    RoleConfig { name: name.into(), chain: chain.iter().map(|c| c.to_string()).collect() }
+}
+
+async fn start_with(tag: &str, engines: Vec<EngineConfig>, roles: Vec<RoleConfig>) -> Harness {
     let dir = std::env::temp_dir().join(format!("cog-gw-{}-{}", tag, std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
@@ -43,20 +52,23 @@ async fn start(tag: &str, engines: Vec<EngineConfig>) -> Harness {
         data_dir: dir.clone(),
         ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000 },
         engines,
+        roles,
     };
     cfg.validate().unwrap();
     let keys_path = dir.join("keys.json");
     let mut store = KeyStore::open(&keys_path).unwrap();
     let infer = store.create("test-infer", Scope::Infer).unwrap();
     let manage = store.create("test-manage", Scope::Manage).unwrap();
+    let low = store.create_with_class("test-low", Scope::Infer, Class::Low).unwrap();
 
     let manager = Manager::new(&cfg);
     cogitator::manager::spawn_idle_sweeper(manager.clone());
     let state = gateway::app_state(manager.clone(), keys_path).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let state = state.with_listen(&listener.local_addr().unwrap().to_string());
     tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });
-    Harness { base, infer, manage, client: reqwest::Client::new(), dir, manager }
+    Harness { base, infer, manage, low, client: reqwest::Client::new(), dir, manager }
 }
 
 impl Harness {
@@ -67,6 +79,16 @@ impl Harness {
             .post(format!("{}/v1/chat/completions", self.base))
             .bearer_auth(&self.infer)
             .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn chat_as(&self, key: &str, model: &str) -> reqwest::Response {
+        self.client
+            .post(format!("{}/v1/chat/completions", self.base))
+            .bearer_auth(key)
+            .json(&json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}))
             .send()
             .await
             .unwrap()
@@ -243,5 +265,89 @@ async fn manual_yield_frees_idle_models() {
     let r = h.client.post(format!("{}/api/v1/yield", h.base)).bearer_auth(&h.manage).send().await.unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(h.ledger().await["used_mb"], 0);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_low_key_never_evicts_but_a_normal_key_does() {
+    let h = start("low", vec![engine("a", 4000, 1, 600), engine("b", 4000, 1, 600)]).await;
+    assert_eq!(h.chat("a", json!({})).await.status(), 200);
+
+    let probe = h.client.get(format!("{}/v1/cogitator/load?model=b", h.base)).bearer_auth(&h.low).send().await.unwrap();
+    assert_eq!(probe.status(), 503, "a low key sees b as unavailable while a holds the memory");
+    let normal = h.client.get(format!("{}/v1/cogitator/load?model=b", h.base)).bearer_auth(&h.infer).send().await.unwrap();
+    assert_eq!(normal.status(), 200);
+    assert_eq!(normal.json::<Value>().await.unwrap()["state"], "loadable");
+
+    let deferred = h.chat_as(&h.low, "b").await;
+    assert_eq!(deferred.status(), 503);
+    assert_eq!(deferred.headers()["retry-after"], "5");
+    let body: Value = deferred.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "deferred");
+    assert_eq!(Harness::state_of(&h.ledger().await, "a"), "ready", "a was left alone");
+
+    assert_eq!(h.chat_as(&h.low, "a").await.status(), 200, "a low key may use what is already loaded");
+    assert_eq!(h.chat("b", json!({})).await.status(), 200, "a normal key evicts the idle a");
+    assert_eq!(h.chat_as(&h.low, "a").await.status(), 503, "and now the low key waits for a");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_role_serves_from_its_first_workable_model_and_says_which() {
+    let h = start_with(
+        "role",
+        vec![engine("big", 5000, 1, 600), engine("small", 3000, 1, 600)],
+        vec![role("describe", &["big", "small"])],
+    )
+    .await;
+    let first = h.chat("describe", json!({})).await;
+    assert_eq!(first.status(), 200);
+    assert_eq!(first.headers()["x-cogitator-model"], "big");
+    let models: Value = h.client.get(format!("{}/v1/models", h.base)).bearer_auth(&h.infer).send().await.unwrap().json().await.unwrap();
+    assert!(models["data"].as_array().unwrap().iter().any(|m| m["id"] == "describe" && m["role"] == true));
+    h.finish().await;
+
+    let mut broken = engine("big", 5000, 1, 600);
+    broken.command = "definitely-not-a-real-binary".into();
+    let h = start_with("rolefail", vec![broken, engine("small", 3000, 1, 600)], vec![role("describe", &["big", "small"])]).await;
+    let second = h.chat("describe", json!({})).await;
+    assert_eq!(second.status(), 200, "falls back to the next model in the chain");
+    assert_eq!(second.headers()["x-cogitator-model"], "small");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_low_key_on_a_role_falls_back_to_what_is_already_loaded() {
+    let h = start_with(
+        "lowrole",
+        vec![engine("big", 5000, 1, 600), engine("small", 3000, 1, 600)],
+        vec![role("describe", &["big", "small"])],
+    )
+    .await;
+    let h = std::sync::Arc::new(h);
+    // 5000 and 3000 together exceed the 7000 budget, so big can only load by evicting small
+    assert_eq!(h.chat("small", json!({})).await.status(), 200);
+    let low = h.chat_as(&h.low, "describe").await;
+    assert_eq!(low.status(), 200);
+    assert_eq!(low.headers()["x-cogitator-model"], "small", "big would have evicted small, so the low key takes small");
+    let h = std::sync::Arc::try_unwrap(h).ok().unwrap();
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn discovery_is_served_and_names_models_and_roles() {
+    let h = start_with("disc", vec![engine("a", 2000, 1, 600)], vec![role("describe", &["a"])]).await;
+    let doc: Value = h.client.get(format!("{}/v1/cogitator/discovery", h.base)).bearer_auth(&h.infer).send().await.unwrap().json().await.unwrap();
+    assert_eq!(doc["schema"], 1);
+    assert_eq!(doc["gateway"], h.base);
+    assert_eq!(doc["openai_base"], format!("{}/v1", h.base));
+    assert_eq!(doc["models"][0]["id"], "a");
+    assert_eq!(doc["roles"][0]["name"], "describe");
+    assert!(doc["busy_probe"].as_str().unwrap().contains("{model}"));
+
+    let file = cogitator::discovery::path(&h.dir);
+    cogitator::discovery::write(&h.dir, &doc).unwrap();
+    let read: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    assert_eq!(read, doc);
     h.finish().await;
 }

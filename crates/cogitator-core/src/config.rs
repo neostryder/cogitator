@@ -10,6 +10,15 @@ pub struct Config {
     pub ledger: LedgerConfig,
     #[serde(default)]
     pub engines: Vec<EngineConfig>,
+    #[serde(default)]
+    pub roles: Vec<RoleConfig>,
+}
+
+/// A name clients use instead of a model: the first model in the chain that can serve the request wins.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RoleConfig {
+    pub name: String,
+    pub chain: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -103,6 +112,20 @@ impl Config {
                     e.memory_mb,
                     self.ledger.budget_mb()
                 )));
+            }
+        }
+        let mut names = std::collections::HashSet::new();
+        for r in &self.roles {
+            if r.name.trim().is_empty() || r.chain.is_empty() {
+                return Err(ConfigError::Invalid("a role needs a name and at least one model".into()));
+            }
+            if ids.contains(r.name.as_str()) || !names.insert(r.name.as_str()) {
+                return Err(ConfigError::Invalid(format!("role name {} is already used", r.name)));
+            }
+            for m in &r.chain {
+                if !ids.contains(m.as_str()) {
+                    return Err(ConfigError::Invalid(format!("role {} names unknown model {m}", r.name)));
+                }
             }
         }
         Ok(())

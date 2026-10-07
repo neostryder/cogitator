@@ -5,6 +5,7 @@
 //! std mutex and never across an await.
 
 use cogitator_core::config::{Config, EngineConfig};
+use cogitator_core::keys::Class;
 use cogitator_core::ledger::{Admission, Entry, Ledger};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -22,6 +23,19 @@ pub enum LoadError {
     NoCapacity,
     #[error("engine failed to start: {0}")]
     StartFailed(String),
+    #[error("a low-priority request would have to evict another model")]
+    Deferred,
+}
+
+/// What a probe of a model or role found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// Loaded and not in use; this model would answer now.
+    Idle(String),
+    /// Not loaded, but it would load without evicting anything.
+    Loadable(String),
+    /// Every candidate is busy or would need an eviction this caller may not cause.
+    Busy,
 }
 
 struct Engine {
@@ -36,6 +50,7 @@ pub struct Manager {
     ledger: Mutex<Ledger>,
     admit: tokio::sync::Mutex<()>,
     engines: HashMap<String, Engine>,
+    roles: HashMap<String, Vec<String>>,
     http: reqwest::Client,
 }
 
@@ -91,6 +106,7 @@ impl Manager {
             ledger: Mutex::new(Ledger::new(cfg.ledger.budget_mb())),
             admit: tokio::sync::Mutex::new(()),
             engines,
+            roles: cfg.roles.iter().map(|r| (r.name.clone(), r.chain.clone())).collect(),
             http: reqwest::Client::builder().no_proxy().build().expect("http client"),
         })
     }
@@ -100,7 +116,55 @@ impl Manager {
     }
 
     pub fn has_model(&self, id: &str) -> bool {
-        self.engines.contains_key(id)
+        self.engines.contains_key(id) || self.roles.contains_key(id)
+    }
+
+    /// The models that may serve a name, in order: itself for a model, its chain for a role.
+    pub fn candidates(&self, name: &str) -> Vec<String> {
+        if self.engines.contains_key(name) {
+            vec![name.to_string()]
+        } else {
+            self.roles.get(name).cloned().unwrap_or_default()
+        }
+    }
+
+    pub fn role_names(&self) -> Vec<(String, Vec<String>)> {
+        let mut roles: Vec<_> = self.roles.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        roles.sort();
+        roles
+    }
+
+    pub fn model_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.engines.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn engine_config(&self, id: &str) -> Option<&EngineConfig> {
+        self.engines.get(id).map(|e| &e.cfg)
+    }
+
+    /// Reports whether a request for `name` could be served right now, without loading or evicting anything.
+    pub fn probe(&self, name: &str, class: Class) -> Probe {
+        let ledger = self.ledger.lock().unwrap();
+        for id in self.candidates(name) {
+            let cfg = &self.engines[&id].cfg;
+            match ledger.entries().iter().find(|e| e.id == id) {
+                Some(e) if e.in_flight == 0 => return Probe::Idle(id),
+                Some(_) => continue,
+                None => {
+                    let admit = ledger.plan(&id, cfg.memory_mb, cfg.priority);
+                    let ok = match class {
+                        Class::Low => admit == Admission::Fits,
+                        Class::Normal => admit != Admission::NoCapacity,
+                    };
+                    if ok {
+                        return Probe::Loadable(id);
+                    }
+                }
+            }
+        }
+        Probe::Busy
     }
 
     pub fn view(&self) -> LedgerView {
@@ -139,8 +203,36 @@ impl Manager {
         Some(Lease { manager: self.clone(), id: id.to_string(), port: self.engines[id].cfg.port })
     }
 
+    /// Serves a name from the first candidate that can take the request, and says which one it was.
+    pub async fn ensure_any(self: &Arc<Self>, name: &str, class: Class) -> Result<(Lease, String), LoadError> {
+        let candidates = self.candidates(name);
+        if candidates.is_empty() {
+            return Err(LoadError::NotFound);
+        }
+        let mut worst: Option<LoadError> = None;
+        for id in candidates {
+            match self.ensure_loaded(&id, class).await {
+                Ok(lease) => return Ok((lease, id)),
+                Err(e) => {
+                    tracing::warn!(model = %id, error = %e, "candidate could not serve, trying the next");
+                    let rank = |e: &LoadError| match e {
+                        LoadError::Deferred => 3,
+                        LoadError::NoCapacity => 2,
+                        LoadError::StartFailed(_) => 1,
+                        LoadError::NotFound => 0,
+                    };
+                    if worst.as_ref().is_none_or(|w| rank(&e) > rank(w)) {
+                        worst = Some(e);
+                    }
+                }
+            }
+        }
+        Err(worst.unwrap_or(LoadError::NotFound))
+    }
+
     /// Returns a lease on a running engine, loading it (and evicting idle, less important models) if needed.
-    pub async fn ensure_loaded(self: &Arc<Self>, id: &str) -> Result<Lease, LoadError> {
+    /// A low-class caller may load only when nothing has to be evicted.
+    pub async fn ensure_loaded(self: &Arc<Self>, id: &str, class: Class) -> Result<Lease, LoadError> {
         let engine = self.engines.get(id).ok_or(LoadError::NotFound)?;
         let _own = engine.load_lock.lock().await;
         if let Some(lease) = self.try_lease(id) {
@@ -156,6 +248,7 @@ impl Manager {
             let mut ledger = self.ledger.lock().unwrap();
             let victims = match ledger.plan(id, engine.cfg.memory_mb, engine.cfg.priority) {
                 Admission::Fits => Vec::new(),
+                Admission::Evict(_) if class == Class::Low => return Err(LoadError::Deferred),
                 Admission::Evict(v) => v,
                 Admission::NoCapacity => return Err(LoadError::NoCapacity),
             };

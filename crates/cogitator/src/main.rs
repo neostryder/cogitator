@@ -5,7 +5,7 @@ use cogitator::installer;
 use cogitator::manager::{self, Manager};
 use cogitator_core::manifest::Manifest;
 use cogitator_core::config::Config;
-use cogitator_core::keys::{KeyStore, Scope};
+use cogitator_core::keys::{Class, KeyStore, Scope};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -70,11 +70,22 @@ enum KeysCmd {
         name: String,
         #[arg(long, default_value = "infer", value_parser = parse_scope)]
         scope: Scope,
+        /// A low key never causes another model to be evicted; its work waits instead.
+        #[arg(long, default_value = "normal", value_parser = parse_class)]
+        class: Class,
     },
     Ls,
     Revoke {
         id: String,
     },
+}
+
+fn parse_class(s: &str) -> Result<Class, String> {
+    match s {
+        "normal" => Ok(Class::Normal),
+        "low" => Ok(Class::Low),
+        _ => Err("class must be normal or low".into()),
+    }
 }
 
 fn parse_scope(s: &str) -> Result<Scope, String> {
@@ -106,16 +117,16 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Cmd::Check => println!("config ok: {} engine(s)", cfg.engines.len()),
-        Cmd::Keys(KeysCmd::New { name, scope }) => {
+        Cmd::Keys(KeysCmd::New { name, scope, class }) => {
             let mut store = KeyStore::open(&keys_path)?;
-            let secret = store.create(&name, scope)?;
+            let secret = store.create_with_class(&name, scope, class)?;
             println!("{secret}");
             eprintln!("this key is shown once; store it now");
         }
         Cmd::Keys(KeysCmd::Ls) => {
             let store = KeyStore::open(&keys_path)?;
             for k in store.list() {
-                println!("{}  {:<16} {:?}  {}...{}", k.id, k.name, k.scope, k.prefix, if k.revoked { "  revoked" } else { "" });
+                println!("{}  {:<16} {:?}  {:?}  {}...{}", k.id, k.name, k.scope, k.class, k.prefix, if k.revoked { "  revoked" } else { "" });
             }
         }
         Cmd::Keys(KeysCmd::Revoke { id }) => {
@@ -159,7 +170,9 @@ async fn main() -> Result<()> {
         Cmd::Serve => {
             let manager = Manager::new(&cfg);
             manager::spawn_idle_sweeper(manager.clone());
-            let state = gateway::app_state(manager.clone(), keys_path)?;
+            let state = gateway::app_state(manager.clone(), keys_path)?.with_listen(&cfg.listen);
+            let doc = cogitator::discovery::build(&manager, &cfg.listen);
+            cogitator::discovery::write(&cfg.data_dir, &doc).context("writing the discovery file")?;
             let listener = tokio::net::TcpListener::bind(&cfg.listen).await.with_context(|| format!("binding {}", cfg.listen))?;
             tracing::info!(listen = %cfg.listen, "cogitator is up");
             axum::serve(listener, gateway::router(state))

@@ -29,6 +29,21 @@ enum Cmd {
     Engines(EnginesCmd),
     #[command(subcommand)]
     Models(ModelsCmd),
+    /// Review and decide install requests from agents (needs a manage key in COGITATOR_KEY or COGITATOR_KEY_FILE).
+    #[command(subcommand)]
+    Installs(InstallsCmd),
+    /// Serve the MCP tools over stdio for an AI agent (needs an infer key in COGITATOR_KEY or COGITATOR_KEY_FILE).
+    Mcp,
+}
+
+#[derive(Subcommand)]
+enum InstallsCmd {
+    /// List install requests and their status.
+    Ls,
+    /// Approve a request: the download starts now.
+    Approve { id: String },
+    /// Deny a request.
+    Deny { id: String },
 }
 
 #[derive(Subcommand)]
@@ -211,6 +226,36 @@ async fn main() -> Result<()> {
             let rec = installer::pull_url(&client, &cfg.data_dir, &url, name.as_deref(), sha256.as_deref(), &show_progress).await?;
             eprintln!();
             println!("{} ({:?}, sha256 {})", rec.path.display(), rec.trust, rec.sha256);
+        }
+        Cmd::Mcp => {
+            let gw = cogitator::client::Gateway::from_env(&cfg.listen)?;
+            cogitator::mcp::serve(gw).await?;
+        }
+        Cmd::Installs(cmd) => {
+            let gw = cogitator::client::Gateway::from_env(&cfg.listen)?;
+            match cmd {
+                InstallsCmd::Ls => {
+                    let list = gw.get("/v1/cogitator/installs").await?;
+                    for r in list["requests"].as_array().into_iter().flatten() {
+                        println!(
+                            "{}  {:<9} {:<26} by {}  {}",
+                            r["id"].as_str().unwrap_or(""),
+                            r["status"].as_str().unwrap_or(""),
+                            r["catalog_id"].as_str().unwrap_or(""),
+                            r["requested_by"].as_str().unwrap_or(""),
+                            r["error"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+                InstallsCmd::Approve { id } => {
+                    let r = gw.post(&format!("/api/v1/installs/{id}/approve"), &serde_json::json!({})).await?;
+                    println!("{} is {}", r["catalog_id"].as_str().unwrap_or(&id), r["status"].as_str().unwrap_or("approved"));
+                }
+                InstallsCmd::Deny { id } => {
+                    let r = gw.post(&format!("/api/v1/installs/{id}/deny"), &serde_json::json!({})).await?;
+                    println!("{} is {}", r["catalog_id"].as_str().unwrap_or(&id), r["status"].as_str().unwrap_or("denied"));
+                }
+            }
         }
         Cmd::Serve => {
             let manager = Manager::new(&cfg);

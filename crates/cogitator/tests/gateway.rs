@@ -453,3 +453,48 @@ async fn installs_are_requested_by_agents_and_decided_by_the_owner() {
     assert!(last["error"].as_str().unwrap().len() > 3);
     h.finish().await;
 }
+
+async fn rpc(gw: &cogitator::client::Gateway, method: &str, params: Value) -> Value {
+    let msg = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    cogitator::mcp::handle(gw, &msg).await.expect("a response")
+}
+
+fn tool_text(resp: &Value) -> Value {
+    serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn the_mcp_tools_call_the_gateway_as_the_key_holder() {
+    let h = start_with("mcp", vec![engine("chatty", 2000, 1, 600), engine("whisper", 1500, 1, 600)], vec![role("listen", &["whisper"])]).await;
+    let gw = cogitator::client::Gateway::new(&h.base, &h.infer).unwrap();
+
+    let init = rpc(&gw, "initialize", json!({"protocolVersion": "2025-06-18"})).await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "cogitator");
+    let list = rpc(&gw, "tools/list", json!({})).await;
+    let names: Vec<_> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"cogitator_chat") && names.contains(&"cogitator_request_install"));
+    assert!(!names.iter().any(|n| n.contains("approve")), "approval is the owner's, not a tool");
+    assert!(cogitator::mcp::handle(&gw, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await.is_none());
+
+    let models = rpc(&gw, "tools/call", json!({"name": "cogitator_models", "arguments": {}})).await;
+    assert!(tool_text(&models)["data"].as_array().unwrap().iter().any(|m| m["id"] == "listen"));
+
+    let chat = rpc(&gw, "tools/call", json!({"name": "cogitator_chat", "arguments": {"model": "chatty", "prompt": "hi"}})).await;
+    let out = tool_text(&chat);
+    assert_eq!(out["text"], "hello");
+    assert_eq!(out["served_by"], "chatty");
+
+    let wav = h.dir.join("a.wav");
+    std::fs::write(&wav, b"RIFFfakeaudio").unwrap();
+    let heard = rpc(&gw, "tools/call", json!({"name": "cogitator_transcribe", "arguments": {"model": "listen", "path": wav.to_string_lossy()}})).await;
+    assert_eq!(tool_text(&heard)["text"], "hello from audio");
+
+    let req = rpc(&gw, "tools/call", json!({"name": "cogitator_request_install", "arguments": {"catalog_id": "nomic-embed-text-v1.5"}})).await;
+    assert_eq!(tool_text(&req)["status"], "pending");
+
+    let denied = rpc(&gw, "tools/call", json!({"name": "cogitator_ledger", "arguments": {}})).await;
+    assert_eq!(denied["result"]["isError"], true, "an infer key cannot read the ledger");
+    let unknown = rpc(&gw, "nonsense", json!({})).await;
+    assert_eq!(unknown["error"]["code"], -32601);
+    h.finish().await;
+}

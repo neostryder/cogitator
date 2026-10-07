@@ -18,6 +18,15 @@ struct Args {
     startup_delay_ms: u64,
     #[arg(long, default_value = "fake")]
     name: String,
+    /// Exit the process on the first chat request, to imitate an engine that crashes mid-request.
+    #[arg(long)]
+    crash_on_chat: bool,
+}
+
+#[derive(Clone)]
+struct Fake {
+    name: String,
+    crash: bool,
 }
 
 #[tokio::main]
@@ -28,12 +37,15 @@ async fn main() {
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/embeddings", post(embeddings))
-        .with_state(args.name);
+        .with_state(Fake { name: args.name, crash: args.crash_on_chat });
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await.expect("bind");
     axum::serve(listener, app).await.expect("serve");
 }
 
-async fn chat(State(name): State<String>, Json(body): Json<Value>) -> Response {
+async fn chat(State(Fake { name, crash }): State<Fake>, Json(body): Json<Value>) -> Response {
+    if crash {
+        std::process::exit(1);
+    }
     if let Some(ms) = body.get("sleep_ms").and_then(Value::as_u64) {
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
@@ -55,6 +67,6 @@ async fn chat(State(name): State<String>, Json(body): Json<Value>) -> Response {
         .into_response()
 }
 
-async fn embeddings(State(name): State<String>, Json(body): Json<Value>) -> Json<Value> {
+async fn embeddings(State(Fake { name, .. }): State<Fake>, Json(body): Json<Value>) -> Json<Value> {
     Json(json!({"model": body.get("model"), "served_by": name, "data": [{"embedding": [0.1, 0.2, 0.3]}]}))
 }

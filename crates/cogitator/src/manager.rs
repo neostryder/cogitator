@@ -205,7 +205,12 @@ impl Manager {
 
     /// Serves a name from the first candidate that can take the request, and says which one it was.
     pub async fn ensure_any(self: &Arc<Self>, name: &str, class: Class) -> Result<(Lease, String), LoadError> {
-        let candidates = self.candidates(name);
+        self.ensure_any_except(name, class, &[]).await
+    }
+
+    /// Like `ensure_any`, but never tries the models in `skip` (ones that just failed this request).
+    pub async fn ensure_any_except(self: &Arc<Self>, name: &str, class: Class, skip: &[String]) -> Result<(Lease, String), LoadError> {
+        let candidates: Vec<String> = self.candidates(name).into_iter().filter(|c| !skip.contains(c)).collect();
         if candidates.is_empty() {
             return Err(LoadError::NotFound);
         }
@@ -322,6 +327,14 @@ impl Manager {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Called when an engine that the ledger says is running stops answering (it crashed or was killed).
+    /// Frees its memory so the next request starts it again.
+    pub async fn report_dead(self: &Arc<Self>, id: &str) {
+        let _admit = self.admit.lock().await;
+        self.ledger.lock().unwrap().remove(id);
+        self.kill(id).await;
     }
 
     async fn kill(&self, id: &str) {

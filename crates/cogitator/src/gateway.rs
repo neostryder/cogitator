@@ -181,34 +181,42 @@ async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>
         return error(StatusCode::BAD_REQUEST, "missing_model", "request needs a model field");
     };
 
-    let (lease, served_by) = match state.manager.ensure_any(&model, class).await {
-        Ok(l) => l,
-        Err(LoadError::NotFound) => return error(StatusCode::NOT_FOUND, "model_not_found", "no such model"),
-        Err(LoadError::Deferred) => {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "deferred",
-                "low-priority work waits until a model can load without evicting another",
-            );
-        }
-        Err(LoadError::NoCapacity) => return error(StatusCode::SERVICE_UNAVAILABLE, "no_capacity", "not enough memory right now"),
-        Err(LoadError::StartFailed(why)) => {
-            tracing::error!(%model, %why, "engine start failed");
-            return error(StatusCode::SERVICE_UNAVAILABLE, "engine_unavailable", "engine failed to start");
-        }
-    };
-
     let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-    let url = format!("http://127.0.0.1:{}{}", lease.port, path);
-    let mut upstream = state.manager.http().request(parts.method.clone(), url).body(bytes);
-    if let Some(ct) = parts.headers.get(header::CONTENT_TYPE) {
-        upstream = upstream.header(header::CONTENT_TYPE, ct);
-    }
-    let resp = match upstream.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!(%model, error = %e, "engine request failed");
-            return error(StatusCode::BAD_GATEWAY, "engine_error", "engine did not answer");
+    let mut failed: Vec<String> = Vec::new();
+    let (lease, served_by, resp) = loop {
+        let (lease, served_by) = match state.manager.ensure_any_except(&model, class, &failed).await {
+            Ok(l) => l,
+            Err(LoadError::NotFound) if !failed.is_empty() => {
+                return error(StatusCode::BAD_GATEWAY, "engine_error", "engine did not answer");
+            }
+            Err(LoadError::NotFound) => return error(StatusCode::NOT_FOUND, "model_not_found", "no such model"),
+            Err(LoadError::Deferred) => {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "deferred",
+                    "low-priority work waits until a model can load without evicting another",
+                );
+            }
+            Err(LoadError::NoCapacity) => return error(StatusCode::SERVICE_UNAVAILABLE, "no_capacity", "not enough memory right now"),
+            Err(LoadError::StartFailed(why)) => {
+                tracing::error!(%model, %why, "engine start failed");
+                return error(StatusCode::SERVICE_UNAVAILABLE, "engine_unavailable", "engine failed to start");
+            }
+        };
+        let url = format!("http://127.0.0.1:{}{}", lease.port, path);
+        let mut upstream = state.manager.http().request(parts.method.clone(), url).body(bytes.clone());
+        if let Some(ct) = parts.headers.get(header::CONTENT_TYPE) {
+            upstream = upstream.header(header::CONTENT_TYPE, ct);
+        }
+        match upstream.send().await {
+            Ok(resp) => break (lease, served_by, resp),
+            Err(e) => {
+                tracing::error!(%model, served_by = %served_by, error = %e, "engine request failed");
+                // The ledger believed this engine was running. Free it so it starts fresh, and try the next in the chain.
+                drop(lease);
+                state.manager.report_dead(&served_by).await;
+                failed.push(served_by);
+            }
         }
     };
 

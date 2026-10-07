@@ -317,6 +317,23 @@ async fn a_role_serves_from_its_first_workable_model_and_says_which() {
 }
 
 #[tokio::test]
+async fn a_crashed_engine_is_freed_and_the_role_falls_back() {
+    let mut flaky = engine("big", 5000, 1, 600);
+    flaky.args.push("--crash-on-chat".into());
+    let h = start_with("crash", vec![flaky, engine("small", 1000, 1, 600)], vec![role("describe", &["big", "small"])]).await;
+    let r = h.chat("describe", json!({})).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-cogitator-model"], "small", "the chain moved on after big died");
+    let l = h.ledger().await;
+    assert_eq!(Harness::state_of(&l, "big"), "installed", "the dead engine no longer holds memory");
+    assert_eq!(l["used_mb"], 1000);
+
+    let direct = h.chat("big", json!({})).await;
+    assert_eq!(direct.status(), 502, "asking for the broken model alone reports the failure");
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn a_low_key_on_a_role_falls_back_to_what_is_already_loaded() {
     let h = start_with(
         "lowrole",

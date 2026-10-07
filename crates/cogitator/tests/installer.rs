@@ -204,3 +204,65 @@ async fn direct_url_enforces_a_given_hash_and_records_one_otherwise() {
     assert_eq!(open.trust, Trust::FirstDownload);
     assert_eq!(open.sha256, sha(&data));
 }
+
+const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn entry_for(data: &[u8], declared: &str) -> cogitator_core::catalog::CatalogModel {
+    use cogitator_core::catalog::{CatalogFile, CatalogModel};
+    CatalogModel {
+        id: "demo".into(),
+        title: "Demo".into(),
+        kind: "text".into(),
+        source: "hf:org/repo".into(),
+        revision: REV.into(),
+        license: "apache-2.0".into(),
+        base: "org/base".into(),
+        provenance: "test".into(),
+        memory_mb: 100,
+        files: vec![CatalogFile { path: "m/model.gguf".into(), sha256: declared.into(), size: data.len() as u64, role: "model".into() }],
+    }
+}
+
+#[tokio::test]
+async fn pulls_a_catalog_model_and_records_it_as_pinned() {
+    let data = b"catalog-weights".to_vec();
+    let (base, _) = serve(vec![(format!("org/repo/resolve/{REV}/m/model.gguf"), data.clone())], true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let entry = entry_for(&data, &sha(&data));
+    let recs = installer::pull_catalog(&reqwest::Client::new(), dir.path(), &base, &entry, NOOP).await.unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].trust, Trust::Pinned);
+    assert_eq!(recs[0].catalog.as_deref(), Some("demo"));
+    assert_eq!(std::fs::read(&recs[0].path).unwrap(), data);
+    assert_eq!(ModelLock::load(dir.path()).unwrap().models.len(), 1);
+}
+
+#[tokio::test]
+async fn refuses_a_catalog_file_that_does_not_match_its_pin() {
+    let data = b"catalog-weights".to_vec();
+    let (base, _) = serve(vec![(format!("org/repo/resolve/{REV}/m/model.gguf"), data.clone())], true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let entry = entry_for(&data, &sha(b"something else"));
+    let err = installer::pull_catalog(&reqwest::Client::new(), dir.path(), &base, &entry, NOOP).await.unwrap_err();
+    assert!(err.to_string().contains("hash mismatch"), "{err}");
+    assert!(ModelLock::load(dir.path()).unwrap().models.is_empty(), "a refused file is never recorded");
+}
+
+#[test]
+fn adopts_files_already_on_disk_only_when_they_match() {
+    let data = b"already-here".to_vec();
+    let data_dir = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(folder.path()).unwrap();
+    std::fs::write(folder.path().join("model.gguf"), &data).unwrap();
+
+    let good = entry_for(&data, &sha(&data));
+    let recs = installer::adopt_catalog(data_dir.path(), &good, folder.path()).unwrap();
+    assert_eq!(recs[0].path, folder.path().join("model.gguf"), "the file stays where it is");
+    assert_eq!(recs[0].trust, Trust::Pinned);
+
+    let bad = entry_for(&data, &sha(b"other"));
+    assert!(installer::adopt_catalog(data_dir.path(), &bad, folder.path()).is_err());
+    let missing = entry_for(&data, &sha(&data));
+    assert!(installer::adopt_catalog(data_dir.path(), &missing, data_dir.path()).is_err());
+}

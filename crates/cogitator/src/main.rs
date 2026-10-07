@@ -54,6 +54,12 @@ enum ModelsCmd {
         #[arg(long)]
         revision: Option<String>,
     },
+    /// List the pinned models this version knows.
+    Catalog,
+    /// Download a catalog model at its pinned commit and verify every file against the pin.
+    Pull { id: String },
+    /// Record a catalog model whose files are already in a folder, after checking each against the pin.
+    Adopt { id: String, folder: PathBuf },
     /// Download a model file from a direct URL.
     Url {
         url: String,
@@ -167,6 +173,31 @@ async fn main() -> Result<()> {
             let lock = installer::ModelLock::load(&cfg.data_dir)?;
             for m in &lock.models {
                 println!("{:<48} {:>8} MB  {:?}  {}", m.name, m.size / 1_000_000, m.trust, m.source);
+            }
+        }
+        Cmd::Models(ModelsCmd::Catalog) => {
+            let catalog = cogitator_core::catalog::Catalog::bundled();
+            for m in &catalog.models {
+                let mb: u64 = m.files.iter().map(|f| f.size).sum::<u64>() / 1_000_000;
+                println!("{:<26} {:<10} {:>6} MB  {}", m.id, m.kind, mb, m.title);
+                println!("    {}  {}  {}", m.source, m.license, m.provenance);
+            }
+        }
+        Cmd::Models(ModelsCmd::Pull { id }) => {
+            let catalog = cogitator_core::catalog::Catalog::bundled();
+            let entry = catalog.get(&id)?;
+            let client = http_client()?;
+            let recs = installer::pull_catalog(&client, &cfg.data_dir, &installer::hf_endpoint(), entry, &show_progress).await?;
+            eprintln!();
+            for r in recs {
+                println!("{} ({:?}, sha256 {})", r.path.display(), r.trust, r.sha256);
+            }
+        }
+        Cmd::Models(ModelsCmd::Adopt { id, folder }) => {
+            let catalog = cogitator_core::catalog::Catalog::bundled();
+            let entry = catalog.get(&id)?;
+            for r in installer::adopt_catalog(&cfg.data_dir, entry, &folder)? {
+                println!("{} ({:?}, sha256 {})", r.path.display(), r.trust, r.sha256);
             }
         }
         Cmd::Models(ModelsCmd::Hf { repo, file, revision }) => {

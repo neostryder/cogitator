@@ -1,0 +1,55 @@
+# Pinned model catalog: each entry names an exact Hugging Face commit and the SHA-256 of every file.
+# A pull verifies each file against the pin, so a changed or tampered upstream file is refused.
+
+[[model]]
+id = "gemma-4-e4b-it-qat"
+title = "Gemma 4 E4B instruct, QAT, UD-Q4_K_XL, with vision"
+kind = "text"
+source = "hf:unsloth/gemma-4-E4B-it-qat-GGUF"
+revision = "8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265"
+license = "apache-2.0"
+base = "google/gemma-4-E4B-it-qat-q4_0-unquantized"
+provenance = "Unsloth's dynamic quantization of Google's quantization-aware-trained Gemma 4 E4B."
+memory_mb = 6500
+[[model.file]]
+path = "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf"
+sha256 = "df0fd4ee07072c607c29a0a1cb4f98918426cca12f45a2776bdd6ee6d09a4de3"
+size = 4215695776
+role = "model"
+[[model.file]]
+path = "mmproj-BF16.gguf"
+sha256 = "7c9bafa27f82d658eda805c1d82ef62bb0368e1ff75f64f77de58ad318beaaf9"
+size = 991552320
+role = "mmproj"
+
+[[model]]
+id = "gemma-4-12b-uncensored"
+title = "Gemma 4 12B uncensored, Q5_K_M"
+kind = "text"
+source = "hf:mradermacher/Gemma-4-12B-uncensored-bf16-GGUF"
+revision = "a460791dd9bfcea0a146603f683c7c8937552785"
+license = "apache-2.0"
+base = "lemuralabs/Gemma-4-12B-uncensored-bf16"
+provenance = "Third-party fine-tune by lemuralabs (not Google), quantized to GGUF by mradermacher. The weights are the fine-tuner's; the pin proves only that the file is the one published at this commit."
+memory_mb = 7000
+[[model.file]]
+path = "Gemma-4-12B-uncensored-bf16.Q5_K_M.gguf"
+sha256 = "175203b8f61b7e65779a3a8717c8e3117b0038cd862f8bf088144eece7434099"
+size = 8547268288
+role = "model"
+
+[[model]]
+id = "nomic-embed-text-v1.5"
+title = "Nomic Embed Text v1.5, Q4_K_M (768-dimension embeddings)"
+kind = "embedding"
+source = "hf:nomic-ai/nomic-embed-text-v1.5-GGUF"
+revision = "0188c9bf409793f810680a5a431e7b899c46104c"
+license = "apache-2.0"
+base = "nomic-ai/nomic-embed-text-v1.5"
+provenance = "Published by Nomic AI, the model's authors."
+memory_mb = 0
+[[model.file]]
+path = "nomic-embed-text-v1.5.Q4_K_M.gguf"
+sha256 = "d4e388894e09cf3816e8b0896d81d265b55e7a9fff9ab03fe8bf4ef5e11295ac"
+size = 84106624
+role = "model"

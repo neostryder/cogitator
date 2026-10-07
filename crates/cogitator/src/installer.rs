@@ -1,6 +1,7 @@
 //! Installs pinned engine builds and records downloaded model weights in a lock file.
 
 use crate::fetch::{self, FetchError};
+use cogitator_core::catalog::{CatalogFile, CatalogModel};
 use cogitator_core::manifest::{EngineSpec, Manifest, ManifestError, Unpack, host_platform};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -111,6 +112,9 @@ pub struct ModelRecord {
     pub size: u64,
     pub trust: Trust,
     pub path: PathBuf,
+    /// The catalog entry this file came from, when it did.
+    #[serde(default)]
+    pub catalog: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -228,6 +232,7 @@ pub async fn pull_hf(
         size: got.size,
         trust,
         path: dest,
+        catalog: None,
     };
     let mut lock = ModelLock::load(data_dir)?;
     lock.upsert(rec.clone());
@@ -253,9 +258,68 @@ pub async fn pull_url(
     let report = move |done: u64, total: Option<u64>| progress(&label, done, total);
     let got = fetch::download(client, url, &dest, sha256, &report).await?;
     let trust = if sha256.is_some() { Trust::Declared } else { Trust::FirstDownload };
-    let rec = ModelRecord { name, source: format!("url:{url}"), revision: None, sha256: got.sha256, size: got.size, trust, path: dest };
+    let rec = ModelRecord { name, source: format!("url:{url}"), revision: None, sha256: got.sha256, size: got.size, trust, path: dest, catalog: None };
     let mut lock = ModelLock::load(data_dir)?;
     lock.upsert(rec.clone());
     lock.save(data_dir)?;
     Ok(rec)
+}
+
+fn catalog_record(entry: &CatalogModel, file: &CatalogFile, path: PathBuf) -> ModelRecord {
+    ModelRecord {
+        name: file.path.rsplit('/').next().unwrap_or(&file.path).to_string(),
+        source: entry.source.clone(),
+        revision: Some(entry.revision.clone()),
+        sha256: file.sha256.clone(),
+        size: file.size,
+        trust: Trust::Pinned,
+        path,
+        catalog: Some(entry.id.clone()),
+    }
+}
+
+/// Downloads every file of a catalog entry at its pinned commit. A file that does not match its pin is refused and deleted.
+pub async fn pull_catalog(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    endpoint: &str,
+    entry: &CatalogModel,
+    progress: Progress<'_>,
+) -> Result<Vec<ModelRecord>, InstallError> {
+    let mut records = Vec::new();
+    for file in &entry.files {
+        let name = file_name_of(&file.path)?;
+        let dest = data_dir.join("models").join(entry.repo().replace('/', "__")).join(&name);
+        let url = format!("{endpoint}/{}/resolve/{}/{}", entry.repo(), entry.revision, file.path);
+        let label = name.clone();
+        let report = move |done: u64, total: Option<u64>| progress(&label, done, total);
+        fetch::download(client, &url, &dest, Some(&file.sha256), &report).await?;
+        records.push(catalog_record(entry, file, dest));
+    }
+    let mut lock = ModelLock::load(data_dir)?;
+    for r in &records {
+        lock.upsert(r.clone());
+    }
+    lock.save(data_dir)?;
+    Ok(records)
+}
+
+/// Records files that are already on disk (an LM Studio folder, say) when they match the catalog pin, without copying them.
+pub fn adopt_catalog(data_dir: &Path, entry: &CatalogModel, folder: &Path) -> Result<Vec<ModelRecord>, InstallError> {
+    let mut records = Vec::new();
+    for file in &entry.files {
+        let name = file_name_of(&file.path)?;
+        let path = folder.join(&name);
+        if !path.is_file() {
+            return Err(InstallError::Other(format!("{} is not in {}", name, folder.display())));
+        }
+        cogitator_core::hashing::verify_file(&path, &file.sha256).map_err(|e| InstallError::Other(format!("{name}: {e}")))?;
+        records.push(catalog_record(entry, file, path));
+    }
+    let mut lock = ModelLock::load(data_dir)?;
+    for r in &records {
+        lock.upsert(r.clone());
+    }
+    lock.save(data_dir)?;
+    Ok(records)
 }

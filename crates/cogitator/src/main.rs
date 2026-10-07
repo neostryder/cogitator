@@ -108,11 +108,25 @@ fn show_progress(name: &str, done: u64, total: Option<u64>) {
     }
 }
 
+/// The server logs to `<data_dir>/logs/cogitator.log` so it can run with no console; other commands log to the terminal.
+fn init_logging(cfg: &Config, to_file: bool) {
+    if to_file {
+        let dir = cfg.data_dir.join("logs");
+        let file = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::OpenOptions::new().create(true).append(true).open(dir.join("cogitator.log")));
+        if let Ok(f) = file {
+            tracing_subscriber::fmt().with_ansi(false).with_writer(std::sync::Mutex::new(f)).init();
+            return;
+        }
+    }
+    tracing_subscriber::fmt::init();
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
     let cli = Cli::parse();
     let cfg = Config::load(&cli.config).with_context(|| format!("loading {}", cli.config.display()))?;
+    init_logging(&cfg, matches!(cli.command, Cmd::Serve));
     let keys_path = cfg.data_dir.join("keys.json");
 
     match cli.command {

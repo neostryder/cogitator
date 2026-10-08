@@ -23,6 +23,27 @@ size = 991552320
 role = "mmproj"
 
 [[model]]
+id = "gemma-4-e2b-it-qat"
+title = "Gemma 4 E2B instruct, QAT, UD-Q4_K_XL, with vision"
+kind = "text"
+source = "hf:unsloth/gemma-4-E2B-it-qat-GGUF"
+revision = "66a399f68ddd113b06dff02fca9523e55465d11d"
+license = "apache-2.0"
+base = "google/gemma-4-E2B-it-qat-q4_0-unquantized"
+provenance = "Unsloth's dynamic quantization of Google's quantization-aware-trained Gemma 4 E2B."
+memory_mb = 4000
+[[model.file]]
+path = "gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf"
+sha256 = "e531007218dfab990486a5de7676a6932d6ea8dea233d1f698d7c21cf8a16889"
+size = 2620370976
+role = "model"
+[[model.file]]
+path = "mmproj-BF16.gguf"
+sha256 = "38b33846f56426cd650e0e574d78de125abdfcedf35c0d7f6929f6ffe26efe02"
+size = 986833728
+role = "mmproj"
+
+[[model]]
 id = "gemma-4-12b-uncensored"
 title = "Gemma 4 12B uncensored, Q5_K_M"
 kind = "text"

@@ -40,7 +40,7 @@ async fn start(tag: &str, engines: Vec<EngineConfig>) -> Harness {
 }
 
 fn role(name: &str, chain: &[&str]) -> RoleConfig {
-    RoleConfig { name: name.into(), chain: chain.iter().map(|c| c.to_string()).collect() }
+    RoleConfig { name: name.into(), chain: chain.iter().map(|c| c.to_string()).collect(), degrade: Default::default() }
 }
 
 async fn start_with(tag: &str, engines: Vec<EngineConfig>, roles: Vec<RoleConfig>) -> Harness {
@@ -53,11 +53,25 @@ async fn start_full(
     roles: Vec<RoleConfig>,
     register: std::collections::HashMap<String, cogitator_core::config::RegisterTemplate>,
 ) -> Harness {
+    start_node(tag, "test", engines, roles, register, Vec::new()).await
+}
+
+/// One machine of a fleet: its own name, engines, roles and peers, listening on a free port.
+async fn start_node(
+    tag: &str,
+    name: &str,
+    engines: Vec<EngineConfig>,
+    roles: Vec<RoleConfig>,
+    register: std::collections::HashMap<String, cogitator_core::config::RegisterTemplate>,
+    peers: Vec<cogitator_core::config::PeerConfig>,
+) -> Harness {
     let dir = std::env::temp_dir().join(format!("cog-gw-{}-{}", tag, std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = Config {
         listen: "127.0.0.1:0".into(),
+        name: Some(name.into()),
+        peers,
         data_dir: dir.clone(),
         ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000 },
         engines,
@@ -75,7 +89,9 @@ async fn start_full(
     let manager = Manager::new(&cfg);
     cogitator::manager::spawn_idle_sweeper(manager.clone());
     let installs = cogitator::installs::InstallQueue::open(dir.clone(), "http://127.0.0.1:9".into());
-    let state = gateway::app_state(manager.clone(), keys_path).unwrap().with_installs(installs);
+    let fleet = std::sync::Arc::new(cogitator::fleet::Fleet::from_config(&cfg).unwrap());
+    fleet.spawn_poller();
+    let state = gateway::app_state(manager.clone(), keys_path).unwrap().with_installs(installs).with_fleet(fleet);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let state = state.with_listen(&listener.local_addr().unwrap().to_string());
@@ -569,4 +585,238 @@ async fn a_model_an_engine_already_runs_is_not_registered_a_second_time() {
     std::fs::write(h.dir.join("models").join("lock.json"), serde_json::to_vec(&record).unwrap()).unwrap();
     assert!(h.manager.register_installed().is_empty());
     assert_eq!(h.manager.model_ids(), vec!["hand-written-name".to_string()]);
+}
+
+// ---- fleet: several machines behind one front door ----
+
+fn broken(id: &str) -> EngineConfig {
+    EngineConfig { command: "/no/such/engine".into(), ..engine(id, 1000, 1, 600) }
+}
+
+fn peer_of(name: &str, far: &Harness) -> cogitator_core::config::PeerConfig {
+    cogitator_core::config::PeerConfig { name: name.into(), url: far.base.clone(), key: Some(far.manage.clone()), key_file: None }
+}
+
+fn refusing(name: &str, chain: &[&str]) -> RoleConfig {
+    RoleConfig { degrade: cogitator_core::config::Degrade::Refuse, ..role(name, chain) }
+}
+
+async fn node(tag: &str, name: &str, engines: Vec<EngineConfig>, roles: Vec<RoleConfig>, peers: Vec<cogitator_core::config::PeerConfig>) -> Harness {
+    start_node(tag, name, engines, roles, Default::default(), peers).await
+}
+
+/// Waits until the poller has heard from the peer, so `/v1/models` and `/api/v1/hosts` have its answer.
+async fn wait_for_peer_models(h: &Harness, id: &str) {
+    for _ in 0..40 {
+        let v: Value = h.client.get(format!("{}/v1/models", h.base)).bearer_auth(&h.infer).send().await.unwrap().json().await.unwrap();
+        if v["data"].as_array().unwrap().iter().any(|m| m["id"] == id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{id} never appeared in /v1/models");
+}
+
+#[tokio::test]
+async fn a_role_falls_over_to_a_peer_and_says_where_it_was_served() {
+    let far = node("fleet-far", "far", vec![engine("beta", 2000, 1, 600)], vec![], vec![]).await;
+    let near = node(
+        "fleet-near",
+        "near",
+        vec![broken("alpha")],
+        vec![role("main", &["alpha", "beta@far"])],
+        vec![peer_of("far", &far)],
+    )
+    .await;
+
+    let resp = near.chat("main", json!({})).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-cogitator-host"], "far");
+    assert_eq!(resp.headers()["x-cogitator-chain-position"], "2/2");
+    assert_eq!(resp.headers()["x-cogitator-degraded"], "true");
+    assert_eq!(resp.headers()["x-cogitator-model"], "beta");
+    let body: Value = resp.json().await.unwrap();
+    // The peer was asked for its own name for the model, not `beta@far`.
+    assert_eq!(body["model"], "beta");
+    assert_eq!(body["served_by"], "beta");
+
+    // A model on a peer can also be asked for directly.
+    let direct = near.chat("beta@far", json!({})).await;
+    assert_eq!(direct.status(), 200);
+    assert_eq!(direct.headers()["x-cogitator-host"], "far");
+    assert_eq!(direct.headers()["x-cogitator-chain-position"], "1/1");
+    assert!(direct.headers().get("x-cogitator-degraded").is_none());
+    near.finish().await;
+    far.finish().await;
+}
+
+#[tokio::test]
+async fn a_local_primary_answers_before_any_peer_is_tried() {
+    let far = node("fleet-far2", "far", vec![engine("beta", 2000, 1, 600)], vec![], vec![]).await;
+    let near = node(
+        "fleet-near2",
+        "near",
+        vec![engine("gamma", 2000, 1, 600)],
+        vec![role("main", &["gamma", "beta@far"])],
+        vec![peer_of("far", &far)],
+    )
+    .await;
+
+    let resp = near.chat("main", json!({})).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-cogitator-host"], "near");
+    assert_eq!(resp.headers()["x-cogitator-chain-position"], "1/2");
+    assert!(resp.headers().get("x-cogitator-degraded").is_none());
+    assert_eq!(Harness::state_of(&far.ledger().await, "beta"), "installed", "the peer's engine was never started");
+    near.finish().await;
+    far.finish().await;
+}
+
+#[tokio::test]
+async fn peer_models_and_the_hosts_view_come_from_the_poller() {
+    let far = node("fleet-far3", "far", vec![engine("beta", 2000, 1, 600)], vec![role("fast", &["beta"])], vec![]).await;
+    let near = node("fleet-near3", "near", vec![engine("gamma", 2000, 1, 600)], vec![], vec![peer_of("far", &far)]).await;
+    wait_for_peer_models(&near, "beta@far").await;
+    wait_for_peer_models(&near, "fast@far").await;
+
+    let hosts: Value = near
+        .client
+        .get(format!("{}/api/v1/hosts", near.base))
+        .bearer_auth(&near.manage)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hosts["self"]["name"], "near");
+    assert_eq!(hosts["peers"][0]["name"], "far");
+    assert_eq!(hosts["peers"][0]["up"], true);
+    // The peer was given a manage key, so its memory ledger shows too.
+    assert!(hosts["peers"][0]["ledger"]["budget_mb"].as_u64().unwrap() > 0);
+
+    let weak = near.client.get(format!("{}/api/v1/hosts", near.base)).bearer_auth(&near.infer).send().await.unwrap();
+    assert_eq!(weak.status(), 403);
+    near.finish().await;
+    far.finish().await;
+}
+
+#[tokio::test]
+async fn a_dead_peer_is_skipped_and_the_failure_names_every_link() {
+    let dead = cogitator_core::config::PeerConfig {
+        name: "dead".into(),
+        url: format!("http://127.0.0.1:{}", free_port()),
+        key: Some("cog_x".into()),
+        key_file: None,
+    };
+    let near = node("fleet-near4", "near", vec![broken("alpha")], vec![role("main", &["alpha", "beta@dead"])], vec![dead]).await;
+    let resp = near.chat("main", json!({})).await;
+    assert_eq!(resp.status(), 503);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "chain_exhausted");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("near/alpha"), "{message}");
+    assert!(message.contains("dead/beta"), "{message}");
+    near.finish().await;
+}
+
+#[tokio::test]
+async fn an_unknown_peer_is_not_found_and_a_forwarded_request_is_never_forwarded_again() {
+    let far = node("fleet-far5", "far", vec![engine("beta", 2000, 1, 600)], vec![], vec![]).await;
+    let near = node(
+        "fleet-near5",
+        "near",
+        vec![broken("alpha")],
+        vec![role("main", &["alpha", "beta@far"])],
+        vec![peer_of("far", &far)],
+    )
+    .await;
+    assert_eq!(near.chat("beta@nowhere", json!({})).await.status(), 404);
+
+    // A request that already carries the forwarding header is served from local models only.
+    let looped = near
+        .client
+        .post(format!("{}/v1/chat/completions", near.base))
+        .bearer_auth(&near.infer)
+        .header("x-cogitator-via", "another-machine")
+        .json(&json!({"model": "main", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(looped.status(), 503);
+    let body: Value = looped.json().await.unwrap();
+    assert!(body["error"]["message"].as_str().unwrap().contains("already forwarded"));
+    assert_eq!(Harness::state_of(&far.ledger().await, "beta"), "installed");
+    near.finish().await;
+    far.finish().await;
+}
+
+#[tokio::test]
+async fn a_role_that_refuses_to_degrade_fails_rather_than_serving_a_different_model() {
+    let far = node("fleet-far6", "far", vec![engine("beta", 2000, 1, 600)], vec![], vec![]).await;
+    let dead = cogitator_core::config::PeerConfig {
+        name: "dead".into(),
+        url: format!("http://127.0.0.1:{}", free_port()),
+        key: None,
+        key_file: None,
+    };
+    let near = node(
+        "fleet-near6",
+        "near",
+        vec![broken("alpha"), engine("gamma", 2000, 1, 600)],
+        vec![
+            refusing("strict", &["alpha", "gamma"]),
+            role("lax", &["alpha", "gamma"]),
+            // The same model on another machine is a failover, not a degrade.
+            refusing("same", &["beta@dead", "beta@far"]),
+        ],
+        vec![dead, peer_of("far", &far)],
+    )
+    .await;
+
+    let strict = near.chat("strict", json!({})).await;
+    assert_eq!(strict.status(), 503);
+
+    let lax = near.chat("lax", json!({})).await;
+    assert_eq!(lax.status(), 200);
+    assert_eq!(lax.headers()["x-cogitator-host"], "near");
+    assert_eq!(lax.headers()["x-cogitator-chain-position"], "2/2");
+    assert_eq!(lax.headers()["x-cogitator-degraded"], "true");
+
+    let same = near.chat("same", json!({})).await;
+    assert_eq!(same.status(), 200);
+    assert_eq!(same.headers()["x-cogitator-host"], "far");
+    assert_eq!(same.headers()["x-cogitator-chain-position"], "2/2");
+    assert!(same.headers().get("x-cogitator-degraded").is_none());
+    near.finish().await;
+    far.finish().await;
+}
+
+#[tokio::test]
+async fn an_audio_upload_is_forwarded_with_the_peers_name_for_the_model() {
+    let far = node("fleet-far7", "far", vec![engine("whisper", 1500, 1, 600)], vec![role("listen", &["whisper"])], vec![]).await;
+    let near = node("fleet-near7", "near", vec![], vec![], vec![peer_of("far", &far)]).await;
+    let boundary = "XBOUNDARYX";
+    let part = |disposition: &str, content: &str| format!("--{boundary}\r\n{disposition}\r\n\r\n{content}\r\n");
+    let body = format!(
+        "{}{}--{boundary}--\r\n",
+        part("Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"", "RIFFfakeaudio"),
+        part("Content-Disposition: form-data; name=\"model\"", "listen@far"),
+    );
+    let resp = near
+        .client
+        .post(format!("{}/v1/audio/transcriptions", near.base))
+        .bearer_auth(&near.infer)
+        .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-cogitator-host"], "far");
+    assert_eq!(resp.headers()["x-cogitator-model"], "whisper");
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["text"], "hello from audio");
+    near.finish().await;
+    far.finish().await;
 }

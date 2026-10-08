@@ -5,6 +5,12 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// This machine's name in the fleet. Responses say which host served them, and peers know it by this name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Other Cogitators this one may hand work to. A role chain names them as `model@peer`.
+    #[serde(default)]
+    pub peers: Vec<PeerConfig>,
     pub data_dir: PathBuf,
     #[serde(default)]
     pub ledger: LedgerConfig,
@@ -38,11 +44,46 @@ pub struct RegisterTemplate {
     pub startup_timeout_secs: u64,
 }
 
+/// Another Cogitator on the network. The key needs `infer` scope, and `manage` as well to show the peer's ledger.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PeerConfig {
+    pub name: String,
+    /// Base address of the peer's gateway, for example `http://192.168.2.154:8470`.
+    pub url: String,
+    /// The key this host presents to the peer. Prefer `key_file`, so the secret stays out of the config.
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
+}
+
+/// Whether a role may be served by a model other than the first in its chain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Degrade {
+    /// A weaker model may answer when the first cannot (the response says it did).
+    #[default]
+    Ok,
+    /// Only the first model, on any host that has it, may answer; otherwise the request fails.
+    Refuse,
+}
+
 /// A name clients use instead of a model: the first model in the chain that can serve the request wins.
+/// A member is a local model id, or `model@peer` for a model on another machine.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RoleConfig {
     pub name: String,
     pub chain: Vec<String>,
+    #[serde(default)]
+    pub degrade: Degrade,
+}
+
+/// Splits a chain member into its model and the peer it lives on, if any.
+pub fn split_member(member: &str) -> (&str, Option<&str>) {
+    match member.rsplit_once('@') {
+        Some((model, peer)) if !model.is_empty() && !peer.is_empty() => (model, Some(peer)),
+        _ => (member, None),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -141,16 +182,43 @@ impl Config {
                 )));
             }
         }
+        let mut peer_names = std::collections::HashSet::new();
+        for p in &self.peers {
+            if p.name.trim().is_empty() || p.name.contains('@') {
+                return Err(ConfigError::Invalid(format!("peer name {:?} is not usable", p.name)));
+            }
+            if !peer_names.insert(p.name.as_str()) {
+                return Err(ConfigError::Invalid(format!("duplicate peer {}", p.name)));
+            }
+            if Some(p.name.as_str()) == self.name.as_deref() {
+                return Err(ConfigError::Invalid(format!("peer {} has this machine's own name", p.name)));
+            }
+            if !(p.url.starts_with("http://") || p.url.starts_with("https://")) {
+                return Err(ConfigError::Invalid(format!("peer {} needs an http or https url", p.name)));
+            }
+            if p.key.is_some() && p.key_file.is_some() {
+                return Err(ConfigError::Invalid(format!("peer {} sets both key and key_file", p.name)));
+            }
+        }
         let catalog = crate::catalog::Catalog::bundled();
         let mut names = std::collections::HashSet::new();
         for r in &self.roles {
             if r.name.trim().is_empty() || r.chain.is_empty() {
                 return Err(ConfigError::Invalid("a role needs a name and at least one model".into()));
             }
+            if r.name.contains('@') {
+                return Err(ConfigError::Invalid(format!("role name {} may not contain @", r.name)));
+            }
             if ids.contains(r.name.as_str()) || !names.insert(r.name.as_str()) {
                 return Err(ConfigError::Invalid(format!("role name {} is already used", r.name)));
             }
             for m in &r.chain {
+                if let (model, Some(peer)) = split_member(m) {
+                    if !peer_names.contains(peer) || model.contains('@') {
+                        return Err(ConfigError::Invalid(format!("role {} names {m}, but there is no peer {peer}", r.name)));
+                    }
+                    continue;
+                }
                 // A catalog model with a registration template becomes an engine once installed, so a role may name it before then.
                 let registrable = catalog.models.iter().any(|c| c.id == *m && self.register.contains_key(&c.kind));
                 if !ids.contains(m.as_str()) && !registrable {
@@ -183,5 +251,46 @@ mod tests {
     fn a_role_naming_a_catalog_model_with_no_template_or_a_stranger_is_refused() {
         assert!(config("\"moss-transcribe-diarize\"", false).validate().is_err());
         assert!(config("\"no-such-model\"", true).validate().is_err());
+    }
+
+    fn fleet(chain: &str, peers: &str) -> Result<(), ConfigError> {
+        let text = format!(
+            "listen = \"127.0.0.1:1\"
+data_dir = \"d\"
+name = \"eru\"
+{peers}
+[[roles]]
+name = \"main\"
+chain = [{chain}]
+"
+        );
+        toml::from_str::<Config>(&text).expect("test config parses").validate()
+    }
+
+    const BILBO: &str = "[[peers]]
+name = \"bilbo\"
+url = \"http://192.168.2.154:8470\"
+";
+
+    #[test]
+    fn a_role_may_name_a_model_on_a_declared_peer() {
+        assert!(fleet("\"gemma@bilbo\"", BILBO).is_ok());
+        assert_eq!(split_member("gemma@bilbo"), ("gemma", Some("bilbo")));
+        assert_eq!(split_member("gemma"), ("gemma", None));
+    }
+
+    #[test]
+    fn a_member_on_an_undeclared_peer_or_a_bad_peer_is_refused() {
+        assert!(fleet("\"gemma@gamemaster\"", BILBO).is_err());
+        assert!(fleet("\"gemma@bilbo\"", "[[peers]]
+name = \"bilbo\"
+url = \"192.168.2.154\"
+").is_err());
+        assert!(fleet("\"gemma@eru\"", "[[peers]]
+name = \"eru\"
+url = \"http://x:1\"
+").is_err());
+        let twice = format!("{BILBO}{BILBO}");
+        assert!(fleet("\"gemma@bilbo\"", &twice).is_err());
     }
 }

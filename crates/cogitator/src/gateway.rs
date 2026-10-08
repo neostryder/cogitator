@@ -1,9 +1,10 @@
 //! The one public listener. Engines stay on localhost behind it.
 
 use crate::discovery;
+use crate::fleet::{self, Fleet};
 use crate::installer;
 use crate::installs::{InstallQueue, RequestError};
-use crate::manager::{LoadError, Manager, Probe};
+use crate::manager::{Lease, LoadError, Manager, Probe};
 use axum::body::Body;
 use axum::extract::{Extension, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -11,6 +12,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
+use cogitator_core::config::split_member;
 use cogitator_core::keys::{Class, KeyStore, Scope};
 use futures_util::StreamExt;
 use serde_json::json;
@@ -29,12 +31,19 @@ pub struct AppState {
     keys: Arc<Mutex<KeyCache>>,
     listen: String,
     installs: InstallQueue,
+    fleet: Arc<Fleet>,
 }
 
 impl AppState {
     /// The address clients are told to use in the discovery document.
     pub fn with_listen(mut self, listen: &str) -> Self {
         self.listen = listen.to_string();
+        self
+    }
+
+    /// Sets the machines this one may hand work to, and the name it reports itself by.
+    pub fn with_fleet(mut self, fleet: Arc<Fleet>) -> Self {
+        self.fleet = fleet;
         self
     }
 
@@ -83,7 +92,7 @@ pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, 
     let registrar = manager.clone();
     let installs = InstallQueue::open(manager.data_dir().to_path_buf(), installer::hf_endpoint())
         .with_registrar(Arc::new(move || registrar.register_installed()));
-    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs })
+    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")) })
 }
 
 pub fn router(state: AppState) -> Router {
@@ -98,6 +107,7 @@ pub fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), |s, r, n| auth(s, r, n, Scope::Infer)));
     let manage = Router::new()
         .route("/api/v1/ledger", get(ledger))
+        .route("/api/v1/hosts", get(hosts))
         .route("/api/v1/yield", post(yield_now))
         .route("/api/v1/installs/{id}/approve", post(approve_install))
         .route("/api/v1/installs/{id}/deny", post(deny_install))
@@ -239,6 +249,7 @@ async fn list_models(State(state): State<AppState>) -> Json<serde_json::Value> {
     for (name, chain) in state.manager.role_names() {
         data.push(json!({"id": name, "object": "model", "owned_by": "cogitator", "role": true, "chain": chain}));
     }
+    data.extend(state.fleet.peer_models());
     Json(json!({"object": "list", "data": data}))
 }
 
@@ -248,6 +259,14 @@ async fn discovery_doc(State(state): State<AppState>) -> Json<serde_json::Value>
 
 async fn ledger(State(state): State<AppState>) -> Json<crate::manager::LedgerView> {
     Json(state.manager.view())
+}
+
+/// This machine and every peer, for the fleet map: names, whether each is up, what it serves and its memory.
+async fn hosts(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({
+        "self": {"name": state.fleet.name(), "ledger": state.manager.view()},
+        "peers": state.fleet.peer_view(),
+    }))
 }
 
 async fn yield_now(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -302,6 +321,15 @@ async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>
         return error(StatusCode::BAD_REQUEST, "missing_model", "request needs a model field");
     };
 
+    let chain = if model.contains('@') { vec![model.clone()] } else { state.manager.candidates(&model) };
+    if model.contains('@') && split_member(&model).1.is_none_or(|peer| state.fleet.peer(peer).is_none()) {
+        return error(StatusCode::NOT_FOUND, "model_not_found", "no such model");
+    }
+    let remote = chain.iter().any(|m| split_member(m).1.is_some());
+    if remote || state.fleet.refuses_degrade(&model) {
+        return proxy_chain(&state, class, &parts, bytes, &model, chain).await;
+    }
+
     let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     let mut failed: Vec<String> = Vec::new();
     let (lease, served_by, resp) = loop {
@@ -312,12 +340,7 @@ async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>
             }
             Err(e) => return load_error(e, &model),
         };
-        let url = format!("http://127.0.0.1:{}{}", lease.port, path);
-        let mut upstream = state.manager.http().request(parts.method.clone(), url).body(bytes.clone());
-        if let Some(ct) = parts.headers.get(header::CONTENT_TYPE) {
-            upstream = upstream.header(header::CONTENT_TYPE, ct);
-        }
-        match upstream.send().await {
+        match send_local(&state, &parts, &bytes, path, &lease).await {
             Ok(resp) => break (lease, served_by, resp),
             Err(e) => {
                 tracing::error!(%model, served_by = %served_by, error = %e, "engine request failed");
@@ -328,18 +351,140 @@ async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>
             }
         }
     };
+    let position = chain.iter().position(|m| *m == served_by).map_or(1, |i| i + 1);
+    let served = Served { host: state.fleet.name().to_string(), model: served_by, position, of: chain.len().max(1), degraded: position > 1 };
+    relay(resp, Some(lease), served)
+}
 
+async fn send_local(
+    state: &AppState,
+    parts: &axum::http::request::Parts,
+    bytes: &axum::body::Bytes,
+    path: &str,
+    lease: &Lease,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let url = format!("http://127.0.0.1:{}{}", lease.port, path);
+    let mut upstream = state.manager.http().request(parts.method.clone(), url).body(bytes.clone());
+    if let Some(ct) = parts.headers.get(header::CONTENT_TYPE) {
+        upstream = upstream.header(header::CONTENT_TYPE, ct);
+    }
+    upstream.send().await
+}
+
+/// Which link of a chain answered, reported back in response headers.
+struct Served {
+    host: String,
+    model: String,
+    position: usize,
+    of: usize,
+    degraded: bool,
+}
+
+/// Streams an upstream answer back with the headers that say who served it. A local lease rides inside the stream,
+/// so the model stays pinned until the client has read the last byte.
+fn relay(resp: reqwest::Response, lease: Option<Lease>, served: Served) -> Response {
     let mut out = Response::builder().status(resp.status());
-    if let Ok(v) = HeaderValue::from_str(&served_by) {
+    if let Ok(v) = HeaderValue::from_str(&served.model) {
         out = out.header("x-cogitator-model", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&served.host) {
+        out = out.header("x-cogitator-host", v);
+    }
+    out = out.header("x-cogitator-chain-position", format!("{}/{}", served.position, served.of));
+    if served.degraded {
+        out = out.header("x-cogitator-degraded", "true");
     }
     if let Some(ct) = resp.headers().get(header::CONTENT_TYPE) {
         out = out.header(header::CONTENT_TYPE, ct);
     }
-    // The lease rides inside the stream, so the model stays pinned until the client has read the last byte.
     let stream = resp.bytes_stream().map(move |chunk| {
         let _held = &lease;
         chunk
     });
     out.body(Body::from_stream(stream)).unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "engine_error", "bad engine response"))
+}
+
+/// Serves a chain that names other machines (or whose role refuses a weaker model) one link at a time:
+/// a local model through the arbiter, a peer by forwarding. A request that another Cogitator already forwarded
+/// is served from local models only.
+async fn proxy_chain(
+    state: &AppState,
+    class: Class,
+    parts: &axum::http::request::Parts,
+    bytes: axum::body::Bytes,
+    asked: &str,
+    chain: Vec<String>,
+) -> Response {
+    let fleet = &state.fleet;
+    let forwarded = parts.headers.contains_key(fleet::VIA_HEADER);
+    let refuse = fleet.refuses_degrade(asked);
+    let content_type = parts.headers.get(header::CONTENT_TYPE);
+    let ct_text = content_type.and_then(|v| v.to_str().ok());
+    let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    let primary = split_member(&chain[0]).0.to_string();
+    let of = chain.len();
+    let mut tried: Vec<String> = Vec::new();
+
+    for (i, member) in chain.iter().enumerate() {
+        let (name, peer) = split_member(member);
+        let degraded = name != primary;
+        if degraded && refuse {
+            tried.push(format!("{name}: refused, the role does not allow a different model"));
+            break;
+        }
+        let served = |host: &str, model: &str| Served { host: host.to_string(), model: model.to_string(), position: i + 1, of, degraded };
+        match peer {
+            None => {
+                let lease = match state.manager.ensure_loaded(name, class).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        tried.push(format!("{}/{name}: {e}", fleet.name()));
+                        continue;
+                    }
+                };
+                match send_local(state, parts, &bytes, path, &lease).await {
+                    Ok(resp) => return relay(resp, Some(lease), served(fleet.name(), name)),
+                    Err(e) => {
+                        tracing::error!(model = %name, error = %e, "engine request failed");
+                        drop(lease);
+                        state.manager.report_dead(name).await;
+                        tried.push(format!("{}/{name}: engine did not answer", fleet.name()));
+                    }
+                }
+            }
+            Some(peer_name) => {
+                if forwarded {
+                    tried.push(format!("{peer_name}/{name}: skipped, this request was already forwarded once"));
+                    continue;
+                }
+                let Some(peer) = fleet.peer(peer_name) else { continue };
+                if !peer.is_up() {
+                    tried.push(format!("{peer_name}/{name}: peer is down"));
+                    continue;
+                }
+                let Some(body) = fleet::with_model(ct_text, &bytes, name) else {
+                    return error(StatusCode::BAD_REQUEST, "bad_request", "request body could not be forwarded");
+                };
+                match fleet.forward(peer, parts.method.clone(), path, content_type, body).await {
+                    Ok(resp) if !fleet::should_fail_over(resp.status().as_u16()) => {
+                        let model = resp.headers().get("x-cogitator-model").and_then(|v| v.to_str().ok()).unwrap_or(name).to_string();
+                        return relay(resp, None, served(peer_name, &model));
+                    }
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        if status == 401 || status == 403 {
+                            fleet.mark_down(peer, "the peer rejected this host's key");
+                        }
+                        tried.push(format!("{peer_name}/{name}: answered {status}"));
+                    }
+                    Err(e) => {
+                        tracing::warn!(peer = %peer_name, error = %e, "peer did not answer");
+                        fleet.mark_down(peer, "cannot connect");
+                        tried.push(format!("{peer_name}/{name}: no answer"));
+                    }
+                }
+            }
+        }
+    }
+    error(StatusCode::SERVICE_UNAVAILABLE, "chain_exhausted", &format!("no machine in the chain could serve {asked} ({})", tried.join("; ")))
 }

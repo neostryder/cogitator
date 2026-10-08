@@ -264,7 +264,9 @@ async fn main() -> Result<()> {
             let manager = Manager::new(&cfg);
             manager.register_installed();
             manager::spawn_idle_sweeper(manager.clone());
-            let state = gateway::app_state(manager.clone(), keys_path)?.with_listen(&cfg.listen);
+            let fleet = std::sync::Arc::new(cogitator::fleet::Fleet::from_config(&cfg).map_err(anyhow::Error::msg)?);
+            fleet.spawn_poller();
+            let state = gateway::app_state(manager.clone(), keys_path)?.with_listen(&cfg.listen).with_fleet(fleet);
             let doc = cogitator::discovery::build(&manager, &cfg.listen);
             cogitator::discovery::write(&cfg.data_dir, &doc).context("writing the discovery file")?;
             let listener = tokio::net::TcpListener::bind(&cfg.listen).await.with_context(|| format!("binding {}", cfg.listen))?;

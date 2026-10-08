@@ -1,0 +1,294 @@
+//! The other Cogitators this one can hand work to: who is up, what they serve, and how to forward a request.
+//!
+//! A role chain may name a model on a peer as `model@peer`. The gateway tries the chain in order; a peer that
+//! is down, refuses the key or cannot take the work is skipped, so a client keeps one address when a machine drops.
+
+use axum::body::Bytes;
+use axum::http::{HeaderValue, Method, header};
+use cogitator_core::config::{Config, Degrade};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Set on a request one Cogitator forwards to another. The receiver serves it from its own models only, so two
+/// machines whose chains name each other can never pass a request back and forth.
+pub const VIA_HEADER: &str = "x-cogitator-via";
+
+const POLL_EVERY: Duration = Duration::from_secs(5);
+const POLL_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct PeerState {
+    /// Optimistic until the first poll says otherwise; a failed forward flips it at once.
+    down: bool,
+    error: Option<String>,
+    models: Vec<Value>,
+    ledger: Option<Value>,
+    checked: Option<Instant>,
+}
+
+pub struct Peer {
+    pub name: String,
+    url: String,
+    key: Option<String>,
+    state: Mutex<PeerState>,
+}
+
+impl Peer {
+    pub fn is_up(&self) -> bool {
+        !self.state.lock().unwrap().down
+    }
+}
+
+pub struct Fleet {
+    name: String,
+    http: reqwest::Client,
+    peers: Vec<Arc<Peer>>,
+    refuse: HashSet<String>,
+}
+
+impl Fleet {
+    /// A machine with no peers.
+    pub fn solo(name: &str) -> Self {
+        Self { name: name.to_string(), http: client(), peers: Vec::new(), refuse: HashSet::new() }
+    }
+
+    pub fn from_config(cfg: &Config) -> Result<Self, String> {
+        let name = cfg
+            .name
+            .clone()
+            .or_else(|| std::env::var("COMPUTERNAME").ok())
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .unwrap_or_else(|| "cogitator".into());
+        let mut peers = Vec::new();
+        for p in &cfg.peers {
+            let key = match (&p.key, &p.key_file) {
+                (Some(k), _) => Some(k.trim().to_string()),
+                (None, Some(f)) => Some(
+                    std::fs::read_to_string(f).map_err(|e| format!("peer {}: cannot read key_file {}: {e}", p.name, f.display()))?.trim().to_string(),
+                ),
+                (None, None) => None,
+            };
+            peers.push(Arc::new(Peer {
+                name: p.name.clone(),
+                url: p.url.trim_end_matches('/').to_string(),
+                key,
+                state: Mutex::new(PeerState::default()),
+            }));
+        }
+        let refuse = cfg.roles.iter().filter(|r| r.degrade == Degrade::Refuse).map(|r| r.name.clone()).collect();
+        Ok(Self { name, http: client(), peers, refuse })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn peer(&self, name: &str) -> Option<&Arc<Peer>> {
+        self.peers.iter().find(|p| p.name == name)
+    }
+
+    /// True when a role forbids answering from anything but its first model.
+    pub fn refuses_degrade(&self, role: &str) -> bool {
+        self.refuse.contains(role)
+    }
+
+    pub fn mark_down(&self, peer: &Peer, why: &str) {
+        let mut s = peer.state.lock().unwrap();
+        s.down = true;
+        s.error = Some(why.to_string());
+    }
+
+    /// Checks every peer now and again every few seconds. Does nothing when there are no peers.
+    pub fn spawn_poller(self: &Arc<Self>) {
+        if self.peers.is_empty() {
+            return;
+        }
+        let fleet = self.clone();
+        tokio::spawn(async move {
+            loop {
+                futures_util::future::join_all(fleet.peers.iter().map(|p| fleet.poll(p))).await;
+                tokio::time::sleep(POLL_EVERY).await;
+            }
+        });
+    }
+
+    fn get(&self, peer: &Peer, path: &str) -> reqwest::RequestBuilder {
+        let mut req = self.http.get(format!("{}{path}", peer.url)).timeout(POLL_TIMEOUT);
+        if let Some(k) = &peer.key {
+            req = req.bearer_auth(k);
+        }
+        req
+    }
+
+    pub async fn poll(&self, peer: &Peer) {
+        let result = match self.get(peer, "/v1/models").send().await {
+            Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+                Ok(v) => Ok(v["data"].as_array().cloned().unwrap_or_default()),
+                Err(e) => Err(format!("unreadable answer: {e}")),
+            },
+            Ok(r) if r.status() == 401 || r.status() == 403 => Err("the peer rejected this host's key".to_string()),
+            Ok(r) => Err(format!("the peer answered {}", r.status().as_u16())),
+            Err(e) => Err(if e.is_timeout() { "no answer".to_string() } else { "cannot connect".to_string() }),
+        };
+        // The ledger needs a manage key; without one the peer is still usable, only its memory is not shown.
+        let ledger = match &result {
+            Ok(_) => match self.get(peer, "/api/v1/ledger").send().await {
+                Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        let mut s = peer.state.lock().unwrap();
+        let was_down = s.down;
+        s.checked = Some(Instant::now());
+        match result {
+            Ok(models) => {
+                s.down = false;
+                s.error = None;
+                s.models = models;
+                s.ledger = ledger;
+                if was_down {
+                    tracing::info!(peer = %peer.name, "peer is back");
+                }
+            }
+            Err(why) => {
+                if !was_down {
+                    tracing::warn!(peer = %peer.name, %why, "peer is down");
+                }
+                s.down = true;
+                s.error = Some(why);
+                s.models.clear();
+                s.ledger = None;
+            }
+        }
+    }
+
+    /// Sends a request on to a peer, asking for `model` by the name the peer knows it by.
+    pub async fn forward(
+        &self,
+        peer: &Peer,
+        method: Method,
+        path: &str,
+        content_type: Option<&HeaderValue>,
+        body: Bytes,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let mut req = self.http.request(method, format!("{}{path}", peer.url)).header(VIA_HEADER, &self.name).body(body);
+        if let Some(k) = &peer.key {
+            req = req.bearer_auth(k);
+        }
+        if let Some(ct) = content_type {
+            req = req.header(header::CONTENT_TYPE, ct);
+        }
+        req.send().await
+    }
+
+    /// Every model the peers that are up report, named `model@peer`, for `/v1/models`.
+    pub fn peer_models(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        for p in &self.peers {
+            let s = p.state.lock().unwrap();
+            if s.down {
+                continue;
+            }
+            for m in &s.models {
+                let Some(id) = m["id"].as_str() else { continue };
+                let mut entry = m.clone();
+                entry["id"] = json!(format!("{id}@{}", p.name));
+                entry["owned_by"] = json!(p.name);
+                entry["host"] = json!(p.name);
+                out.push(entry);
+            }
+        }
+        out
+    }
+
+    /// What `/api/v1/hosts` shows for the other machines.
+    pub fn peer_view(&self) -> Vec<Value> {
+        self.peers
+            .iter()
+            .map(|p| {
+                let s = p.state.lock().unwrap();
+                json!({
+                    "name": p.name,
+                    "url": p.url,
+                    "up": !s.down,
+                    "error": s.error,
+                    "checked_secs_ago": s.checked.map(|t| t.elapsed().as_secs()),
+                    "models": s.models,
+                    "ledger": s.ledger,
+                })
+            })
+            .collect()
+    }
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(3)).build().expect("http client")
+}
+
+/// A peer's answer that means "not here, try the next link" rather than the real result.
+pub fn should_fail_over(status: u16) -> bool {
+    matches!(status, 401 | 403 | 404 | 502 | 503 | 504)
+}
+
+/// Returns the request body with its `model` set to `model`: a JSON field, or the `model` part of a multipart form.
+pub fn with_model(content_type: Option<&str>, body: &Bytes, model: &str) -> Option<Bytes> {
+    if content_type.unwrap_or("").starts_with("multipart/form-data") {
+        let needle = b"name=\"model\"";
+        let at = body.windows(needle.len()).position(|w| w == needle)? + needle.len();
+        let start = at + body[at..].windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+        let end = start + body[start..].windows(2).position(|w| w == b"\r\n")?;
+        let mut out = Vec::with_capacity(body.len() + model.len());
+        out.extend_from_slice(&body[..start]);
+        out.extend_from_slice(model.as_bytes());
+        out.extend_from_slice(&body[end..]);
+        return Some(Bytes::from(out));
+    }
+    let mut v: Value = serde_json::from_slice(body).ok()?;
+    v.as_object_mut()?.insert("model".into(), json!(model));
+    serde_json::to_vec(&v).ok().map(Bytes::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_json_body_gets_the_peers_name_for_the_model() {
+        let body = Bytes::from(r#"{"model":"main@bilbo","messages":[{"role":"user","content":"hi"}]}"#);
+        let out = with_model(Some("application/json"), &body, "gemma-4-e4b-it-qat").unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["model"], "gemma-4-e4b-it-qat");
+        assert_eq!(v["messages"][0]["content"], "hi");
+    }
+
+    #[test]
+    fn a_multipart_form_keeps_its_file_bytes_and_swaps_only_the_model() {
+        let body = Bytes::from(
+            "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nlisten@bilbo\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nRIFF\0\r\nbytes\r\n--b--\r\n",
+        );
+        let out = with_model(Some("multipart/form-data; boundary=b"), &body, "parakeet-tdt-0.6b-v3").unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("\r\n\r\nparakeet-tdt-0.6b-v3\r\n--b\r\n"));
+        assert!(text.contains("RIFF\0\r\nbytes"));
+        assert!(!text.contains("listen@bilbo"));
+    }
+
+    #[test]
+    fn a_body_with_no_model_cannot_be_rewritten() {
+        assert!(with_model(Some("application/json"), &Bytes::from("[1]"), "x").is_none());
+        assert!(with_model(Some("multipart/form-data; boundary=b"), &Bytes::from("--b--\r\n"), "x").is_none());
+    }
+
+    #[test]
+    fn only_not_here_statuses_fail_over() {
+        for s in [401, 403, 404, 502, 503, 504] {
+            assert!(should_fail_over(s));
+        }
+        for s in [200, 400, 413, 422, 500] {
+            assert!(!should_fail_over(s));
+        }
+    }
+}

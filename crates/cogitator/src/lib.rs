@@ -3,6 +3,7 @@ pub mod audio;
 pub mod client;
 pub mod discovery;
 pub mod fetch;
+pub mod fleet;
 pub mod gateway;
 pub mod installer;
 pub mod installs;

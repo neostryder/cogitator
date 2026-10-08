@@ -85,3 +85,19 @@ path = "parakeet-tdt-0.6b-v3-Q8_0.gguf"
 sha256 = "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7"
 size = 739508576
 role = "model"
+
+[[model]]
+id = "moss-transcribe-diarize"
+title = "MOSS-Transcribe-Diarize 0.9B, Q8_0 (speech to text with speaker labels, English and Chinese)"
+kind = "speech-diarize"
+source = "hf:handy-computer/moss-transcribe-diarize-gguf"
+revision = "535085b2707309ceaa9802ae3078da03b8d2f244"
+license = "apache-2.0"
+base = "OpenMOSS-Team/MOSS-Transcribe-Diarize"
+provenance = "Quantized to GGUF and WER-checked against the reference implementation by handy-computer, the transcribe.cpp authors. The model is OpenMOSS-Team's."
+memory_mb = 2500
+[[model.file]]
+path = "MOSS-Transcribe-Diarize-Q8_0.gguf"
+sha256 = "2f9039f1f06c7795de78f45ec1abea2712e881eb0f5c7ff8a080e66e1a3ce015"
+size = 986900160
+role = "model"

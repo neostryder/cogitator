@@ -141,6 +141,7 @@ impl Config {
                 )));
             }
         }
+        let catalog = crate::catalog::Catalog::bundled();
         let mut names = std::collections::HashSet::new();
         for r in &self.roles {
             if r.name.trim().is_empty() || r.chain.is_empty() {
@@ -150,11 +151,37 @@ impl Config {
                 return Err(ConfigError::Invalid(format!("role name {} is already used", r.name)));
             }
             for m in &r.chain {
-                if !ids.contains(m.as_str()) {
+                // A catalog model with a registration template becomes an engine once installed, so a role may name it before then.
+                let registrable = catalog.models.iter().any(|c| c.id == *m && self.register.contains_key(&c.kind));
+                if !ids.contains(m.as_str()) && !registrable {
                     return Err(ConfigError::Invalid(format!("role {} names unknown model {m}", r.name)));
                 }
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(role_members: &str, with_template: bool) -> Config {
+        let template = if with_template { "[register.speech-diarize]\ncommand = \"asr\"\nargs = [\"--model\", \"${MODEL}\"]\n" } else { "" };
+        let text = format!(
+            "listen = \"127.0.0.1:1\"\ndata_dir = \"d\"\n[ledger]\ntotal_mb = 1000\nfloor_mb = 0\n{template}\n[[roles]]\nname = \"diarize\"\nchain = [{role_members}]\n"
+        );
+        toml::from_str(&text).expect("test config parses")
+    }
+
+    #[test]
+    fn a_role_may_name_a_catalog_model_that_will_register_once_installed() {
+        assert!(config("\"moss-transcribe-diarize\"", true).validate().is_ok());
+    }
+
+    #[test]
+    fn a_role_naming_a_catalog_model_with_no_template_or_a_stranger_is_refused() {
+        assert!(config("\"moss-transcribe-diarize\"", false).validate().is_err());
+        assert!(config("\"no-such-model\"", true).validate().is_err());
     }
 }

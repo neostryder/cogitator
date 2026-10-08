@@ -27,6 +27,9 @@ struct Args {
     /// The longest stretch of audio given to the model in one pass; longer recordings are cut at quiet spots.
     #[arg(long, default_value_t = 300)]
     chunk_secs: u32,
+    /// Label speakers. Only models that attribute speakers (MOSS-Transcribe-Diarize, Granite Speech 4.1 plus) honour it.
+    #[arg(long)]
+    diarize: bool,
 }
 
 #[derive(Clone)]
@@ -34,15 +37,16 @@ struct State_ {
     engine: Arc<Mutex<Transcriber>>,
     name: Arc<String>,
     chunk_secs: u32,
+    diarize: bool,
 }
 
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
     let name = args.model.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let (lib, model) = (args.lib.clone(), args.model.clone());
+    let (lib, model, diarize) = (args.lib.clone(), args.model.clone(), args.diarize);
     let started = Instant::now();
-    let engine = match tokio::task::spawn_blocking(move || Transcriber::open(&lib, &model)).await.expect("loader thread") {
+    let engine = match tokio::task::spawn_blocking(move || Transcriber::open(&lib, &model, diarize)).await.expect("loader thread") {
         Ok(t) => t,
         Err(e) => {
             eprintln!("cogitator-asr: {e}");
@@ -50,7 +54,7 @@ async fn main() {
         }
     };
     eprintln!("cogitator-asr: loaded {name} with transcribe.cpp {} in {:.1}s", engine.version(), started.elapsed().as_secs_f32());
-    let state = State_ { engine: Arc::new(Mutex::new(engine)), name: Arc::new(name), chunk_secs: args.chunk_secs };
+    let state = State_ { engine: Arc::new(Mutex::new(engine)), name: Arc::new(name), chunk_secs: args.chunk_secs, diarize: args.diarize };
     let app = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/v1/audio/transcriptions", post(transcribe))
@@ -91,6 +95,7 @@ async fn transcribe(State(state): State<State_>, mut form: Multipart) -> Respons
     let started = Instant::now();
     let engine = state.engine.clone();
     let chunk_secs = state.chunk_secs;
+    let diarize = state.diarize;
     let result = tokio::task::spawn_blocking(move || {
         let pcm = audio::decode_16k_mono(bytes, ext.as_deref())?;
         let seconds = pcm.len() as f32 / audio::TARGET_RATE as f32;
@@ -98,8 +103,17 @@ async fn transcribe(State(state): State<State_>, mut form: Multipart) -> Respons
         let mut text = String::new();
         let mut language = String::new();
         let mut warnings = Vec::new();
-        for piece in audio::split_quiet(&pcm, chunk_secs) {
+        let mut segments = Vec::new();
+        let pieces = audio::split_quiet(&pcm, chunk_secs);
+        let many = pieces.len() > 1;
+        for piece in pieces {
+            let offset_ms = piece.start as i64 * 1000 / audio::TARGET_RATE as i64;
             let part = guard.transcribe(&pcm[piece])?;
+            segments.extend(part.segments.into_iter().map(|mut s| {
+                s.start_ms += offset_ms;
+                s.end_ms += offset_ms;
+                s
+            }));
             if !text.is_empty() && !part.text.is_empty() {
                 text.push(' ');
             }
@@ -109,8 +123,11 @@ async fn transcribe(State(state): State<State_>, mut form: Multipart) -> Respons
             }
             warnings.extend(part.warning);
         }
+        if diarize && many {
+            warnings.push("speaker numbers are the model's own guess and restart in each piece of a long recording".to_string());
+        }
         let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
-        Ok::<_, String>((cogitator::asr::Transcript { text, language, warning }, seconds))
+        Ok::<_, String>((cogitator::asr::Transcript { segments, text, language, warning }, seconds))
     })
     .await;
     let (transcript, seconds) = match result {
@@ -128,6 +145,13 @@ async fn transcribe(State(state): State<State_>, mut form: Multipart) -> Respons
             "elapsed": started.elapsed().as_secs_f32(),
             "text": transcript.text,
             "warning": transcript.warning,
+            "speakers": if state.diarize { "model-estimate" } else { "none" },
+            "segments": transcript.segments.iter().map(|s| json!({
+                "start": s.start_ms as f64 / 1000.0,
+                "end": s.end_ms as f64 / 1000.0,
+                "speaker": s.speaker,
+                "text": s.text,
+            })).collect::<Vec<_>>(),
         }))
         .into_response(),
         _ => {

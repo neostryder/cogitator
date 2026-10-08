@@ -63,7 +63,7 @@ async fn start_full(
         engines,
         roles,
         register,
-        register_port_base: 18200,
+        register_port_base: free_port(),
     };
     cfg.validate().unwrap();
     let keys_path = dir.join("keys.json");

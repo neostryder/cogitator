@@ -6,5 +6,7 @@ pub mod fetch;
 pub mod gateway;
 pub mod installer;
 pub mod installs;
+pub mod jobobject;
 pub mod manager;
 pub mod mcp;
+pub mod registration;

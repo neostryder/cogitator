@@ -259,6 +259,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Serve => {
             let manager = Manager::new(&cfg);
+            manager.register_installed();
             manager::spawn_idle_sweeper(manager.clone());
             let state = gateway::app_state(manager.clone(), keys_path)?.with_listen(&cfg.listen);
             let doc = cogitator::discovery::build(&manager, &cfg.listen);

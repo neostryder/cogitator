@@ -13,6 +13,34 @@ use symphonia::core::meta::MetadataOptions;
 
 pub const TARGET_RATE: u32 = 16_000;
 
+/// Splits samples into pieces of at most `max_secs`, cutting each piece at the quietest tenth of a second in its
+/// last 15 seconds so a cut rarely lands inside a word. Long recordings go through a model piece by piece
+/// because the cost of one pass grows much faster than the length of the audio.
+pub fn split_quiet(pcm: &[f32], max_secs: u32) -> Vec<std::ops::Range<usize>> {
+    let max = (max_secs.max(30) * TARGET_RATE) as usize;
+    let window = (TARGET_RATE / 10) as usize;
+    let search = (15 * TARGET_RATE) as usize;
+    let mut out = Vec::new();
+    let mut start = 0;
+    while pcm.len() - start > max {
+        let hard = start + max;
+        let from = hard - search.min(max / 2);
+        let mut best = (f32::MAX, hard);
+        let mut at = from;
+        while at + window <= hard {
+            let energy: f32 = pcm[at..at + window].iter().map(|s| s * s).sum();
+            if energy < best.0 {
+                best = (energy, at + window / 2);
+            }
+            at += window;
+        }
+        out.push(start..best.1);
+        start = best.1;
+    }
+    out.push(start..pcm.len());
+    out
+}
+
 /// `extension` is only a hint for the format probe (for example the upload's file extension).
 pub fn decode_16k_mono(bytes: Vec<u8>, extension: Option<&str>) -> Result<Vec<f32>, String> {
     let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
@@ -107,6 +135,22 @@ mod tests {
         assert!((pcm.len() as i64 - 32_000).abs() < 64, "got {} samples", pcm.len());
         let peak = pcm.iter().fold(0f32, |m, s| m.max(s.abs()));
         assert!(peak > 0.3 && peak < 0.5, "the tone survives resampling, peak {peak}");
+    }
+
+    #[test]
+    fn long_audio_is_cut_in_the_quietest_spot_near_the_limit() {
+        let rate = TARGET_RATE as usize;
+        // 100 s of a loud tone with one silent gap at 50.0 s to 50.2 s; the limit is 60 s, so the cut must land in the gap.
+        let mut pcm: Vec<f32> = (0..100 * rate).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        for s in &mut pcm[50 * rate..50 * rate + rate / 5] {
+            *s = 0.0;
+        }
+        let parts = split_quiet(&pcm, 60);
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].end >= 50 * rate && parts[0].end <= 50 * rate + rate / 5, "cut at {}", parts[0].end);
+        assert_eq!(parts[0].end, parts[1].start);
+        assert_eq!(parts[1].end, pcm.len());
+        assert_eq!(split_quiet(&pcm[..30 * rate], 60).len(), 1);
     }
 
     #[test]

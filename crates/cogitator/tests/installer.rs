@@ -94,6 +94,7 @@ fn manifest_for(base: &str, name: &str, zip: &[u8], declared: &str) -> Manifest 
                 sha256: declared.into(),
                 size: zip.len() as u64,
                 unpack: Unpack::Zip,
+                only: Vec::new(),
             }],
         }],
     }
@@ -323,4 +324,27 @@ fn the_bundled_manifest_pins_the_speech_runtime() {
     let set = e.select("windows-x86_64", Some("cuda")).unwrap();
     assert_eq!(set[0].unpack, cogitator_core::manifest::Unpack::Targz);
     assert_eq!(e.binary_name(), "transcribe.dll");
+}
+
+#[test]
+fn unzips_only_the_named_files_flat() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("vendor.zip");
+    std::fs::write(&archive, zip_of(&[("pack-1.0/bin/Runtime64_12.dll", b"rt"), ("pack-1.0/include/big.h", b"h"), ("pack-1.0/bin/other.dll", b"o")])).unwrap();
+    let out = dir.path().join("out");
+    assert_eq!(cogitator::fetch::unzip_only(&archive, &out, &["runtime64_12.dll".to_string()]).unwrap(), 1);
+    assert_eq!(std::fs::read(out.join("Runtime64_12.dll")).unwrap(), b"rt");
+    assert!(!out.join("other.dll").exists() && !out.join("big.h").exists());
+    let err = cogitator::fetch::unzip_only(&archive, &out, &["missing.dll".to_string()]).unwrap_err();
+    assert!(err.to_string().contains("missing.dll"), "{err}");
+}
+
+#[test]
+fn the_speech_runtime_pins_the_cuda_12_dlls_it_needs() {
+    let m = cogitator_core::manifest::Manifest::bundled();
+    let set = m.engine("transcribe-cpp").unwrap().select("windows-x86_64", Some("cuda")).unwrap();
+    assert_eq!(set.len(), 3);
+    let kept: Vec<&str> = set.iter().flat_map(|a| a.only.iter().map(|s| s.as_str())).collect();
+    assert_eq!(kept, ["cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"]);
+    assert!(set.iter().all(|a| a.sha256.len() == 64));
 }

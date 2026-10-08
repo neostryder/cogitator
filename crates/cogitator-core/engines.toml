@@ -43,6 +43,28 @@ sha256 = "8212f8ee472cd87e027317b50c8705d947f7e8ef209061b5a6ccc2748556422a"
 size = 200583487
 unpack = "targz"
 
+# The CUDA backend imports the CUDA 12 runtime, which NVIDIA publishes as separate redistributable archives
+# (the hashes are the ones in NVIDIA's redistrib_12.9.2.json). Only the three DLLs the backend needs are kept.
+[[engine.artifact]]
+platform = "windows-x86_64"
+variant = "cuda"
+name = "cuda_cudart-windows-x86_64-12.9.79-archive.zip"
+url = "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip"
+sha256 = "179e9c43b0735ffe67207b3da556eb5a0c50f3047961882b7657d3b822d34ef8"
+size = 3521238
+unpack = "zip"
+only = ["cudart64_12.dll"]
+
+[[engine.artifact]]
+platform = "windows-x86_64"
+variant = "cuda"
+name = "libcublas-windows-x86_64-12.9.2.10-archive.zip"
+url = "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-12.9.2.10-archive.zip"
+sha256 = "62782c354e1536118caab8fe5fd295ac5fd9076e4814aba0bdaf032fe2b833ae"
+size = 549731131
+unpack = "zip"
+only = ["cublas64_12.dll", "cublasLt64_12.dll"]
+
 [[engine.artifact]]
 platform = "windows-x86_64"
 variant = "vulkan"

@@ -70,8 +70,8 @@ pub async fn install_engine(
         let got = fetch::download(client, &a.url, &archive, Some(&a.sha256), &report).await?;
         match a.unpack {
             Unpack::Zip => {
-                let (src, dst) = (archive.clone(), dir.clone());
-                tokio::task::spawn_blocking(move || fetch::unzip(&src, &dst))
+                let (src, dst, only) = (archive.clone(), dir.clone(), a.only.clone());
+                tokio::task::spawn_blocking(move || if only.is_empty() { fetch::unzip(&src, &dst) } else { fetch::unzip_only(&src, &dst, &only) })
                     .await
                     .map_err(|e| InstallError::Other(e.to_string()))??;
             }

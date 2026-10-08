@@ -44,6 +44,15 @@ fn role(name: &str, chain: &[&str]) -> RoleConfig {
 }
 
 async fn start_with(tag: &str, engines: Vec<EngineConfig>, roles: Vec<RoleConfig>) -> Harness {
+    start_full(tag, engines, roles, Default::default()).await
+}
+
+async fn start_full(
+    tag: &str,
+    engines: Vec<EngineConfig>,
+    roles: Vec<RoleConfig>,
+    register: std::collections::HashMap<String, cogitator_core::config::RegisterTemplate>,
+) -> Harness {
     let dir = std::env::temp_dir().join(format!("cog-gw-{}-{}", tag, std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
@@ -53,6 +62,8 @@ async fn start_with(tag: &str, engines: Vec<EngineConfig>, roles: Vec<RoleConfig
         ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000 },
         engines,
         roles,
+        register,
+        register_port_base: 18200,
     };
     cfg.validate().unwrap();
     let keys_path = dir.join("keys.json");
@@ -497,4 +508,65 @@ async fn the_mcp_tools_call_the_gateway_as_the_key_holder() {
     let unknown = rpc(&gw, "nonsense", json!({})).await;
     assert_eq!(unknown["error"]["code"], -32601);
     h.finish().await;
+}
+
+#[tokio::test]
+async fn an_installed_catalog_model_becomes_servable_through_its_template() {
+    let template = cogitator_core::config::RegisterTemplate {
+        command: env!("CARGO_BIN_EXE_fake_engine").into(),
+        args: vec!["--port".into(), "${PORT}".into(), "--name".into(), "registered".into(), "--startup-delay-ms".into(), "50".into()],
+        priority: 1,
+        idle_ttl_secs: 600,
+        health_path: "/health".into(),
+        startup_timeout_secs: 10,
+    };
+    let h = start_full("register", vec![engine("a", 2000, 1, 600)], Vec::new(), [("embedding".to_string(), template)].into()).await;
+    let nomic = || h.client.get(format!("{}/v1/models", h.base)).bearer_auth(&h.infer).send();
+    let ids = |v: Value| v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert!(!ids(nomic().await.unwrap().json().await.unwrap()).contains(&"nomic-embed-text-v1.5".to_string()));
+
+    // Install the files by hand: the weights on disk and a lock record that names the catalog entry.
+    let weights = h.dir.join("models").join("nomic.gguf");
+    std::fs::create_dir_all(weights.parent().unwrap()).unwrap();
+    std::fs::write(&weights, b"weights").unwrap();
+    let record = json!({"models": [{
+        "name": "nomic-embed-text-v1.5.Q4_K_M.gguf", "source": "hf:nomic-ai/nomic-embed-text-v1.5-GGUF", "revision": null,
+        "sha256": "0".repeat(64), "size": 7, "trust": "pinned", "path": weights, "catalog": "nomic-embed-text-v1.5"
+    }]});
+    std::fs::write(h.dir.join("models").join("lock.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+
+    assert_eq!(h.manager.register_installed(), vec!["nomic-embed-text-v1.5".to_string()]);
+    assert!(h.manager.register_installed().is_empty(), "registering twice adds nothing");
+    assert!(ids(nomic().await.unwrap().json().await.unwrap()).contains(&"nomic-embed-text-v1.5".to_string()));
+    let resp = h.chat("nomic-embed-text-v1.5", json!({})).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-cogitator-model"], "nomic-embed-text-v1.5");
+}
+
+#[tokio::test]
+async fn a_model_an_engine_already_runs_is_not_registered_a_second_time() {
+    let template = cogitator_core::config::RegisterTemplate {
+        command: env!("CARGO_BIN_EXE_fake_engine").into(),
+        args: vec!["-m".into(), "${MODEL}".into(), "--port".into(), "${PORT}".into()],
+        priority: 1,
+        idle_ttl_secs: 600,
+        health_path: "/health".into(),
+        startup_timeout_secs: 10,
+    };
+    let dir = std::env::temp_dir().join(format!("cog-dupe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let weights = dir.join("nomic.gguf");
+    std::fs::write(&weights, b"weights").unwrap();
+    let path = weights.to_string_lossy().replace('\\', "/");
+    let mut hand_written = engine("hand-written-name", 2000, 1, 600);
+    hand_written.args = vec!["-m".into(), path.clone(), "--port".into(), "${PORT}".into()];
+    let h = start_full("dupe", vec![hand_written], Vec::new(), [("embedding".to_string(), template)].into()).await;
+    let record = json!({"models": [{
+        "name": "nomic-embed-text-v1.5.Q4_K_M.gguf", "source": "hf:nomic-ai/nomic-embed-text-v1.5-GGUF", "revision": null,
+        "sha256": "0".repeat(64), "size": 7, "trust": "pinned", "path": path, "catalog": "nomic-embed-text-v1.5"
+    }]});
+    std::fs::create_dir_all(h.dir.join("models")).unwrap();
+    std::fs::write(h.dir.join("models").join("lock.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(h.manager.register_installed().is_empty());
+    assert_eq!(h.manager.model_ids(), vec!["hand-written-name".to_string()]);
 }

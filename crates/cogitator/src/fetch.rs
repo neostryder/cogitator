@@ -149,6 +149,39 @@ pub fn unzip(archive: &Path, into: &Path) -> Result<usize, FetchError> {
     Ok(count)
 }
 
+/// Unpacks only the zip entries whose file name is in `names` (compared without regard to case), flat into `into`.
+/// Every name must be found, so a vendor re-layout fails loudly instead of leaving a half-installed runtime.
+pub fn unzip_only(archive: &Path, into: &Path, names: &[String]) -> Result<usize, FetchError> {
+    let file = std::fs::File::open(archive)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| FetchError::Archive(e.to_string()))?;
+    std::fs::create_dir_all(into)?;
+    let mut wanted: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+    let mut count = 0;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| FetchError::Archive(e.to_string()))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(rel) = entry.enclosed_name() else {
+            return Err(FetchError::UnsafePath(entry.name().to_string()));
+        };
+        let Some(file_name) = rel.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            continue;
+        };
+        let Some(at) = wanted.iter().position(|w| *w == file_name.to_lowercase()) else {
+            continue;
+        };
+        wanted.remove(at);
+        let mut out = std::fs::File::create(into.join(&file_name))?;
+        std::io::copy(&mut entry, &mut out)?;
+        count += 1;
+    }
+    if !wanted.is_empty() {
+        return Err(FetchError::Archive(format!("the archive has no {}", wanted.join(", "))));
+    }
+    Ok(count)
+}
+
 /// Unpacks a .tar.gz into `into`, dropping the single top-level folder such archives carry.
 /// Entries that would land outside the folder are refused.
 pub fn untar_gz(archive: &Path, into: &Path) -> Result<usize, FetchError> {

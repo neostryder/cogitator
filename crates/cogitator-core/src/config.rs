@@ -12,6 +12,30 @@ pub struct Config {
     pub engines: Vec<EngineConfig>,
     #[serde(default)]
     pub roles: Vec<RoleConfig>,
+    /// How to serve an installed catalog model that has no `[[engines]]` entry, by catalog kind
+    /// (`text`, `vision`, `embedding`, `speech`). A kind with no template is never registered.
+    #[serde(default)]
+    pub register: std::collections::HashMap<String, RegisterTemplate>,
+    /// The first port tried for registered engines.
+    #[serde(default = "default_port_base")]
+    pub register_port_base: u16,
+}
+
+/// An engine recipe. `${PORT}` and `${MODEL}` are replaced in `args`; `${MMPROJ_ARGS}` becomes
+/// `--mmproj <file>` when the catalog entry has a projector file and nothing otherwise.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RegisterTemplate {
+    pub command: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_priority")]
+    pub priority: u8,
+    #[serde(default = "default_idle")]
+    pub idle_ttl_secs: u64,
+    #[serde(default = "default_health_path")]
+    pub health_path: String,
+    #[serde(default = "default_startup")]
+    pub startup_timeout_secs: u64,
 }
 
 /// A name clients use instead of a model: the first model in the chain that can serve the request wins.
@@ -60,6 +84,9 @@ pub struct EngineConfig {
 
 fn default_listen() -> String {
     "127.0.0.1:8470".into()
+}
+fn default_port_base() -> u16 {
+    18200
 }
 fn default_priority() -> u8 {
     1

@@ -31,6 +31,10 @@ pub struct Artifact {
     pub size: u64,
     #[serde(default)]
     pub unpack: Unpack,
+    /// For a zip: unpack only the files with these names, flat into the engine folder (a runtime that ships
+    /// as a large vendor archive of which an engine needs a few DLLs). Empty means everything.
+    #[serde(default)]
+    pub only: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]

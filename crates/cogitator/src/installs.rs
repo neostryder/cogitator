@@ -32,6 +32,9 @@ pub struct InstallRequest {
     pub status: Status,
     #[serde(default)]
     pub error: Option<String>,
+    /// The model id clients can use once the install is done, when Cogitator could register it as an engine.
+    #[serde(default)]
+    pub served_as: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -58,7 +61,11 @@ struct Inner {
     endpoint: String,
     client: reqwest::Client,
     requests: Mutex<Vec<InstallRequest>>,
+    registrar: Option<Registrar>,
 }
+
+/// Called after a download finishes; returns the engine ids it registered.
+pub type Registrar = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 impl InstallQueue {
     pub fn open(data_dir: PathBuf, endpoint: String) -> Self {
@@ -77,7 +84,20 @@ impl InstallQueue {
             })
             .collect();
         let client = reqwest::Client::builder().no_proxy().build().expect("http client");
-        Self { inner: Arc::new(Inner { data_dir, endpoint, client, requests: Mutex::new(requests) }) }
+        Self { inner: Arc::new(Inner { data_dir, endpoint, client, requests: Mutex::new(requests), registrar: None }) }
+    }
+
+    /// Runs `registrar` after each finished download so the new model can be served without a restart.
+    pub fn with_registrar(self, registrar: Registrar) -> Self {
+        let i = &self.inner;
+        let inner = Inner {
+            data_dir: i.data_dir.clone(),
+            endpoint: i.endpoint.clone(),
+            client: i.client.clone(),
+            requests: Mutex::new(i.requests.lock().unwrap().clone()),
+            registrar: Some(registrar),
+        };
+        Self { inner: Arc::new(inner) }
     }
 
     pub fn list(&self) -> Vec<InstallRequest> {
@@ -108,6 +128,7 @@ impl InstallQueue {
             requested_by: requested_by.to_string(),
             status: Status::Pending,
             error: None,
+            served_as: None,
         };
         reqs.push(req.clone());
         self.save(&reqs);
@@ -156,10 +177,17 @@ impl InstallQueue {
     }
 
     fn finish(&self, id: &str, result: Result<(), InstallError>) {
+        let registered = match (&result, &self.inner.registrar) {
+            (Ok(()), Some(register)) => register(),
+            _ => Vec::new(),
+        };
         let mut reqs = self.inner.requests.lock().unwrap();
         if let Some(r) = reqs.iter_mut().find(|r| r.id == id) {
             match result {
-                Ok(()) => r.status = Status::Done,
+                Ok(()) => {
+                    r.status = Status::Done;
+                    r.served_as = registered.into_iter().find(|m| *m == r.catalog_id);
+                }
                 Err(e) => {
                     r.status = Status::Failed;
                     r.error = Some(e.to_string());

@@ -4,14 +4,14 @@
 //! are never interleaved with another load. Ledger changes happen synchronously under a
 //! std mutex and never across an await.
 
-use cogitator_core::config::{Config, EngineConfig};
+use cogitator_core::config::{Config, EngineConfig, RegisterTemplate};
 use cogitator_core::keys::Class;
 use cogitator_core::ledger::{Admission, Entry, Ledger};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 
@@ -49,7 +49,9 @@ pub struct Manager {
     started: Instant,
     ledger: Mutex<Ledger>,
     admit: tokio::sync::Mutex<()>,
-    engines: HashMap<String, Engine>,
+    engines: RwLock<HashMap<String, Arc<Engine>>>,
+    templates: HashMap<String, RegisterTemplate>,
+    port_base: u16,
     roles: HashMap<String, Vec<String>>,
     http: reqwest::Client,
 }
@@ -94,10 +96,7 @@ impl Manager {
             .engines
             .iter()
             .map(|e| {
-                (
-                    e.id.clone(),
-                    Engine { cfg: e.clone(), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None) },
-                )
+                (e.id.clone(), Arc::new(Engine { cfg: e.clone(), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None) }))
             })
             .collect();
         Arc::new(Self {
@@ -105,7 +104,9 @@ impl Manager {
             started: Instant::now(),
             ledger: Mutex::new(Ledger::new(cfg.ledger.budget_mb())),
             admit: tokio::sync::Mutex::new(()),
-            engines,
+            engines: RwLock::new(engines),
+            templates: cfg.register.clone(),
+            port_base: cfg.register_port_base,
             roles: cfg.roles.iter().map(|r| (r.name.clone(), r.chain.clone())).collect(),
             http: reqwest::Client::builder().no_proxy().build().expect("http client"),
         })
@@ -120,12 +121,12 @@ impl Manager {
     }
 
     pub fn has_model(&self, id: &str) -> bool {
-        self.engines.contains_key(id) || self.roles.contains_key(id)
+        self.engines.read().unwrap().contains_key(id) || self.roles.contains_key(id)
     }
 
     /// The models that may serve a name, in order: itself for a model, its chain for a role.
     pub fn candidates(&self, name: &str) -> Vec<String> {
-        if self.engines.contains_key(name) {
+        if self.engines.read().unwrap().contains_key(name) {
             vec![name.to_string()]
         } else {
             self.roles.get(name).cloned().unwrap_or_default()
@@ -139,20 +140,67 @@ impl Manager {
     }
 
     pub fn model_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.engines.keys().cloned().collect();
+        let mut ids: Vec<String> = self.engines.read().unwrap().keys().cloned().collect();
         ids.sort();
         ids
     }
 
-    pub fn engine_config(&self, id: &str) -> Option<&EngineConfig> {
-        self.engines.get(id).map(|e| &e.cfg)
+    pub fn engine_config(&self, id: &str) -> Option<EngineConfig> {
+        self.engine(id).map(|e| e.cfg.clone())
+    }
+
+    fn engine(&self, id: &str) -> Option<Arc<Engine>> {
+        self.engines.read().unwrap().get(id).cloned()
+    }
+
+    /// True when an engine already runs the same weights file, whatever it is called, so one model is never loaded twice.
+    fn already_serves(&self, cfg: &EngineConfig) -> bool {
+        let Some(model) = cfg.args.windows(2).find(|w| w[0] == "-m" || w[0] == "--model").map(|w| w[1].clone()) else {
+            return false;
+        };
+        self.engines.read().unwrap().values().any(|e| e.cfg.args.contains(&model))
+    }
+
+    /// Makes a new engine servable without a restart. Returns false when the id or port is already taken.
+    pub fn register(&self, cfg: EngineConfig) -> bool {
+        let mut engines = self.engines.write().unwrap();
+        if engines.contains_key(&cfg.id) || engines.values().any(|e| e.cfg.port == cfg.port) {
+            return false;
+        }
+        engines.insert(cfg.id.clone(), Arc::new(Engine { cfg, load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None) }));
+        true
+    }
+
+    /// Registers every installed catalog model that has a `[register.<kind>]` template and is not served yet.
+    /// Returns the ids it added. Safe to call again: a model that is already an engine is left alone.
+    pub fn register_installed(&self) -> Vec<String> {
+        let Ok(lock) = crate::installer::ModelLock::load(&self.data_dir) else {
+            return Vec::new();
+        };
+        let catalog = cogitator_core::catalog::Catalog::bundled();
+        let mut added = Vec::new();
+        for entry in &catalog.models {
+            if self.engine(&entry.id).is_some() {
+                continue;
+            }
+            let used: Vec<u16> = self.engines.read().unwrap().values().map(|e| e.cfg.port).collect();
+            if let Some(cfg) = crate::registration::engine_for(&self.templates, self.port_base, &used, entry, &lock.models)
+                && !self.already_serves(&cfg)
+                && self.register(cfg)
+            {
+                tracing::info!(model = %entry.id, "registered an installed model as an engine");
+                added.push(entry.id.clone());
+            }
+        }
+        added
     }
 
     /// Reports whether a request for `name` could be served right now, without loading or evicting anything.
     pub fn probe(&self, name: &str, class: Class) -> Probe {
         let ledger = self.ledger.lock().unwrap();
         for id in self.candidates(name) {
-            let cfg = &self.engines[&id].cfg;
+            let Some(engine) = self.engine(&id) else { continue };
+            let cfg = &engine.cfg;
             match ledger.entries().iter().find(|e| e.id == id) {
                 Some(e) if e.in_flight == 0 => return Probe::Idle(id),
                 Some(_) => continue,
@@ -173,12 +221,13 @@ impl Manager {
 
     pub fn view(&self) -> LedgerView {
         let ledger = self.ledger.lock().unwrap();
-        let mut ids: Vec<&String> = self.engines.keys().collect();
+        let engines = self.engines.read().unwrap();
+        let mut ids: Vec<&String> = engines.keys().collect();
         ids.sort();
         let models = ids
             .into_iter()
             .map(|id| {
-                let cfg = &self.engines[id].cfg;
+                let cfg = &engines[id].cfg;
                 match ledger.entries().iter().find(|e| &e.id == id) {
                     Some(e) => ModelState {
                         id: id.clone(),
@@ -204,7 +253,8 @@ impl Manager {
         let e = ledger.get_mut(id)?;
         e.in_flight += 1;
         e.last_used = now;
-        Some(Lease { manager: self.clone(), id: id.to_string(), port: self.engines[id].cfg.port })
+        let port = self.engine(id)?.cfg.port;
+        Some(Lease { manager: self.clone(), id: id.to_string(), port })
     }
 
     /// Serves a name from the first candidate that can take the request, and says which one it was.
@@ -242,7 +292,7 @@ impl Manager {
     /// Returns a lease on a running engine, loading it (and evicting idle, less important models) if needed.
     /// A low-class caller may load only when nothing has to be evicted.
     pub async fn ensure_loaded(self: &Arc<Self>, id: &str, class: Class) -> Result<Lease, LoadError> {
-        let engine = self.engines.get(id).ok_or(LoadError::NotFound)?;
+        let engine = self.engine(id).ok_or(LoadError::NotFound)?;
         let _own = engine.load_lock.lock().await;
         if let Some(lease) = self.try_lease(id) {
             return Ok(lease);
@@ -277,7 +327,7 @@ impl Manager {
             self.kill(v).await;
         }
 
-        match self.spawn_and_wait(engine).await {
+        match self.spawn_and_wait(&engine).await {
             Ok(()) => Ok(Lease { manager: self.clone(), id: id.to_string(), port: engine.cfg.port }),
             Err(e) => {
                 self.ledger.lock().unwrap().remove(id);
@@ -306,6 +356,12 @@ impl Manager {
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
         let child = cmd.spawn().map_err(|e| LoadError::StartFailed(e.to_string()))?;
+        #[cfg(windows)]
+        if let Some(handle) = child.raw_handle()
+            && !crate::jobobject::adopt(handle as usize)
+        {
+            tracing::warn!(model = %cfg.id, "could not tie the engine to the service; a crash may leave it running");
+        }
         *engine.child.lock().unwrap() = Some(child);
 
         let url = format!("http://127.0.0.1:{}{}", cfg.port, cfg.health_path);
@@ -342,7 +398,7 @@ impl Manager {
     }
 
     async fn kill(&self, id: &str) {
-        let child = self.engines.get(id).and_then(|e| e.child.lock().unwrap().take());
+        let child = self.engine(id).and_then(|e| e.child.lock().unwrap().take());
         if let Some(mut c) = child {
             let _ = c.kill().await;
         }
@@ -358,7 +414,7 @@ impl Manager {
                 .entries()
                 .iter()
                 .filter(|e| {
-                    let ttl = self.engines[&e.id].cfg.idle_ttl_secs * 1000;
+                    let ttl = self.engine(&e.id).map_or(0, |en| en.cfg.idle_ttl_secs) * 1000;
                     e.in_flight == 0 && now.saturating_sub(e.last_used) >= ttl
                 })
                 .map(|e| e.id.clone())
@@ -393,7 +449,7 @@ impl Manager {
 
     pub async fn shutdown(self: &Arc<Self>) {
         let _admit = self.admit.lock().await;
-        let ids: Vec<String> = self.engines.keys().cloned().collect();
+        let ids = self.model_ids();
         for id in ids {
             self.ledger.lock().unwrap().remove(&id);
             self.kill(&id).await;

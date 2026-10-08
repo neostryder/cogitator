@@ -19,7 +19,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+/// JSON requests (chat, embeddings, with images inline) stay modest; an audio upload is a whole recording.
 const MAX_BODY: usize = 64 * 1024 * 1024;
+const MAX_UPLOAD: usize = 1024 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -78,7 +80,9 @@ impl KeyCache {
 }
 
 pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, cogitator_core::keys::KeyError> {
-    let installs = InstallQueue::open(manager.data_dir().to_path_buf(), installer::hf_endpoint());
+    let registrar = manager.clone();
+    let installs = InstallQueue::open(manager.data_dir().to_path_buf(), installer::hf_endpoint())
+        .with_registrar(Arc::new(move || registrar.register_installed()));
     Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs })
 }
 
@@ -288,7 +292,8 @@ fn model_of(content_type: Option<&str>, body: &[u8]) -> Option<String> {
 /// Routes an OpenAI-style request to the engine that serves its `model`, streaming the answer back.
 async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
-    let bytes = match axum::body::to_bytes(body, MAX_BODY).await {
+    let upload = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("multipart/form-data"));
+    let bytes = match axum::body::to_bytes(body, if upload { MAX_UPLOAD } else { MAX_BODY }).await {
         Ok(b) => b,
         Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", "request body too large"),
     };

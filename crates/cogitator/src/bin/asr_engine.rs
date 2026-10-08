@@ -24,12 +24,16 @@ struct Args {
     /// The GGUF model file.
     #[arg(long)]
     model: PathBuf,
+    /// The longest stretch of audio given to the model in one pass; longer recordings are cut at quiet spots.
+    #[arg(long, default_value_t = 300)]
+    chunk_secs: u32,
 }
 
 #[derive(Clone)]
 struct State_ {
     engine: Arc<Mutex<Transcriber>>,
     name: Arc<String>,
+    chunk_secs: u32,
 }
 
 #[tokio::main]
@@ -46,7 +50,7 @@ async fn main() {
         }
     };
     eprintln!("cogitator-asr: loaded {name} with transcribe.cpp {} in {:.1}s", engine.version(), started.elapsed().as_secs_f32());
-    let state = State_ { engine: Arc::new(Mutex::new(engine)), name: Arc::new(name) };
+    let state = State_ { engine: Arc::new(Mutex::new(engine)), name: Arc::new(name), chunk_secs: args.chunk_secs };
     let app = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/v1/audio/transcriptions", post(transcribe))
@@ -86,11 +90,27 @@ async fn transcribe(State(state): State<State_>, mut form: Multipart) -> Respons
     };
     let started = Instant::now();
     let engine = state.engine.clone();
+    let chunk_secs = state.chunk_secs;
     let result = tokio::task::spawn_blocking(move || {
         let pcm = audio::decode_16k_mono(bytes, ext.as_deref())?;
         let seconds = pcm.len() as f32 / audio::TARGET_RATE as f32;
         let mut guard = engine.lock().map_err(|_| "the engine is in a bad state".to_string())?;
-        guard.transcribe(&pcm).map(|t| (t, seconds))
+        let mut text = String::new();
+        let mut language = String::new();
+        let mut warnings = Vec::new();
+        for piece in audio::split_quiet(&pcm, chunk_secs) {
+            let part = guard.transcribe(&pcm[piece])?;
+            if !text.is_empty() && !part.text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(part.text.trim());
+            if language.is_empty() {
+                language = part.language;
+            }
+            warnings.extend(part.warning);
+        }
+        let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+        Ok::<_, String>((cogitator::asr::Transcript { text, language, warning }, seconds))
     })
     .await;
     let (transcript, seconds) = match result {

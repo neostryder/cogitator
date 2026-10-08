@@ -75,6 +75,12 @@ pub async fn install_engine(
                     .await
                     .map_err(|e| InstallError::Other(e.to_string()))??;
             }
+            Unpack::Targz => {
+                let (src, dst) = (archive.clone(), dir.clone());
+                tokio::task::spawn_blocking(move || fetch::untar_gz(&src, &dst))
+                    .await
+                    .map_err(|e| InstallError::Other(e.to_string()))??;
+            }
             Unpack::None => {
                 std::fs::create_dir_all(&dir)?;
                 std::fs::copy(&archive, dir.join(&a.name))?;

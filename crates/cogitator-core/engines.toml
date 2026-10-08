@@ -24,3 +24,30 @@ url = "https://github.com/ggml-org/llama.cpp/releases/download/b11429/cudart-lla
 sha256 = "738f8c251ac22b70c3ae6f83a10cf222725df0395246a2cf58f32bdb85fbe668"
 size = 423535356
 unpack = "zip"
+
+# transcribe.cpp: one ggml runtime for many speech-to-text model families (Qwen3-ASR, Parakeet, Cohere Transcribe,
+# Granite Speech, MOSS and more). The release ships the shared library only; Cogitator's own `cogitator-asr`
+# adapter loads it and serves /v1/audio/transcriptions. Digests are the ones GitHub shows for the v0.3.1 release
+# assets, and the CUDA one was confirmed against the downloaded file.
+[[engine]]
+id = "transcribe-cpp"
+version = "v0.3.1"
+binary = "transcribe.dll"
+
+[[engine.artifact]]
+platform = "windows-x86_64"
+variant = "cuda"
+name = "transcribe-native-0.3.1-windows-x86_64-cuda.tar.gz"
+url = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.3.1/transcribe-native-0.3.1-windows-x86_64-cuda.tar.gz"
+sha256 = "8212f8ee472cd87e027317b50c8705d947f7e8ef209061b5a6ccc2748556422a"
+size = 200583487
+unpack = "targz"
+
+[[engine.artifact]]
+platform = "windows-x86_64"
+variant = "vulkan"
+name = "transcribe-native-0.3.1-windows-x86_64-cpu-vulkan.tar.gz"
+url = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.3.1/transcribe-native-0.3.1-windows-x86_64-cpu-vulkan.tar.gz"
+sha256 = "d06229a1e854f0cbbf90cb547bb6c7dd14d9bab16ca53b808493ad8eaa55ffa6"
+size = 17449854
+unpack = "targz"

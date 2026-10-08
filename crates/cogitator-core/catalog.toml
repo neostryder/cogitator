@@ -53,3 +53,35 @@ path = "nomic-embed-text-v1.5.Q4_K_M.gguf"
 sha256 = "d4e388894e09cf3816e8b0896d81d265b55e7a9fff9ab03fe8bf4ef5e11295ac"
 size = 84106624
 role = "model"
+
+[[model]]
+id = "qwen3-asr-1.7b"
+title = "Qwen3-ASR 1.7B, Q8_0 (speech to text, 52 languages)"
+kind = "speech"
+source = "hf:handy-computer/Qwen3-ASR-1.7B-gguf"
+revision = "3555bd238a8572bbace3ebf60d23b036dc0a5dbe"
+license = "apache-2.0"
+base = "Qwen/Qwen3-ASR-1.7B"
+provenance = "Quantized to GGUF and WER-checked against the reference implementation by handy-computer, the transcribe.cpp authors. The model is Alibaba Qwen's."
+memory_mb = 3200
+[[model.file]]
+path = "Qwen3-ASR-1.7B-Q8_0.gguf"
+sha256 = "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7"
+size = 2185030624
+role = "model"
+
+[[model]]
+id = "parakeet-tdt-0.6b-v3"
+title = "Parakeet TDT 0.6B v3, Q8_0 (fast speech to text, 25 European languages)"
+kind = "speech"
+source = "hf:handy-computer/parakeet-tdt-0.6b-v3-gguf"
+revision = "90f082450fcbacdb54e5900c44ef697c9ea59622"
+license = "cc-by-4.0"
+base = "nvidia/parakeet-tdt-0.6b-v3"
+provenance = "Quantized to GGUF and WER-checked against the reference implementation by handy-computer, the transcribe.cpp authors. The model is NVIDIA's; the license requires attribution."
+memory_mb = 1500
+[[model.file]]
+path = "parakeet-tdt-0.6b-v3-Q8_0.gguf"
+sha256 = "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7"
+size = 739508576
+role = "model"

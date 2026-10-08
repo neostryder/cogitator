@@ -1,3 +1,5 @@
+pub mod asr;
+pub mod audio;
 pub mod client;
 pub mod discovery;
 pub mod fetch;

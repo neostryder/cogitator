@@ -266,3 +266,61 @@ fn adopts_files_already_on_disk_only_when_they_match() {
     let missing = entry_for(&data, &sha(&data));
     assert!(installer::adopt_catalog(data_dir.path(), &missing, data_dir.path()).is_err());
 }
+
+fn targz_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    for (name, data) in entries {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        tar.append_data(&mut h, name, *data).unwrap();
+    }
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+#[test]
+fn untars_and_drops_the_top_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("a.tar.gz");
+    std::fs::write(&archive, targz_of(&[("pack/lib.dll", b"dll"), ("pack/licenses/L", b"mit")])).unwrap();
+    let out = dir.path().join("out");
+    assert_eq!(cogitator::fetch::untar_gz(&archive, &out).unwrap(), 2);
+    assert_eq!(std::fs::read(out.join("lib.dll")).unwrap(), b"dll");
+    assert_eq!(std::fs::read(out.join("licenses/L")).unwrap(), b"mit");
+}
+
+#[test]
+fn refuses_tar_entries_that_escape_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("evil.tar.gz");
+    // A raw header, because the builder refuses to write a name with "..".
+    let mut raw = Vec::new();
+    {
+        let gz = flate2::write::GzEncoder::new(&mut raw, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+        let mut h = tar::Header::new_gnu();
+        let name = b"pack/../../escape.txt";
+        h.as_old_mut().name[..name.len()].copy_from_slice(name);
+        h.set_size(3);
+        h.set_mode(0o644);
+        h.set_cksum();
+        tar.append(&h, &b"bad"[..]).unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+    std::fs::write(&archive, raw).unwrap();
+    let out = dir.path().join("out");
+    let err = cogitator::fetch::untar_gz(&archive, &out).unwrap_err();
+    assert!(err.to_string().contains("unsafe path"), "{err}");
+    assert!(!dir.path().join("escape.txt").exists());
+}
+
+#[test]
+fn the_bundled_manifest_pins_the_speech_runtime() {
+    let m = cogitator_core::manifest::Manifest::bundled();
+    let e = m.engine("transcribe-cpp").unwrap();
+    let set = e.select("windows-x86_64", Some("cuda")).unwrap();
+    assert_eq!(set[0].unpack, cogitator_core::manifest::Unpack::Targz);
+    assert_eq!(e.binary_name(), "transcribe.dll");
+}

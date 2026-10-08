@@ -40,6 +40,8 @@ pub enum Unpack {
     #[default]
     None,
     Zip,
+    /// A .tar.gz whose single top-level folder is dropped.
+    Targz,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -123,7 +125,7 @@ impl EngineSpec {
     }
 
     pub fn binary_name(&self) -> String {
-        if cfg!(windows) && !self.binary.ends_with(".exe") { format!("{}.exe", self.binary) } else { self.binary.clone() }
+        if cfg!(windows) && !self.binary.ends_with(".exe") && !self.binary.ends_with(".dll") { format!("{}.exe", self.binary) } else { self.binary.clone() }
     }
 }
 

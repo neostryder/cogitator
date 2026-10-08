@@ -148,3 +148,43 @@ pub fn unzip(archive: &Path, into: &Path) -> Result<usize, FetchError> {
     }
     Ok(count)
 }
+
+/// Unpacks a .tar.gz into `into`, dropping the single top-level folder such archives carry.
+/// Entries that would land outside the folder are refused.
+pub fn untar_gz(archive: &Path, into: &Path) -> Result<usize, FetchError> {
+    let file = std::fs::File::open(archive)?;
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    std::fs::create_dir_all(into)?;
+    let mut count = 0;
+    let entries = tar.entries().map_err(|e| FetchError::Archive(e.to_string()))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| FetchError::Archive(e.to_string()))?;
+        let raw = entry.path().map_err(|e| FetchError::Archive(e.to_string()))?.into_owned();
+        let mut parts = Vec::new();
+        for c in raw.components() {
+            match c {
+                std::path::Component::Normal(p) => parts.push(p.to_owned()),
+                std::path::Component::CurDir => {}
+                _ => return Err(FetchError::UnsafePath(raw.display().to_string())),
+            }
+        }
+        if parts.len() < 2 {
+            continue;
+        }
+        let target: PathBuf = into.join(parts[1..].iter().collect::<PathBuf>());
+        if entry.header().entry_type().is_dir() {
+            std::fs::create_dir_all(&target)?;
+            continue;
+        }
+        if !entry.header().entry_type().is_file() {
+            return Err(FetchError::UnsafePath(format!("{} is not a plain file", raw.display())));
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = std::fs::File::create(&target)?;
+        std::io::copy(&mut entry, &mut out)?;
+        count += 1;
+    }
+    Ok(count)
+}

@@ -60,6 +60,17 @@ impl Transcriber {
         };
         let lib_path = lib_dir.join(file);
         #[cfg(windows)]
+        {
+            // ggml loads its backends with plain LoadLibrary, which skips the backend's own folder, so the CUDA
+            // backend would not find cudart and cublas beside it. SetDllDirectoryW adds that folder to the search.
+            use std::os::windows::ffi::OsStrExt;
+            unsafe extern "system" {
+                fn SetDllDirectoryW(path: *const u16) -> i32;
+            }
+            let wide: Vec<u16> = lib_dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            unsafe { SetDllDirectoryW(wide.as_ptr()) };
+        }
+        #[cfg(windows)]
         let lib = unsafe {
             // 0x8 is LOAD_WITH_ALTERED_SEARCH_PATH: the library's own folder is searched for ggml.dll and the backends.
             libloading::os::windows::Library::load_with_flags(&lib_path, 0x8).map(Library::from)

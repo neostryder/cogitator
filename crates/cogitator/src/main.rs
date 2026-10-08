@@ -19,6 +19,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Write a config for this machine (and a launchd service file on macOS); needs no existing config.
+    Init(InitArgs),
     /// Run the agent and gateway.
     Serve,
     /// Check the config file and exit.
@@ -34,6 +36,34 @@ enum Cmd {
     Installs(InstallsCmd),
     /// Serve the MCP tools over stdio for an AI agent (needs an infer key in COGITATOR_KEY or COGITATOR_KEY_FILE).
     Mcp,
+}
+
+#[derive(clap::Args)]
+struct InitArgs {
+    /// Where Cogitator lives on this machine; defaults to the platform's per-user folder.
+    #[arg(long)]
+    home: Option<PathBuf>,
+    /// This machine's name in the fleet.
+    #[arg(long)]
+    name: Option<String>,
+    /// Address the gateway listens on; use 0.0.0.0:8470 for other machines to reach it.
+    #[arg(long, default_value = "127.0.0.1:8470")]
+    listen: String,
+    /// Memory the ledger may account for, in MB; detected where the platform allows.
+    #[arg(long)]
+    ledger_total: Option<u64>,
+    /// Memory kept free for the system and other programs, in MB; defaults to 60% of the total.
+    #[arg(long)]
+    ledger_floor: Option<u64>,
+    /// Another Cogitator: `name,url` or `name,url,key_file`. Repeat for more.
+    #[arg(long = "peer")]
+    peers: Vec<String>,
+    /// A role: `name=model,model@peer`, with `;refuse` at the end to forbid answering from a different model. Repeat for more.
+    #[arg(long = "role")]
+    roles: Vec<String>,
+    /// Replace an existing config.
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Subcommand)]
@@ -146,11 +176,15 @@ fn init_logging(cfg: &Config, to_file: bool) {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Cmd::Init(args) = &cli.command {
+        return run_init(args);
+    }
     let cfg = Config::load(&cli.config).with_context(|| format!("loading {}", cli.config.display()))?;
     init_logging(&cfg, matches!(cli.command, Cmd::Serve));
     let keys_path = cfg.data_dir.join("keys.json");
 
     match cli.command {
+        Cmd::Init(_) => unreachable!("handled before the config loads"),
         Cmd::Check => println!("config ok: {} engine(s)", cfg.engines.len()),
         Cmd::Keys(KeysCmd::New { name, scope, class }) => {
             let mut store = KeyStore::open(&keys_path)?;
@@ -276,6 +310,34 @@ async fn main() -> Result<()> {
                 .await?;
             manager.shutdown().await;
         }
+    }
+    Ok(())
+}
+
+fn run_init(args: &InitArgs) -> Result<()> {
+    let home = args.home.clone().or_else(cogitator::init::default_home).context("no home folder found; pass --home")?;
+    let total = args.ledger_total.or_else(cogitator::init::detect_memory_mb).unwrap_or(8192);
+    let floor = args.ledger_floor.unwrap_or(total * 6 / 10);
+    let peers = args.peers.iter().map(|p| cogitator::init::parse_peer(p)).collect::<Result<Vec<_>, _>>().map_err(anyhow::Error::msg)?;
+    let roles = args.roles.iter().map(|r| cogitator::init::parse_role(r)).collect::<Result<Vec<_>, _>>().map_err(anyhow::Error::msg)?;
+    let opts = cogitator::init::InitOptions {
+        home: home.clone(),
+        name: args.name.clone(),
+        listen: args.listen.clone(),
+        ledger_total_mb: total,
+        ledger_floor_mb: floor,
+        peers,
+        roles,
+        exe: std::env::current_exe().context("finding this executable")?,
+    };
+    let written = cogitator::init::write(&opts, args.force).map_err(anyhow::Error::msg)?;
+    for f in &written {
+        println!("wrote {}", f.display());
+    }
+    println!("ledger: {total} MB total, {floor} MB kept free, {} MB for models", total.saturating_sub(floor));
+    println!("next: cogitator --config {} engines install llama-cpp, then models pull <id>, then keys new <name> --scope manage", home.join("cogitator.toml").display());
+    if written.len() > 1 {
+        println!("then start it at login: launchctl bootstrap gui/$(id -u) {}", written[1].display());
     }
     Ok(())
 }

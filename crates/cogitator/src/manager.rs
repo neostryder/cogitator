@@ -27,6 +27,14 @@ pub enum LoadError {
     Deferred,
 }
 
+/// What an owner's request to unload one model came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unload {
+    Done,
+    NotLoaded,
+    Busy,
+}
+
 /// What a probe of a model or role found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Probe {
@@ -80,6 +88,16 @@ pub struct ModelState {
     pub state: &'static str,
     pub memory_mb: u64,
     pub in_flight: u32,
+    /// Lower numbers are more important and are evicted last.
+    pub priority: u8,
+    /// How long the model may sit idle before it is unloaded.
+    pub idle_ttl_secs: u64,
+    /// Seconds until an idle, loaded model is unloaded; absent when it is not loaded or has requests in flight.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unloads_in_secs: Option<u64>,
+    /// How long a loaded model with nothing in flight has been idle; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -118,6 +136,11 @@ impl Manager {
 
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
+    }
+
+    /// The priority a catalog model of `kind` gets when it is registered as an engine, if the config can serve that kind.
+    pub fn template_priority(&self, kind: &str) -> Option<u8> {
+        self.templates.get(kind).map(|t| t.priority)
     }
 
     pub fn has_model(&self, id: &str) -> bool {
@@ -177,7 +200,7 @@ impl Manager {
         let Ok(lock) = crate::installer::ModelLock::load(&self.data_dir) else {
             return Vec::new();
         };
-        let catalog = cogitator_core::catalog::Catalog::bundled();
+        let catalog = cogitator_core::catalog::Catalog::for_data(&self.data_dir);
         let mut added = Vec::new();
         for entry in &catalog.models {
             if self.engine(&entry.id).is_some() {
@@ -220,6 +243,7 @@ impl Manager {
     }
 
     pub fn view(&self) -> LedgerView {
+        let now = self.now_ms();
         let ledger = self.ledger.lock().unwrap();
         let engines = self.engines.read().unwrap();
         let mut ids: Vec<&String> = engines.keys().collect();
@@ -234,8 +258,22 @@ impl Manager {
                         state: if e.in_flight > 0 { "busy" } else { "ready" },
                         memory_mb: e.mb,
                         in_flight: e.in_flight,
+                        priority: cfg.priority,
+                        idle_ttl_secs: cfg.idle_ttl_secs,
+                        unloads_in_secs: (e.in_flight == 0)
+                            .then(|| (cfg.idle_ttl_secs * 1000).saturating_sub(now.saturating_sub(e.last_used)).div_ceil(1000)),
+                        idle_secs: (e.in_flight == 0).then(|| now.saturating_sub(e.last_used) / 1000),
                     },
-                    None => ModelState { id: id.clone(), state: "installed", memory_mb: cfg.memory_mb, in_flight: 0 },
+                    None => ModelState {
+                        id: id.clone(),
+                        state: "installed",
+                        memory_mb: cfg.memory_mb,
+                        in_flight: 0,
+                        priority: cfg.priority,
+                        idle_ttl_secs: cfg.idle_ttl_secs,
+                        unloads_in_secs: None,
+                        idle_secs: None,
+                    },
                 }
             })
             .collect();
@@ -434,6 +472,23 @@ impl Manager {
             tracing::info!(model = %id, "unloading idle model");
             self.kill(&id).await;
         }
+    }
+
+    /// Unloads one model now; a model with requests in flight is refused.
+    pub async fn unload(self: &Arc<Self>, id: &str) -> Unload {
+        let _admit = self.admit.lock().await;
+        {
+            let mut ledger = self.ledger.lock().unwrap();
+            match ledger.entries().iter().find(|e| e.id == id) {
+                None => return Unload::NotLoaded,
+                Some(e) if e.in_flight > 0 => return Unload::Busy,
+                Some(_) => {}
+            }
+            ledger.remove(id);
+        }
+        tracing::info!(model = %id, "unloaded by the owner");
+        self.kill(id).await;
+        Unload::Done
     }
 
     /// Frees everything now, the manual yield. Models in flight are left alone.

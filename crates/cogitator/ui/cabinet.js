@@ -1,0 +1,261 @@
+// The Engine Cabinet shell: the key gate, the header, the theme and effects switches, the poller and the router.
+// Components use the light DOM and build elements with h(), so nothing from the network is ever parsed as HTML.
+
+export function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+    else if (k === 'text') el.textContent = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat(Infinity)) {
+    if (kid == null || kid === false) continue;
+    el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+
+export function icon(markup, label) {
+  const span = document.createElement('span');
+  span.innerHTML = markup; // constants in this file only
+  const svg = span.firstElementChild;
+  svg.setAttribute('aria-hidden', 'true');
+  if (label) svg.setAttribute('focusable', 'false');
+  return svg;
+}
+
+const ICONS = {
+  system: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>',
+  light: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+  dark: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></svg>',
+  fxOn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 17l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"/></svg>',
+  fxOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z" opacity=".45"/><path d="M4 4l16 16"/></svg>',
+  fxAuto: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><circle cx="19" cy="19" r="2.2"/></svg>',
+  logo: '<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="16" cy="16" r="13"/><circle cx="16" cy="16" r="4.5" fill="currentColor" stroke="none"/><path d="M16 3v5M16 24v5M3 16h5M24 16h5M6.8 6.8l3.5 3.5M21.7 21.7l3.5 3.5M25.2 6.8l-3.5 3.5M10.3 21.7l-3.5 3.5" stroke-linecap="round"/></svg>',
+};
+export { ICONS };
+
+// ---- formatting ----
+export function mb(n) {
+  if (n == null) return '-';
+  return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + ' GB' : Math.round(n) + ' MB';
+}
+export function bytes(n) {
+  if (n == null) return '-';
+  return n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : (n / 1e6).toFixed(0) + ' MB';
+}
+export function dur(s) {
+  if (s == null) return '-';
+  if (s < 90) return s + 's';
+  if (s < 5400) return Math.round(s / 60) + 'm ' + String(Math.round(s % 60)).padStart(2, '0') + 's';
+  return (s / 3600).toFixed(1) + 'h';
+}
+export function short(hash) {
+  return hash ? hash.slice(0, 12) : '-';
+}
+
+// ---- the key ----
+const KEY = 'cab.key';
+let key = null;
+try { key = sessionStorage.getItem(KEY) || localStorage.getItem(KEY); } catch (e) { /* storage blocked: the gate asks each visit */ }
+
+export class ApiError extends Error {
+  constructor(message, status, code) { super(message); this.status = status; this.code = code; }
+}
+
+export function setKey(value, remember) {
+  key = value;
+  try {
+    sessionStorage.removeItem(KEY); localStorage.removeItem(KEY);
+    if (value) (remember ? localStorage : sessionStorage).setItem(KEY, value);
+  } catch (e) { /* storage blocked */ }
+}
+
+export async function api(path, opts = {}) {
+  const r = await fetch(path, {
+    method: opts.method || 'GET',
+    headers: { authorization: 'Bearer ' + key, ...(opts.body ? { 'content-type': 'application/json' } : {}) },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const data = await r.json().catch(() => null);
+  if (r.status === 401 || r.status === 403) {
+    const e = new ApiError(data?.error?.message || 'the key was refused', r.status, data?.error?.code);
+    if (opts.quietAuth !== true) signOut(r.status === 403 ? 'That key can read but not manage. Use a manage key.' : 'That key was refused.');
+    throw e;
+  }
+  if (!r.ok) throw new ApiError(data?.error?.message || r.statusText, r.status, data?.error?.code);
+  return data;
+}
+
+// ---- the poller ----
+export const store = { hosts: null, installs: [], catalog: [], failing: false };
+const bus = new EventTarget();
+export const onData = (fn) => { bus.addEventListener('data', fn); return () => bus.removeEventListener('data', fn); };
+let timer = null;
+
+export async function refresh() {
+  try {
+    const [hosts, installs, catalog] = await Promise.all([
+      api('/api/v1/hosts'), api('/v1/cogitator/installs'), api('/v1/cogitator/catalog'),
+    ]);
+    store.hosts = hosts; store.installs = installs.requests || []; store.catalog = catalog.models || []; store.failing = false;
+  } catch (e) {
+    if (e instanceof ApiError && (e.status === 401 || e.status === 403)) return;
+    store.failing = true;
+  }
+  bus.dispatchEvent(new Event('data'));
+}
+function startPolling() {
+  stopPolling();
+  refresh();
+  timer = setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+}
+function stopPolling() { if (timer) clearInterval(timer); timer = null; }
+
+let appEl = null;
+export function signOut(message) {
+  setKey(null, false);
+  stopPolling();
+  store.hosts = null;
+  appEl?.showGate(message);
+}
+
+export function pendingInstalls() { return store.installs.filter((r) => r.status === 'pending'); }
+export function hostList() {
+  const h0 = store.hosts;
+  if (!h0) return [];
+  const me = { name: h0.self.name, self: true, up: true, ledger: h0.self.ledger, roles: h0.self.roles || [] };
+  const peers = (h0.peers || []).map((p) => ({ name: p.name, self: false, up: p.up, url: p.url, error: p.error, ledger: p.ledger, models: p.models || [] }));
+  return [me, ...peers];
+}
+
+let toastTimer = null;
+export function toast(message, bad) {
+  document.querySelector('.toast')?.remove();
+  const t = h('div', { class: 'toast' + (bad ? ' bad' : ''), role: 'status' }, message);
+  document.body.append(t);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.remove(), bad ? 7000 : 3500);
+}
+
+// ---- theme and effects ----
+const THEMES = ['system', 'light', 'dark'];
+const FX = ['auto', 'on', 'off'];
+function saved(name, allowed, fallback) {
+  try { const v = localStorage.getItem(name); return allowed.includes(v) ? v : fallback; } catch (e) { return fallback; }
+}
+function save(name, value) { try { localStorage.setItem(name, value); } catch (e) { /* storage blocked */ } }
+const reduce = matchMedia('(prefers-reduced-motion: reduce)');
+let theme = saved('cab.theme', THEMES, 'system');
+let fx = saved('cab.fx', FX, 'auto');
+function applyLook() {
+  const root = document.documentElement;
+  if (theme === 'system') delete root.dataset.theme; else root.dataset.theme = theme;
+  root.dataset.fx = fx === 'auto' ? (reduce.matches ? 'off' : 'on') : fx;
+}
+reduce.addEventListener('change', applyLook);
+applyLook();
+
+// ---- the shell ----
+const ROUTES = [['#/', 'Fleet'], ['#/models', 'Models'], ['#/roles', 'Roles']];
+
+class CabApp extends HTMLElement {
+  connectedCallback() {
+    appEl = this;
+    window.addEventListener('hashchange', () => this.route());
+    onData(() => this.updateBar());
+    if (key) this.showApp(); else this.showGate();
+  }
+
+  showGate(message) {
+    stopPolling();
+    const input = h('input', { type: 'password', autocomplete: 'off', placeholder: 'cog-...', 'aria-label': 'Manage key', required: true });
+    const remember = h('input', { type: 'checkbox', id: 'remember', style: 'width:auto;min-height:0' });
+    const err = h('div', { class: 'note bad', hidden: !message }, message || '');
+    err.hidden = !message;
+    const form = h('form', { class: 'plate gate stack', onsubmit: async (e) => {
+      e.preventDefault();
+      err.hidden = true;
+      setKey(input.value.trim(), remember.checked);
+      try {
+        await api('/api/v1/hosts', { quietAuth: true });
+        this.showApp();
+      } catch (ex) {
+        setKey(null, false);
+        err.textContent = ex.status === 403 ? 'That key can run models but not manage the cabinet. Use a manage key.' : ex.status === 401 ? 'That key was not accepted.' : 'Cannot reach the gateway: ' + ex.message;
+        err.hidden = false;
+      }
+    } },
+      h('div', { class: 'brand' }, icon(ICONS.logo), 'Cogitator'),
+      h('p', { class: 'muted' }, 'This cabinet manages the models on this machine and its fleet. Enter a manage key to open it.'),
+      err,
+      h('label', { class: 'field' }, h('span', { class: 'label' }, 'Manage key'), input),
+      h('label', { class: 'row', for: 'remember' }, remember, h('span', { class: 'muted' }, 'Remember it on this device (otherwise it is forgotten when the tab closes)')),
+      h('button', { class: 'primary', type: 'submit' }, 'Open the cabinet'),
+      h('p', { class: 'faint' }, 'Create one on this machine with: cogitator keys create --scope manage'),
+    );
+    this.replaceChildren(h('div', { class: 'frame' }, form));
+    input.focus();
+  }
+
+  showApp() {
+    this.tabs = h('nav', { class: 'tabs', 'aria-label': 'Sections' }, ROUTES.map(([href, name]) => h('a', { href }, name)));
+    this.need = h('span');
+    this.themeBtn = h('button', { class: 'icon', type: 'button', onclick: () => { theme = THEMES[(THEMES.indexOf(theme) + 1) % 3]; save('cab.theme', theme); applyLook(); this.updateSwitches(); } });
+    this.fxBtn = h('button', { class: 'icon', type: 'button', onclick: () => { fx = FX[(FX.indexOf(fx) + 1) % 3]; save('cab.fx', fx); applyLook(); this.updateSwitches(); } });
+    this.main = h('main', { id: 'main' });
+    this.status = h('span', { class: 'chip bad', hidden: true }, 'gateway unreachable');
+    const bar = h('header', { class: 'bar' },
+      h('a', { class: 'brand', href: '#/' }, icon(ICONS.logo), 'Cogitator'),
+      this.tabs,
+      h('div', { class: 'bar-end' }, this.status, this.need, this.fxBtn, this.themeBtn,
+        h('button', { type: 'button', onclick: () => signOut() }, 'Lock')),
+    );
+    this.replaceChildren(h('div', { class: 'frame' }, bar, this.main));
+    this.updateSwitches();
+    this.route();
+    startPolling();
+  }
+
+  updateSwitches() {
+    const tl = { system: 'Theme: follows the system. Click for light.', light: 'Theme: light. Click for dark.', dark: 'Theme: dark. Click for system.' }[theme];
+    this.themeBtn.replaceChildren(icon(ICONS[theme]));
+    this.themeBtn.title = tl; this.themeBtn.setAttribute('aria-label', tl);
+    const fl = { auto: 'Effects: follow the system motion setting. Click for always on.', on: 'Effects: on. Click for off.', off: 'Effects: off. Click for the system setting.' }[fx];
+    this.fxBtn.replaceChildren(icon({ auto: ICONS.fxAuto, on: ICONS.fxOn, off: ICONS.fxOff }[fx]));
+    this.fxBtn.title = fl; this.fxBtn.setAttribute('aria-label', fl);
+  }
+
+  updateBar() {
+    if (!this.need) return;
+    const pend = pendingInstalls();
+    this.need.replaceChildren(pend.length
+      ? h('a', { class: 'pill-need', href: pend.length === 1 ? '#/approve/' + pend[0].id : '#/approve' }, h('span', { class: 'dot' }), pend.length + ' needs you')
+      : '');
+    this.status.hidden = !store.failing;
+  }
+
+  route() {
+    if (!this.main) return;
+    const hash = location.hash || '#/';
+    const [, section, arg] = hash.match(/^#\/([^/]*)\/?(.*)$/) || [];
+    let view;
+    if (section === 'host') view = h('cab-host', { name: decodeURIComponent(arg) });
+    else if (section === 'models') view = h('cab-models');
+    else if (section === 'roles') view = h('cab-roles');
+    else if (section === 'approve') view = h('cab-approve', arg ? { rid: arg } : {});
+    else view = h('cab-fleet');
+    this.main.replaceChildren(view);
+    for (const a of this.tabs.children) {
+      const here = a.getAttribute('href') === '#/' ? (!section || section === 'host') : hash.startsWith(a.getAttribute('href'));
+      if (here) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    }
+    window.scrollTo(0, 0);
+    this.updateBar();
+  }
+}
+customElements.define('cab-app', CabApp);
+
+import('/ui/views.js').catch((e) => { document.body.append('The cabinet could not load its pages: ' + e.message); });

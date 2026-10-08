@@ -4,6 +4,7 @@ use crate::discovery;
 use crate::fleet::{self, Fleet};
 use crate::installer;
 use crate::installs::{InstallQueue, RequestError};
+use crate::resolver::{self, HostBudget, PinRequest, ResolveError};
 use crate::manager::{Lease, LoadError, Manager, Probe};
 use axum::body::Body;
 use axum::extract::{Extension, Query, Request, State};
@@ -32,6 +33,7 @@ pub struct AppState {
     listen: String,
     installs: InstallQueue,
     fleet: Arc<Fleet>,
+    hf: String,
 }
 
 impl AppState {
@@ -44,6 +46,12 @@ impl AppState {
     /// Sets the machines this one may hand work to, and the name it reports itself by.
     pub fn with_fleet(mut self, fleet: Arc<Fleet>) -> Self {
         self.fleet = fleet;
+        self
+    }
+
+    /// Points the page resolver at a Hugging Face mirror (tests use a local one).
+    pub fn with_hf_endpoint(mut self, endpoint: &str) -> Self {
+        self.hf = endpoint.trim_end_matches('/').to_string();
         self
     }
 
@@ -92,7 +100,7 @@ pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, 
     let registrar = manager.clone();
     let installs = InstallQueue::open(manager.data_dir().to_path_buf(), installer::hf_endpoint())
         .with_registrar(Arc::new(move || registrar.register_installed()));
-    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")) })
+    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string() })
 }
 
 pub fn router(state: AppState) -> Router {
@@ -109,10 +117,18 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/ledger", get(ledger))
         .route("/api/v1/hosts", get(hosts))
         .route("/api/v1/yield", post(yield_now))
+        .route("/api/v1/unload", post(unload))
+        .route("/api/v1/resolve", post(resolve_page))
+        .route("/api/v1/pin", post(pin_page))
         .route("/api/v1/installs/{id}/approve", post(approve_install))
         .route("/api/v1/installs/{id}/deny", post(deny_install))
         .route_layer(middleware::from_fn_with_state(state.clone(), |s, r, n| auth(s, r, n, Scope::Manage)));
-    Router::new().route("/health", get(health)).merge(infer).merge(manage).with_state(state)
+    let ui = Router::new()
+        .route("/", get(|| async { axum::response::Redirect::to("/ui/") }))
+        .route("/ui", get(|| async { axum::response::Redirect::to("/ui/") }))
+        .route("/ui/", get(ui_asset))
+        .route("/ui/{*path}", get(ui_asset));
+    Router::new().route("/health", get(health)).merge(ui).merge(infer).merge(manage).with_state(state)
 }
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
@@ -182,16 +198,21 @@ async fn ensure(State(state): State<AppState>, Extension(class): Extension<Class
     }
 }
 
-async fn catalog() -> Json<serde_json::Value> {
-    let c = cogitator_core::catalog::Catalog::bundled();
+async fn catalog(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let c = cogitator_core::catalog::Catalog::for_data(state.manager.data_dir());
+    let lock = installer::ModelLock::load(state.manager.data_dir()).ok();
     let models: Vec<_> = c
         .models
         .iter()
         .map(|m| {
+            let installed = lock.as_ref().is_some_and(|l| l.models.iter().any(|i| i.catalog.as_deref() == Some(m.id.as_str())));
             json!({
                 "id": m.id, "title": m.title, "kind": m.kind, "source": m.source, "license": m.license,
                 "base": m.base, "provenance": m.provenance, "memory_mb": m.memory_mb,
                 "size_mb": m.files.iter().map(|f| f.size).sum::<u64>() / 1_000_000,
+                "revision": m.revision, "origin": m.origin, "installed": installed,
+                "priority": state.manager.template_priority(&m.kind),
+                "files": m.files.iter().map(|f| json!({"path": f.path, "sha256": f.sha256, "size": f.size, "role": f.role})).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -266,9 +287,101 @@ async fn ledger(State(state): State<AppState>) -> Json<crate::manager::LedgerVie
 /// This machine and every peer, for the fleet map: names, whether each is up, what it serves and its memory.
 async fn hosts(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({
-        "self": {"name": state.fleet.name(), "ledger": state.manager.view()},
+        "self": {
+            "name": state.fleet.name(),
+            "ledger": state.manager.view(),
+            "roles": state.manager.role_names().into_iter().map(|(name, chain)| {
+                let refuses = state.fleet.refuses_degrade(&name);
+                json!({"name": name, "chain": chain, "refuses_degrade": refuses})
+            }).collect::<Vec<_>>(),
+        },
         "peers": state.fleet.peer_view(),
     }))
+}
+
+async fn unload(State(state): State<AppState>, Json(body): Json<serde_json::Value>) -> Response {
+    let Some(model) = body.get("model").and_then(|m| m.as_str()) else {
+        return error(StatusCode::BAD_REQUEST, "missing_model", "request needs a model field");
+    };
+    match state.manager.unload(model).await {
+        crate::manager::Unload::Done => Json(json!({"unloaded": model})).into_response(),
+        crate::manager::Unload::NotLoaded => error(StatusCode::CONFLICT, "not_loaded", "that model is not loaded"),
+        crate::manager::Unload::Busy => error(StatusCode::CONFLICT, "busy", "that model has requests in flight"),
+    }
+}
+
+fn resolve_error(e: ResolveError) -> Response {
+    let (status, code) = match &e {
+        ResolveError::BadInput(_) => (StatusCode::BAD_REQUEST, "bad_input"),
+        ResolveError::NotFound(_) => (StatusCode::NOT_FOUND, "page_not_found"),
+        ResolveError::Upstream(_) => (StatusCode::BAD_GATEWAY, "upstream_error"),
+        ResolveError::Changed(_) => (StatusCode::CONFLICT, "page_changed"),
+        ResolveError::Invalid(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_entry"),
+    };
+    error(status, code, &e.to_string())
+}
+
+/// What each machine could hold: this one and every peer whose memory is visible.
+fn budgets(state: &AppState) -> Vec<HostBudget> {
+    let me = state.manager.view();
+    let mut out = vec![HostBudget { name: state.fleet.name().to_string(), up: true, budget_mb: me.budget_mb, free_mb: me.free_mb }];
+    for p in state.fleet.peer_view() {
+        out.push(HostBudget {
+            name: p["name"].as_str().unwrap_or("peer").to_string(),
+            up: p["up"].as_bool().unwrap_or(false),
+            budget_mb: p["ledger"]["budget_mb"].as_u64().unwrap_or(0),
+            free_mb: p["ledger"]["free_mb"].as_u64().unwrap_or(0),
+        });
+    }
+    out
+}
+
+/// Reads a Hugging Face page and judges it for every machine in the fleet. Changes nothing.
+async fn resolve_page(State(state): State<AppState>, Json(body): Json<serde_json::Value>) -> Response {
+    let Some(url) = body.get("url").and_then(|u| u.as_str()) else {
+        return error(StatusCode::BAD_REQUEST, "missing_url", "request needs a url field");
+    };
+    match resolver::resolve(&state.hf, url, &budgets(&state), state.manager.data_dir()).await {
+        Ok(r) => Json(json!(r)).into_response(),
+        Err(e) => resolve_error(e),
+    }
+}
+
+/// Saves the entry the owner reviewed into the local catalog, with the hashes captured now.
+async fn pin_page(State(state): State<AppState>, Json(req): Json<PinRequest>) -> Response {
+    match resolver::pin(&state.hf, req, state.manager.data_dir()).await {
+        Ok(entry) => (
+            StatusCode::CREATED,
+            Json(json!({"id": entry.id, "title": entry.title, "revision": entry.revision, "memory_mb": entry.memory_mb, "provenance": entry.provenance})),
+        )
+            .into_response(),
+        Err(e) => resolve_error(e),
+    }
+}
+
+/// The management UI: static files compiled into the binary. They hold no secrets; the page asks for a key.
+async fn ui_asset(path: Option<axum::extract::Path<String>>) -> Response {
+    let name = path.map(|p| p.0).filter(|p| !p.is_empty()).unwrap_or_else(|| "index.html".into());
+    // While working on the UI, COGITATOR_UI_DIR serves the files from disk so an edit shows on reload.
+    if let Ok(dir) = std::env::var("COGITATOR_UI_DIR")
+        && matches!(name.as_str(), "index.html" | "cabinet.css" | "cabinet.js" | "views.js")
+        && let Ok(text) = std::fs::read_to_string(std::path::Path::new(&dir).join(&name))
+    {
+        let mime = match name.rsplit('.').next() {
+            Some("css") => "text/css; charset=utf-8",
+            Some("js") => "text/javascript; charset=utf-8",
+            _ => "text/html; charset=utf-8",
+        };
+        return ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")], text).into_response();
+    }
+    let (body, mime) = match name.as_str() {
+        "index.html" => (include_str!("../ui/index.html"), "text/html; charset=utf-8"),
+        "cabinet.css" => (include_str!("../ui/cabinet.css"), "text/css; charset=utf-8"),
+        "cabinet.js" => (include_str!("../ui/cabinet.js"), "text/javascript; charset=utf-8"),
+        "views.js" => (include_str!("../ui/views.js"), "text/javascript; charset=utf-8"),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
 async fn yield_now(State(state): State<AppState>) -> Json<serde_json::Value> {

@@ -225,7 +225,7 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Models(ModelsCmd::Catalog) => {
-            let catalog = cogitator_core::catalog::Catalog::bundled();
+            let catalog = cogitator_core::catalog::Catalog::for_data(&cfg.data_dir);
             for m in &catalog.models {
                 let mb: u64 = m.files.iter().map(|f| f.size).sum::<u64>() / 1_000_000;
                 println!("{:<26} {:<10} {:>6} MB  {}", m.id, m.kind, mb, m.title);
@@ -233,7 +233,7 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Models(ModelsCmd::Pull { id }) => {
-            let catalog = cogitator_core::catalog::Catalog::bundled();
+            let catalog = cogitator_core::catalog::Catalog::for_data(&cfg.data_dir);
             let entry = catalog.get(&id)?;
             let client = http_client()?;
             let recs = installer::pull_catalog(&client, &cfg.data_dir, &installer::hf_endpoint(), entry, &show_progress).await?;
@@ -243,7 +243,7 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Models(ModelsCmd::Adopt { id, folder }) => {
-            let catalog = cogitator_core::catalog::Catalog::bundled();
+            let catalog = cogitator_core::catalog::Catalog::for_data(&cfg.data_dir);
             let entry = catalog.get(&id)?;
             for r in installer::adopt_catalog(&cfg.data_dir, entry, &folder)? {
                 println!("{} ({:?}, sha256 {})", r.path.display(), r.trust, r.sha256);

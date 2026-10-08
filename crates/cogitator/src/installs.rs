@@ -105,7 +105,7 @@ impl InstallQueue {
     }
 
     pub fn request(&self, catalog_id: &str, requested_by: &str) -> Result<InstallRequest, RequestError> {
-        let catalog = Catalog::bundled();
+        let catalog = Catalog::for_data(&self.inner.data_dir);
         let entry = catalog.get(catalog_id).map_err(|_| RequestError::UnknownModel(catalog_id.to_string()))?;
         let lock = installer::ModelLock::load(&self.inner.data_dir).map_err(|e| RequestError::Io(e.to_string()))?;
         if lock.models.iter().any(|m| m.catalog.as_deref() == Some(catalog_id)) {
@@ -170,7 +170,7 @@ impl InstallQueue {
     }
 
     async fn pull(&self, catalog_id: &str) -> Result<(), InstallError> {
-        let catalog = Catalog::bundled();
+        let catalog = Catalog::for_data(&self.inner.data_dir);
         let entry = catalog.get(catalog_id).map_err(|e| InstallError::Other(e.to_string()))?;
         installer::pull_catalog(&self.inner.client, &self.inner.data_dir, &self.inner.endpoint, entry, &|_, _, _| {}).await?;
         Ok(())

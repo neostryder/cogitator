@@ -292,6 +292,57 @@ fn untars_and_drops_the_top_folder() {
     assert_eq!(std::fs::read(out.join("licenses/L")).unwrap(), b"mit");
 }
 
+#[cfg(unix)]
+fn targz_with_link(link_target: &str) -> Vec<u8> {
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    let mut h = tar::Header::new_gnu();
+    h.set_size(3);
+    h.set_mode(0o755);
+    h.set_cksum();
+    tar.append_data(&mut h, "pack/libx.0.dylib", &b"lib"[..]).unwrap();
+    let mut l = tar::Header::new_gnu();
+    l.set_entry_type(tar::EntryType::Symlink);
+    l.set_size(0);
+    l.set_mode(0o755);
+    tar.append_link(&mut l, "pack/libx.dylib", link_target).unwrap();
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn untars_links_between_siblings_and_keeps_the_executable_bit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("a.tar.gz");
+    std::fs::write(&archive, targz_with_link("libx.0.dylib")).unwrap();
+    let out = dir.path().join("out");
+    assert_eq!(cogitator::fetch::untar_gz(&archive, &out).unwrap(), 2);
+    assert_eq!(std::fs::read(out.join("libx.dylib")).unwrap(), b"lib");
+    assert_eq!(std::fs::read_link(out.join("libx.dylib")).unwrap().to_str(), Some("libx.0.dylib"));
+    assert_eq!(std::fs::metadata(out.join("libx.0.dylib")).unwrap().permissions().mode() & 0o111, 0o111);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_link_that_points_outside_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("evil.tar.gz");
+    std::fs::write(&archive, targz_with_link("../../etc/passwd")).unwrap();
+    let err = cogitator::fetch::untar_gz(&archive, &dir.path().join("out")).unwrap_err();
+    assert!(err.to_string().contains("unsafe path"), "{err}");
+}
+
+#[test]
+fn the_bundled_manifest_has_metal_builds_for_apple_silicon() {
+    let m = cogitator_core::manifest::Manifest::bundled();
+    for id in ["llama-cpp", "transcribe-cpp"] {
+        let set = m.engine(id).unwrap().select("macos-aarch64", Some("metal")).unwrap();
+        assert_eq!(set.len(), 1, "{id}");
+        assert_eq!(set[0].unpack, cogitator_core::manifest::Unpack::Targz, "{id}");
+    }
+}
+
 #[test]
 fn refuses_tar_entries_that_escape_the_folder() {
     let dir = tempfile::tempdir().unwrap();
@@ -323,7 +374,14 @@ fn the_bundled_manifest_pins_the_speech_runtime() {
     let e = m.engine("transcribe-cpp").unwrap();
     let set = e.select("windows-x86_64", Some("cuda")).unwrap();
     assert_eq!(set[0].unpack, cogitator_core::manifest::Unpack::Targz);
-    assert_eq!(e.binary_name(), "transcribe.dll");
+    let want = if cfg!(windows) {
+        "transcribe.dll"
+    } else if cfg!(target_os = "macos") {
+        "libtranscribe.dylib"
+    } else {
+        "libtranscribe.so"
+    };
+    assert_eq!(e.binary_name(), want);
 }
 
 #[test]

@@ -109,6 +109,18 @@ pub fn host_platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// Maps a manifest binary name to the file name on `os` (the values of `std::env::consts::OS`).
+pub fn binary_file_name(binary: &str, os: &str) -> String {
+    if let Some(stem) = binary.strip_suffix(".dll") {
+        return match os {
+            "windows" => binary.to_string(),
+            "macos" => format!("lib{stem}.dylib"),
+            _ => format!("lib{stem}.so"),
+        };
+    }
+    if os == "windows" && !binary.ends_with(".exe") { format!("{binary}.exe") } else { binary.to_string() }
+}
+
 impl EngineSpec {
     /// The artifacts to install for a platform. With no variant given, the first variant listed for it wins.
     pub fn select(&self, platform: &str, variant: Option<&str>) -> Result<Vec<&Artifact>, ManifestError> {
@@ -128,14 +140,25 @@ impl EngineSpec {
         Ok(set)
     }
 
+    /// The file to look for after unpacking. A `.dll` names a shared library by its Windows name and becomes
+    /// `lib<name>.dylib` on macOS and `lib<name>.so` on Linux; any other name gets `.exe` on Windows.
     pub fn binary_name(&self) -> String {
-        if cfg!(windows) && !self.binary.ends_with(".exe") && !self.binary.ends_with(".dll") { format!("{}.exe", self.binary) } else { self.binary.clone() }
+        binary_file_name(&self.binary, std::env::consts::OS)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_library_name_follows_the_platform() {
+        assert_eq!(binary_file_name("transcribe.dll", "windows"), "transcribe.dll");
+        assert_eq!(binary_file_name("transcribe.dll", "macos"), "libtranscribe.dylib");
+        assert_eq!(binary_file_name("transcribe.dll", "linux"), "libtranscribe.so");
+        assert_eq!(binary_file_name("llama-server", "windows"), "llama-server.exe");
+        assert_eq!(binary_file_name("llama-server", "macos"), "llama-server");
+    }
 
     const GOOD: &str = r#"
 [[engine]]

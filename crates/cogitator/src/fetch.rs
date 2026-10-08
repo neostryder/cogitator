@@ -209,15 +209,56 @@ pub fn untar_gz(archive: &Path, into: &Path) -> Result<usize, FetchError> {
             std::fs::create_dir_all(&target)?;
             continue;
         }
-        if !entry.header().entry_type().is_file() {
-            return Err(FetchError::UnsafePath(format!("{} is not a plain file", raw.display())));
-        }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        if entry.header().entry_type().is_symlink() {
+            // Shared libraries ship as `libx.dylib -> libx.0.dylib`. A link may only name a sibling or a
+            // descendant: a target with `..`, a root or a drive prefix could point outside the engine folder.
+            let link = entry.link_name().map_err(|e| FetchError::Archive(e.to_string()))?.ok_or_else(|| FetchError::UnsafePath(raw.display().to_string()))?.into_owned();
+            if link.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                return Err(FetchError::UnsafePath(format!("{} links to {}", raw.display(), link.display())));
+            }
+            make_symlink(&link, &target)?;
+            count += 1;
+            continue;
+        }
+        if !entry.header().entry_type().is_file() {
+            return Err(FetchError::UnsafePath(format!("{} is not a plain file", raw.display())));
+        }
+        let mode = entry.header().mode().unwrap_or(0o644);
         let mut out = std::fs::File::create(&target)?;
         std::io::copy(&mut entry, &mut out)?;
+        drop(out);
+        set_mode(&target, mode)?;
         count += 1;
     }
     Ok(count)
+}
+
+#[cfg(unix)]
+fn make_symlink(link: &Path, target: &Path) -> Result<(), FetchError> {
+    if std::fs::symlink_metadata(target).is_ok() {
+        std::fs::remove_file(target)?;
+    }
+    std::os::unix::fs::symlink(link, target)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_symlink(link: &Path, _target: &Path) -> Result<(), FetchError> {
+    Err(FetchError::UnsafePath(format!("a symbolic link to {} cannot be unpacked on this platform", link.display())))
+}
+
+/// Keeps the archive's permission bits (the executable ones matter: engines ship as plain executables).
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> Result<(), FetchError> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode((mode | 0o600) & 0o777))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) -> Result<(), FetchError> {
+    Ok(())
 }

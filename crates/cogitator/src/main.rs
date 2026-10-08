@@ -258,6 +258,9 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Serve => {
+            for id in cogitator::stale::reap(&cfg.data_dir) {
+                tracing::warn!(engine = %id, "ended an engine the previous run left behind");
+            }
             let manager = Manager::new(&cfg);
             manager.register_installed();
             manager::spawn_idle_sweeper(manager.clone());
@@ -267,12 +270,33 @@ async fn main() -> Result<()> {
             let listener = tokio::net::TcpListener::bind(&cfg.listen).await.with_context(|| format!("binding {}", cfg.listen))?;
             tracing::info!(listen = %cfg.listen, "cogitator is up");
             axum::serve(listener, gateway::router(state))
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
+                .with_graceful_shutdown(shutdown_signal())
                 .await?;
             manager.shutdown().await;
         }
     }
     Ok(())
+}
+
+/// Resolves on Ctrl-C, and on SIGTERM where it exists (launchd and systemd stop a service with it).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

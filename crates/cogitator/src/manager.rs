@@ -364,6 +364,9 @@ impl Manager {
         {
             tracing::warn!(model = %cfg.id, "could not tie the engine to the service; a crash may leave it running");
         }
+        if let Some(pid) = child.id() {
+            crate::stale::record(&self.data_dir, &cfg.id, pid, &cfg.command.to_string_lossy());
+        }
         *engine.child.lock().unwrap() = Some(child);
 
         let url = format!("http://127.0.0.1:{}{}", cfg.port, cfg.health_path);
@@ -404,6 +407,7 @@ impl Manager {
         if let Some(mut c) = child {
             let _ = c.kill().await;
         }
+        crate::stale::forget(&self.data_dir, id);
     }
 
     /// Unloads models that have been idle longer than their time-to-live.

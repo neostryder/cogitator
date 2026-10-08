@@ -10,3 +10,4 @@ pub mod jobobject;
 pub mod manager;
 pub mod mcp;
 pub mod registration;
+pub mod stale;

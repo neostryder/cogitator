@@ -820,3 +820,32 @@ async fn an_audio_upload_is_forwarded_with_the_peers_name_for_the_model() {
     near.finish().await;
     far.finish().await;
 }
+
+#[tokio::test]
+async fn a_low_key_stays_low_when_its_work_is_forwarded_to_a_peer() {
+    let far = node("fleet-far8", "far", vec![engine("a", 4000, 1, 600), engine("b", 4000, 1, 600)], vec![], vec![]).await;
+    let near = node("fleet-near8", "near", vec![], vec![], vec![peer_of("far", &far)]).await;
+    assert_eq!(far.chat("a", json!({})).await.status(), 200, "a holds the peer's memory");
+
+    // The peer's key is a normal one, but the caller was low, so the peer must not evict a for it.
+    let low = near.chat_as(&near.low, "b@far").await;
+    assert_eq!(low.status(), 503);
+    assert_eq!(Harness::state_of(&far.ledger().await, "a"), "ready", "a was left alone on the peer");
+
+    let normal = near.chat("b@far", json!({})).await;
+    assert_eq!(normal.status(), 200, "a normal caller may evict the idle a");
+
+    // The header only lowers a class: sending it never raises one.
+    let sneaky = far
+        .client
+        .post(format!("{}/v1/chat/completions", far.base))
+        .bearer_auth(&far.low)
+        .header("x-cogitator-class", "normal")
+        .json(&json!({"model": "a", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sneaky.status(), 503, "a low key stays low");
+    near.finish().await;
+    far.finish().await;
+}

@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 /// machines whose chains name each other can never pass a request back and forth.
 pub const VIA_HEADER: &str = "x-cogitator-via";
 
+/// Carries a low-priority caller's class to the peer, so its work never evicts a model there either.
+/// A request may only lower its own class with it, never raise it.
+pub const CLASS_HEADER: &str = "x-cogitator-class";
+
 const POLL_EVERY: Duration = Duration::from_secs(5);
 const POLL_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -173,8 +177,12 @@ impl Fleet {
         path: &str,
         content_type: Option<&HeaderValue>,
         body: Bytes,
+        low: bool,
     ) -> Result<reqwest::Response, reqwest::Error> {
         let mut req = self.http.request(method, format!("{}{path}", peer.url)).header(VIA_HEADER, &self.name).body(body);
+        if low {
+            req = req.header(CLASS_HEADER, "low");
+        }
         if let Some(k) = &peer.key {
             req = req.bearer_auth(k);
         }

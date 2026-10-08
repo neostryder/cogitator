@@ -140,6 +140,8 @@ async fn auth(State(state): State<AppState>, mut req: Request, next: Next, neede
     let verdict = state.keys.lock().unwrap().check(secret, needed);
     match verdict {
         Ok((class, name)) => {
+            let lowered = req.headers().get(fleet::CLASS_HEADER).is_some_and(|v| v.as_bytes() == b"low");
+            let class = if lowered { Class::Low } else { class };
             req.extensions_mut().insert(class);
             req.extensions_mut().insert(Caller(name));
             next.run(req).await
@@ -465,7 +467,7 @@ async fn proxy_chain(
                 let Some(body) = fleet::with_model(ct_text, &bytes, name) else {
                     return error(StatusCode::BAD_REQUEST, "bad_request", "request body could not be forwarded");
                 };
-                match fleet.forward(peer, parts.method.clone(), path, content_type, body).await {
+                match fleet.forward(peer, parts.method.clone(), path, content_type, body, class == Class::Low).await {
                     Ok(resp) if !fleet::should_fail_over(resp.status().as_u16()) => {
                         let model = resp.headers().get("x-cogitator-model").and_then(|v| v.to_str().ok()).unwrap_or(name).to_string();
                         return relay(resp, None, served(peer_name, &model));

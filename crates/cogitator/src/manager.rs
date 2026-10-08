@@ -343,8 +343,10 @@ impl Manager {
         let args: Vec<String> = cfg.args.iter().map(|a| a.replace("${PORT}", &port)).collect();
         let log_dir = self.data_dir.join("logs");
         std::fs::create_dir_all(&log_dir).map_err(|e| LoadError::StartFailed(e.to_string()))?;
-        let log = std::fs::File::create(log_dir.join(format!("{}.log", cfg.id)))
-            .map_err(|e| LoadError::StartFailed(e.to_string()))?;
+        // Keep the previous start's log: a start that timed out is the one worth reading later.
+        let log_path = log_dir.join(format!("{}.log", cfg.id));
+        let _ = std::fs::rename(&log_path, log_dir.join(format!("{}.prev.log", cfg.id)));
+        let log = std::fs::File::create(&log_path).map_err(|e| LoadError::StartFailed(e.to_string()))?;
         let log_err = log.try_clone().map_err(|e| LoadError::StartFailed(e.to_string()))?;
 
         let mut cmd = Command::new(&cfg.command);

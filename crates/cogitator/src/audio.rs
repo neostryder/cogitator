@@ -43,6 +43,21 @@ pub fn split_quiet(pcm: &[f32], max_secs: u32) -> Vec<std::ops::Range<usize>> {
 
 /// `extension` is only a hint for the format probe (for example the upload's file extension).
 pub fn decode_16k_mono(bytes: Vec<u8>, extension: Option<&str>) -> Result<Vec<f32>, String> {
+    Ok(mix_mono(decode_16k_channels(bytes, extension)?))
+}
+
+/// The average of the channels.
+pub fn mix_mono(channels: Vec<Vec<f32>>) -> Vec<f32> {
+    if channels.len() == 1 {
+        return channels.into_iter().next().unwrap_or_default();
+    }
+    let n = channels.len() as f32;
+    let len = channels.iter().map(Vec::len).min().unwrap_or(0);
+    (0..len).map(|i| channels.iter().map(|c| c[i]).sum::<f32>() / n).collect()
+}
+
+/// Every channel of the file as its own 16 kHz float stream, all the same length.
+pub fn decode_16k_channels(bytes: Vec<u8>, extension: Option<&str>) -> Result<Vec<Vec<f32>>, String> {
     let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = extension {
@@ -58,7 +73,7 @@ pub fn decode_16k_mono(bytes: Vec<u8>, extension: Option<&str>) -> Result<Vec<f3
         .make_audio_decoder(params, &AudioDecoderOptions::default())
         .map_err(|e| format!("this audio codec is not supported: {e}"))?;
 
-    let mut mono: Vec<f32> = Vec::new();
+    let mut streams: Vec<Vec<f32>> = Vec::new();
     let mut rate = 0u32;
     let mut scratch: Vec<f32> = Vec::new();
     loop {
@@ -75,27 +90,114 @@ pub fn decode_16k_mono(bytes: Vec<u8>, extension: Option<&str>) -> Result<Vec<f3
             Ok(buf) => {
                 rate = buf.spec().rate();
                 let channels = buf.spec().channels().count().max(1);
+                if streams.is_empty() {
+                    streams = vec![Vec::new(); channels];
+                }
                 scratch.resize(buf.samples_interleaved(), f32::MID);
                 buf.copy_to_slice_interleaved(&mut scratch);
                 for frame in scratch.chunks_exact(channels) {
-                    mono.push(frame.iter().sum::<f32>() / channels as f32);
+                    for (stream, sample) in streams.iter_mut().zip(frame) {
+                        stream.push(*sample);
+                    }
                 }
             }
             Err(Error::DecodeError(_)) | Err(Error::IoError(_)) => continue,
             Err(e) => return Err(format!("decoding the audio failed: {e}")),
         }
     }
-    if mono.is_empty() || rate == 0 {
+    if streams.iter().all(Vec::is_empty) || rate == 0 {
         return Err("the audio has no samples".into());
     }
     if rate == TARGET_RATE {
-        return Ok(mono);
+        return Ok(streams);
     }
-    let mut resampler = Fft::<f32>::new(rate as usize, TARGET_RATE as usize, 1024, 1, FixedSync::Both)
-        .map_err(|e| format!("resampler: {e}"))?;
-    let input = InterleavedSlice::new(&mono, 1, mono.len()).map_err(|e| format!("resampler input: {e}"))?;
-    let out = resampler.process_all(&input, mono.len(), None).map_err(|e| format!("resampling failed: {e}"))?;
-    Ok(out.take_data())
+    streams
+        .into_iter()
+        .map(|mono| {
+            let mut resampler = Fft::<f32>::new(rate as usize, TARGET_RATE as usize, 1024, 1, FixedSync::Both)
+                .map_err(|e| format!("resampler: {e}"))?;
+            let input = InterleavedSlice::new(&mono, 1, mono.len()).map_err(|e| format!("resampler input: {e}"))?;
+            let out = resampler.process_all(&input, mono.len(), None).map_err(|e| format!("resampling failed: {e}"))?;
+            Ok(out.take_data())
+        })
+        .collect()
+}
+
+/// A stretch of one channel in which that channel alone is speaking. `pcm` has every frame the channel did not
+/// dominate zeroed, so the other speaker's leakage into this channel is not transcribed.
+pub struct Region {
+    pub channel: usize,
+    pub start: usize,
+    pub pcm: Vec<f32>,
+}
+
+const FRAME: usize = TARGET_RATE as usize / 50; // 20 ms
+const BRIDGE_FRAMES: usize = 30; // gaps shorter than 0.6 s inside one speaker's turn stay in it
+const MIN_FRAMES: usize = 5; // a burst shorter than 0.1 s is noise, not speech
+const PAD_FRAMES: usize = 5;
+
+/// Attributes each 20 ms of a multi-channel recording to the channel that dominates it (at least twice the
+/// amplitude of every other channel, and above that channel's own noise floor), then joins the frames into
+/// turns. The time of each turn is known exactly from its sample offset, whatever the speech model reports.
+pub fn dominant_regions(channels: &[Vec<f32>]) -> Vec<Region> {
+    let len = channels.iter().map(Vec::len).min().unwrap_or(0);
+    let frames = len / FRAME;
+    if channels.len() < 2 || frames == 0 {
+        return Vec::new();
+    }
+    let rms: Vec<Vec<f32>> = channels
+        .iter()
+        .map(|c| (0..frames).map(|f| (c[f * FRAME..(f + 1) * FRAME].iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt()).collect())
+        .collect();
+    let floor: Vec<f32> = rms
+        .iter()
+        .map(|r| {
+            let mut sorted = r.clone();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            (0.04 * sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)]).max(0.002)
+        })
+        .collect();
+    let mut owner: Vec<Option<usize>> = vec![None; frames];
+    for (f, slot) in owner.iter_mut().enumerate() {
+        let (best, loudest) = (0..channels.len()).map(|c| (c, rms[c][f])).fold((0, 0.0f32), |a, b| if b.1 > a.1 { b } else { a });
+        let runner_up = (0..channels.len()).filter(|c| *c != best).map(|c| rms[c][f]).fold(0.0f32, f32::max);
+        if loudest > floor[best] && loudest >= 2.0 * runner_up {
+            *slot = Some(best);
+        }
+    }
+    let mut out = Vec::new();
+    for (c, channel) in channels.iter().enumerate() {
+        let active: Vec<bool> = owner.iter().map(|o| *o == Some(c)).collect();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut f = 0;
+        while f < frames {
+            if !active[f] {
+                f += 1;
+                continue;
+            }
+            let from = f;
+            let mut last = f;
+            while f < frames && f <= last + BRIDGE_FRAMES {
+                if active[f] {
+                    last = f;
+                }
+                f += 1;
+            }
+            runs.push((from, last + 1));
+        }
+        for (from, to) in runs.into_iter().filter(|(a, b)| b - a >= MIN_FRAMES) {
+            let (from, to) = (from.saturating_sub(PAD_FRAMES), (to + PAD_FRAMES).min(frames));
+            let mut pcm = channel[from * FRAME..to * FRAME].to_vec();
+            for f in from..to {
+                if owner[f] != Some(c) {
+                    pcm[(f - from) * FRAME..(f - from + 1) * FRAME].fill(0.0);
+                }
+            }
+            out.push(Region { channel: c, start: from * FRAME, pcm });
+        }
+    }
+    out.sort_by_key(|r| r.start);
+    out
 }
 
 #[cfg(test)]
@@ -151,6 +253,46 @@ mod tests {
         assert_eq!(parts[0].end, parts[1].start);
         assert_eq!(parts[1].end, pcm.len());
         assert_eq!(split_quiet(&pcm[..30 * rate], 60).len(), 1);
+    }
+
+    #[test]
+    fn each_channel_keeps_its_own_samples() {
+        // Left holds a tone for the first half second, right for the second half second.
+        let mut bytes = wav(16_000, 2, 1.0);
+        let data = 44;
+        for i in 0..16_000usize {
+            let (l, r) = if i < 8_000 { (8_000i16, 0i16) } else { (0, 8_000) };
+            bytes[data + i * 4..data + i * 4 + 2].copy_from_slice(&l.to_le_bytes());
+            bytes[data + i * 4 + 2..data + i * 4 + 4].copy_from_slice(&r.to_le_bytes());
+        }
+        let ch = decode_16k_channels(bytes, Some("wav")).unwrap();
+        assert_eq!(ch.len(), 2);
+        assert!(ch[0][1_000].abs() > 0.2 && ch[1][1_000].abs() < 0.01);
+        assert!(ch[1][12_000].abs() > 0.2 && ch[0][12_000].abs() < 0.01);
+    }
+
+    #[test]
+    fn a_turn_belongs_to_the_channel_that_dominates_it_despite_leakage() {
+        let tone = |hz: f32, amp: f32, secs: f32, start: f32| -> Vec<f32> {
+            (0..(secs * 16_000.0) as usize).map(|i| amp * (2.0 * std::f32::consts::PI * hz * (i as f32 / 16_000.0 + start)).sin()).collect()
+        };
+        // 0 to 2 s: A talks (left loud, right leaks at 10%). 2 to 3 s: silence. 3 to 5 s: B talks (right loud, left leaks).
+        let mut left = tone(200.0, 0.5, 2.0, 0.0);
+        let mut right = tone(200.0, 0.05, 2.0, 0.0);
+        left.extend(vec![0.0; 16_000]);
+        right.extend(vec![0.0; 16_000]);
+        left.extend(tone(300.0, 0.04, 2.0, 0.0));
+        right.extend(tone(300.0, 0.4, 2.0, 0.0));
+        let regions = dominant_regions(&[left, right]);
+        assert_eq!(regions.len(), 2, "one turn per speaker");
+        assert_eq!((regions[0].channel, regions[1].channel), (0, 1));
+        assert!(regions[0].start < 1_000 && (45_000..49_000).contains(&regions[1].start), "turn times come from the sample offsets");
+    }
+
+    #[test]
+    fn silence_and_a_single_channel_make_no_turns() {
+        assert!(dominant_regions(&[vec![0.0; 32_000], vec![0.0; 32_000]]).is_empty());
+        assert!(dominant_regions(&[vec![0.5; 32_000]]).is_empty());
     }
 
     #[test]

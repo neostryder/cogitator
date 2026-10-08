@@ -71,6 +71,7 @@ fn fail(status: StatusCode, code: &str, message: &str) -> Response {
 async fn transcribe(State(state): State<State_>, mut form: Multipart) -> Response {
     let mut file: Option<(Vec<u8>, Option<String>)> = None;
     let mut format = "json".to_string();
+    let mut split_channels = false;
     loop {
         let field = match form.next_field().await {
             Ok(Some(f)) => f,
@@ -86,6 +87,7 @@ async fn transcribe(State(state): State<State_>, mut form: Multipart) -> Respons
                 }
             }
             "response_format" => format = field.text().await.unwrap_or_default(),
+            "channels" => split_channels = field.text().await.unwrap_or_default().eq_ignore_ascii_case("split"),
             _ => {}
         }
     }
@@ -97,7 +99,13 @@ async fn transcribe(State(state): State<State_>, mut form: Multipart) -> Respons
     let chunk_secs = state.chunk_secs;
     let diarize = state.diarize;
     let result = tokio::task::spawn_blocking(move || {
-        let pcm = audio::decode_16k_mono(bytes, ext.as_deref())?;
+        let channels = audio::decode_16k_channels(bytes, ext.as_deref())?;
+        if split_channels && channels.len() >= 2 {
+            let seconds = channels[0].len() as f32 / audio::TARGET_RATE as f32;
+            let mut guard = engine.lock().map_err(|_| "the engine is in a bad state".to_string())?;
+            return by_channel(&mut guard, &channels, chunk_secs).map(|t| (t, seconds, "channel"));
+        }
+        let pcm = audio::mix_mono(channels);
         let seconds = pcm.len() as f32 / audio::TARGET_RATE as f32;
         let mut guard = engine.lock().map_err(|_| "the engine is in a bad state".to_string())?;
         let mut text = String::new();
@@ -127,10 +135,10 @@ async fn transcribe(State(state): State<State_>, mut form: Multipart) -> Respons
             warnings.push("speaker numbers are the model's own guess and restart in each piece of a long recording".to_string());
         }
         let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
-        Ok::<_, String>((cogitator::asr::Transcript { segments, text, language, warning }, seconds))
+        Ok::<_, String>((cogitator::asr::Transcript { segments, text, language, warning }, seconds, if diarize { "model-estimate" } else { "none" }))
     })
     .await;
-    let (transcript, seconds) = match result {
+    let (transcript, seconds, speakers) = match result {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return fail(StatusCode::UNPROCESSABLE_ENTITY, "transcription_failed", &e),
         Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "engine_error", &e.to_string()),
@@ -145,7 +153,7 @@ async fn transcribe(State(state): State<State_>, mut form: Multipart) -> Respons
             "elapsed": started.elapsed().as_secs_f32(),
             "text": transcript.text,
             "warning": transcript.warning,
-            "speakers": if state.diarize { "model-estimate" } else { "none" },
+            "speakers": speakers,
             "segments": transcript.segments.iter().map(|s| json!({
                 "start": s.start_ms as f64 / 1000.0,
                 "end": s.end_ms as f64 / 1000.0,
@@ -162,4 +170,36 @@ async fn transcribe(State(state): State<State_>, mut form: Multipart) -> Respons
             Json(v).into_response()
         }
     }
+}
+
+/// A recording with one speaker per channel: each turn is cut out of the channel that dominates it and transcribed
+/// alone, so who spoke and when come from the audio itself and the model only supplies the words.
+fn by_channel(engine: &mut cogitator::asr::Transcriber, channels: &[Vec<f32>], chunk_secs: u32) -> Result<cogitator::asr::Transcript, String> {
+    let rate = audio::TARGET_RATE as i64;
+    let mut segments = Vec::new();
+    let mut language = String::new();
+    let mut warnings = Vec::new();
+    for region in audio::dominant_regions(channels) {
+        for piece in audio::split_quiet(&region.pcm, chunk_secs) {
+            let part = engine.transcribe(&region.pcm[piece.clone()])?;
+            warnings.extend(part.warning);
+            if language.is_empty() {
+                language = part.language;
+            }
+            let text = part.text.trim().to_string();
+            if !text.is_empty() {
+                let start = region.start + piece.start;
+                segments.push(cogitator::asr::Segment {
+                    start_ms: start as i64 * 1000 / rate,
+                    end_ms: (start + piece.len()) as i64 * 1000 / rate,
+                    speaker: region.channel as u32 + 1,
+                    text,
+                });
+            }
+        }
+    }
+    segments.sort_by_key(|s| s.start_ms);
+    let text = segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+    let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+    Ok(cogitator::asr::Transcript { segments, text, language, warning })
 }

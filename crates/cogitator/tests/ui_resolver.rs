@@ -131,6 +131,10 @@ async fn the_app_pieces_are_installable_and_cacheable() {
     assert_eq!(ico.headers()["content-type"], "image/x-icon");
     let svg = get("/ui/icon.svg?form=tray&ledger=0.5&dot=red").await.unwrap().text().await.unwrap();
     assert!(svg.starts_with("<svg") && svg.contains("#ff6b5e"));
+    let font = get("/ui/fonts/ibm-plex-sans.woff2").await.unwrap();
+    assert_eq!(font.headers()["content-type"], "font/woff2");
+    assert_eq!(&font.bytes().await.unwrap()[..4], b"wOF2");
+    assert!(get("/ui/fonts/fonts.css").await.unwrap().text().await.unwrap().contains("Marcellus SC"));
     let sw = get("/ui/sw.js").await.unwrap();
     assert_eq!(sw.headers()["service-worker-allowed"], "/ui/");
     let body = sw.text().await.unwrap();

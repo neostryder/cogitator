@@ -15,6 +15,13 @@ const CABINET_JS: &str = include_str!("../ui/cabinet.js");
 const VIEWS_JS: &str = include_str!("../ui/views.js");
 const MANIFEST: &str = include_str!("../ui/manifest.webmanifest");
 const SERVICE_WORKER: &str = include_str!("../ui/sw.js");
+const FONTS_CSS: &str = include_str!("../ui/fonts/fonts.css");
+const FONT_FILES: [(&str, &[u8]); 4] = [
+    ("fonts/ibm-plex-mono-400.woff2", include_bytes!("../ui/fonts/ibm-plex-mono-400.woff2")),
+    ("fonts/ibm-plex-mono-500.woff2", include_bytes!("../ui/fonts/ibm-plex-mono-500.woff2")),
+    ("fonts/ibm-plex-sans.woff2", include_bytes!("../ui/fonts/ibm-plex-sans.woff2")),
+    ("fonts/marcellus-sc-400.woff2", include_bytes!("../ui/fonts/marcellus-sc-400.woff2")),
+];
 
 struct Asset {
     body: Vec<u8>,
@@ -33,7 +40,7 @@ fn build_stamp() -> &'static str {
     static STAMP: OnceLock<String> = OnceLock::new();
     STAMP.get_or_init(|| {
         let mut hasher = Sha256::new();
-        for part in [INDEX, CSS, CABINET_JS, VIEWS_JS, MANIFEST, SERVICE_WORKER] {
+        for part in [INDEX, CSS, CABINET_JS, VIEWS_JS, MANIFEST, SERVICE_WORKER, FONTS_CSS] {
             hasher.update(part.as_bytes());
         }
         hex::encode(&hasher.finalize()[..6])
@@ -66,6 +73,7 @@ fn build(name: &str, query: &HashMap<String, String>) -> Option<Asset> {
         "cabinet.js" => Some(text(CABINET_JS, "text/javascript; charset=utf-8")),
         "views.js" => Some(text(VIEWS_JS, "text/javascript; charset=utf-8")),
         "manifest.webmanifest" => Some(text(MANIFEST, "application/manifest+json")),
+        "fonts/fonts.css" => Some(text(FONTS_CSS, "text/css; charset=utf-8")),
         "sw.js" => {
             let body = SERVICE_WORKER.replace("__BUILD__", build_stamp());
             Some(make(body.into_bytes(), "text/javascript; charset=utf-8", REVALIDATE))
@@ -90,7 +98,7 @@ fn build(name: &str, query: &HashMap<String, String>) -> Option<Asset> {
         "icon-maskable-512.png" => png_asset(&Look::maskable(), 512),
         "apple-touch-icon.png" => png_asset(&Look::maskable(), 180),
         "favicon.ico" => icon::ico(&Look::tray(true, 0.0, Dot::None), &[16, 32, 48]).map(|b| make(b, "image/x-icon", DAY)),
-        _ => None,
+        other => FONT_FILES.iter().find(|(n, _)| *n == other).map(|(_, bytes)| make(bytes.to_vec(), "font/woff2", "public, max-age=31536000, immutable")),
     }
 }
 

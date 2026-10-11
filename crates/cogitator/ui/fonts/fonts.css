@@ -1,0 +1,5 @@
+/* Latin subsets of Marcellus SC, IBM Plex Sans and IBM Plex Mono, all under the SIL Open Font License 1.1. */
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 400; font-display: swap; src: url(/ui/fonts/ibm-plex-mono-400.woff2) format('woff2'); }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 500; font-display: swap; src: url(/ui/fonts/ibm-plex-mono-500.woff2) format('woff2'); }
+@font-face { font-family: 'IBM Plex Sans'; font-style: normal; font-weight: 400 600; font-display: swap; src: url(/ui/fonts/ibm-plex-sans.woff2) format('woff2'); }
+@font-face { font-family: 'Marcellus SC'; font-style: normal; font-weight: 400; font-display: swap; src: url(/ui/fonts/marcellus-sc-400.woff2) format('woff2'); }

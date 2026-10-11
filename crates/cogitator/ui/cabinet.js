@@ -33,6 +33,9 @@ const ICONS = {
   fxOn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 17l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"/></svg>',
   fxOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z" opacity=".45"/><path d="M4 4l16 16"/></svg>',
   fxAuto: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><circle cx="19" cy="19" r="2.2"/></svg>',
+  fleet: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>',
+  models: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9"/></svg>',
+  roles: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="6" r="2.2"/><circle cx="18.5" cy="12" r="2.2"/><circle cx="5.5" cy="18" r="2.2"/><path d="M7.7 6h4.8a3 3 0 0 1 3 3v.8M7.7 18h4.8a3 3 0 0 0 3-3v-.8"/></svg>',
   logo: '<svg viewBox="0 0 64 64" fill="none" stroke="currentColor"><circle cx="32" cy="32" r="21.5" stroke-width="6" stroke-dasharray="5.63 5.63"/><circle cx="32" cy="32" r="18" stroke-width="2.4"/><path d="M19 32Q32 22 45 32Q32 42 19 32Z" stroke-width="2.4" stroke-linejoin="round"/><circle cx="32" cy="32" r="4.6" fill="currentColor" stroke="none"/></svg>',
 };
 export { ICONS };
@@ -228,7 +231,7 @@ reduce.addEventListener('change', applyLook);
 applyLook();
 
 // ---- the shell ----
-const ROUTES = [['#/', 'Fleet'], ['#/models', 'Models'], ['#/roles', 'Roles']];
+const ROUTES = [['#/', 'Fleet', 'fleet'], ['#/models', 'Models', 'models'], ['#/roles', 'Roles', 'roles']];
 
 class CabApp extends HTMLElement {
   connectedCallback() {
@@ -270,7 +273,7 @@ class CabApp extends HTMLElement {
   }
 
   showApp() {
-    this.tabs = h('nav', { class: 'tabs', 'aria-label': 'Sections' }, ROUTES.map(([href, name]) => h('a', { href }, name)));
+    this.tabs = h('nav', { class: 'tabs', 'aria-label': 'Sections' }, ROUTES.map(([href, name, glyph]) => h('a', { href }, icon(ICONS[glyph]), h('span', { class: 'tab-label' }, name))));
     this.need = h('span');
     this.themeBtn = h('button', { class: 'icon', type: 'button', onclick: () => { theme = THEMES[(THEMES.indexOf(theme) + 1) % 3]; save('cab.theme', theme); applyLook(); this.updateSwitches(); } });
     this.fxBtn = h('button', { class: 'icon', type: 'button', onclick: () => { fx = FX[(FX.indexOf(fx) + 1) % 3]; save('cab.fx', fx); applyLook(); this.updateSwitches(); } });

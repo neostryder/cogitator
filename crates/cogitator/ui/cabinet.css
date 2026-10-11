@@ -106,11 +106,32 @@ nav.tabs a { padding: 8px 14px; border-radius: 4px; color: var(--muted); font: 5
 nav.tabs a:hover { color: var(--text); text-decoration: none; }
 nav.tabs a[aria-current="page"] { color: var(--brass-hi); background: var(--well); box-shadow: inset 0 -2px 0 var(--brass); }
 .bar-end { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+nav.tabs a svg { display: none; width: 22px; height: 22px; }
+/* Phone: the sections move to a bar under the thumb. The header drops its blur so the fixed bar anchors to the screen. */
 @media (max-width: 640px) {
-  header.bar { gap: 8px; }
-  nav.tabs { order: 3; width: 100%; margin: 0; overflow-x: auto; }
-  nav.tabs a { padding: 9px 12px; }
+  header.bar { gap: 8px; backdrop-filter: none; background: var(--ground); }
+  .frame { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
+  nav.tabs {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; margin: 0; gap: 0;
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+    background: color-mix(in srgb, var(--ground) 94%, transparent); backdrop-filter: blur(10px);
+    border-top: 1px solid var(--plate-edge);
+  }
+  nav.tabs a {
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+    min-height: 52px; padding: 6px 4px; font-size: 10.5px; letter-spacing: .1em;
+  }
+  nav.tabs a svg { display: block; }
+  nav.tabs a[aria-current="page"] { box-shadow: inset 0 2px 0 var(--brass); }
+  body > .toast { bottom: calc(76px + env(safe-area-inset-bottom)); }
+  .frame .gate { margin-top: 6vh; }
 }
+
+/* Large screens: the whole cabinet scales up with the window, and the grids get more room before they scale. */
+@media (min-width: 1700px) { .frame { max-width: 1400px; } }
+@media (min-width: 2200px) { .frame { zoom: 1.3; } }
+@media (min-width: 3000px) { .frame { zoom: 1.8; max-width: 1650px; } }
 
 button, .btn {
   font: 500 13px/1 var(--sans); color: var(--text); background: var(--well); border: 1px solid var(--plate-edge);

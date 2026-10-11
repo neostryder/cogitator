@@ -357,6 +357,11 @@ impl Manager {
         self.engine(id).is_some_and(|e| e.cfg.resident)
     }
 
+    /// The ids of every engine the ledger counts as loaded right now.
+    pub fn loaded_ids(&self) -> Vec<String> {
+        self.ledger.lock().unwrap().entries().iter().map(|e| e.id.clone()).collect()
+    }
+
     pub fn is_loaded(&self, id: &str) -> bool {
         self.ledger.lock().unwrap().entries().iter().any(|e| e.id == id)
     }

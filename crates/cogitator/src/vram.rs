@@ -94,7 +94,7 @@ fn with_commas(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -396,7 +396,8 @@ mod tests {
     fn the_counters_answer_on_this_machine_when_there_is_a_gpu() {
         // A smoke test of the FFI: on a machine with the counter the answer holds this very process or at least parses.
         if let Some(map) = counters::usage() {
-            assert!(map.keys().all(|p| *p > 0 || *p == 0));
+            // Reaching here without a panic is the check: the counter names parsed into process ids.
+            let _ = map;
         }
     }
 }

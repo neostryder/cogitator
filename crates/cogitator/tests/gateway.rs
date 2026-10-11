@@ -221,6 +221,34 @@ async fn loads_on_demand_and_streams() {
 }
 
 #[tokio::test]
+async fn the_activity_record_says_who_asked_and_which_request_woke_the_model() {
+    let h = start("activity", vec![engine("a", 2000, 1, 600)]).await;
+    assert_eq!(h.chat("a", json!({})).await.status(), 200);
+    assert_eq!(h.chat("a", json!({})).await.status(), 200);
+    assert_eq!(h.chat("nope", json!({})).await.status(), 404);
+    assert_eq!(h.chat_as(&h.low, "a").await.status(), 200);
+
+    let doc: Value = h.client.get(format!("{}/api/v1/activity", h.base)).bearer_auth(&h.manage).send().await.unwrap().json().await.unwrap();
+    assert_eq!(doc["total"], 4);
+    let callers = doc["callers"].as_array().unwrap();
+    let infer = callers.iter().find(|c| c["name"] == "test-infer").unwrap();
+    assert_eq!((infer["total"].as_u64(), infer["woke"].as_u64(), infer["errors"].as_u64()), (Some(3), Some(1), Some(1)));
+    let low = callers.iter().find(|c| c["name"] == "test-low").unwrap();
+    assert_eq!((low["total"].as_u64(), low["low"].as_u64(), low["woke"].as_u64()), (Some(1), Some(1), Some(0)));
+
+    let wakes = doc["wakes"].as_array().unwrap();
+    assert_eq!(wakes.len(), 1, "only the first request started the engine");
+    assert_eq!(wakes[0]["caller"], "test-infer");
+    assert_eq!(wakes[0]["model"], "a");
+    let refused = doc["recent"].as_array().unwrap().iter().find(|e| e["asked"] == "nope").unwrap();
+    assert_eq!((refused["status"].as_u64(), refused["error"].as_str()), (Some(404), Some("model_not_found")));
+
+    let weak = h.client.get(format!("{}/api/v1/activity", h.base)).bearer_auth(&h.infer).send().await.unwrap();
+    assert_eq!(weak.status(), 403, "the record is for the owner");
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn unknown_and_missing_model() {
     let h = start("unknown", vec![engine("a", 2000, 1, 600)]).await;
     assert_eq!(h.chat("nope", json!({})).await.status(), 404);

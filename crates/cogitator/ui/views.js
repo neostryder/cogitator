@@ -131,7 +131,8 @@ class View extends HTMLElement {
   }
   tick(force) {
     // Idle clocks tick every poll; only the machine page shows them, so only it redraws for them.
-    const snapshot = () => JSON.stringify([store.hosts, store.installs, store.catalog, store.failing], (k, v) => (k === 'checked_secs_ago' || (!this.ticking && (k === 'idle_secs' || k === 'unloads_in_secs')) ? undefined : v));
+    // The activity record changes with every request, so only the page that shows it redraws for it.
+    const snapshot = () => JSON.stringify([store.hosts, store.installs, store.catalog, store.failing, this.showsActivity ? store.activity : null], (k, v) => (k === 'checked_secs_ago' || k === 'server_now_ms' || (!this.ticking && (k === 'idle_secs' || k === 'unloads_in_secs')) ? undefined : v));
     if (!force) {
       // Never redraw under a click in progress, or under a field or control the owner is using.
       const a = document.activeElement;
@@ -492,3 +493,91 @@ class CabApprove extends View {
   }
 }
 customElements.define('cab-approve', CabApprove);
+
+// ---- who is using this machine ----
+const SVGNS = 'http://www.w3.org/2000/svg';
+
+/** One bar per minute; the tallest minute sets the scale, so a quiet caller still shows its shape. */
+function spark(values, label) {
+  const peak = Math.max(...values, 1);
+  const svg = document.createElementNS(SVGNS, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${values.length * 4} 20`);
+  svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('class', 'spark');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', label);
+  values.forEach((n, i) => {
+    if (!n) return;
+    const height = Math.max(2, (n / peak) * 20);
+    const bar = document.createElementNS(SVGNS, 'rect');
+    bar.setAttribute('x', i * 4 + 0.5); bar.setAttribute('y', 20 - height); bar.setAttribute('width', 3); bar.setAttribute('height', height);
+    svg.append(bar);
+  });
+  return svg;
+}
+
+const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+function ago(ms) {
+  const s = Math.max(0, Math.round((Date.now() - store.skew - ms) / 1000));
+  return s < 5 ? 'just now' : dur(s) + ' ago';
+}
+const ms = (n) => (n < 1000 ? n + ' ms' : (n / 1000).toFixed(1) + ' s');
+
+function outcome(e) {
+  if (e.status < 400) return null;
+  return h('span', { class: 'chip ' + (e.status === 503 ? 'warn' : 'bad'), title: 'HTTP ' + e.status }, e.error || e.status);
+}
+
+/** Who asked for what, which request started each engine, and how busy each key has been. */
+class CabActivity extends View {
+  build() { this.showsActivity = true; this.ticking = true; }
+  live() {
+    const a = store.activity;
+    if (!a) return this.replaceChildren(this.waiting());
+    const me = hostList().find((x) => x.self);
+    const wakeOf = new Map();
+    for (const w of a.wakes) if (!wakeOf.has(w.model)) wakeOf.set(w.model, w);
+    const loaded = loadedModels(me?.ledger);
+    const whyLoaded = loaded.length
+      ? h('div', { class: 'legend' }, loaded.map((m) => {
+        const w = wakeOf.get(m.id);
+        return h('div', { class: 'item' }, h('span', { class: 'sw', style: `background:${m.color}` }), h('span', null, m.id),
+          h('span', { class: 'v' }, w ? `${w.caller}, ${ago(w.at_ms)}${w.asked !== w.model ? ', asking for ' + w.asked : ''}` : 'no wake-up on record'));
+      }))
+      : h('p', { class: 'muted' }, 'Nothing is loaded, so nothing is being kept awake.');
+    const callers = a.callers.map((c) => h('tr', null,
+      h('td', null, c.name, c.low ? h('span', { class: 'chip quiet', style: 'margin-left:8px' }, 'low') : null),
+      h('td', { class: 'hide-sm' }, spark(c.spark, `${c.name}: ${c.hour} requests in the last hour`)),
+      h('td', { class: 'num' }, c.hour), h('td', { class: 'num' }, c.total), h('td', { class: 'num' }, c.woke || '-'),
+      h('td', { class: 'num' }, c.errors ? h('span', { class: 'chip bad' }, c.errors) : '-'), h('td', { class: 'num hide-sm' }, ago(c.last_ms))));
+    const wakes = a.wakes.map((w) => h('tr', null,
+      h('td', { class: 'mono' }, clock(w.at_ms)), h('td', null, w.caller), h('td', null, w.model, w.asked !== w.model ? h('span', { class: 'faint' }, ' (asked for ' + w.asked + ')') : null),
+      h('td', { class: 'num' }, ms(w.ms))));
+    const recent = a.recent.map((e) => h('tr', null,
+      h('td', { class: 'mono' }, clock(e.at_ms)), h('td', null, e.caller, e.low ? h('span', { class: 'chip quiet', style: 'margin-left:8px' }, 'low') : null),
+      h('td', { class: 'hide-sm' }, e.kind), h('td', null, e.asked || '-', e.model && e.model !== e.asked ? h('span', { class: 'faint' }, ' -> ' + e.model) : null),
+      h('td', null, outcome(e), e.woke ? h('span', { class: 'chip quiet' }, 'woke it') : null, e.degraded ? h('span', { class: 'chip quiet' }, 'fallback') : null),
+      h('td', { class: 'num' }, ms(e.ms))));
+    const table = (head, rows, empty) => rows.length
+      ? h('div', { class: 'scroll' }, h('table', null, h('thead', null, h('tr', null, head)), h('tbody', null, rows)))
+      : h('p', { class: 'muted' }, empty);
+    const th = (text, cls) => h('th', cls ? { class: cls } : null, text);
+    this.replaceChildren(h('div', { class: 'stack' },
+      h('div', null, h('h1', null, 'Activity'),
+        h('p', { class: 'muted' }, a.total ? `${a.total} request${a.total === 1 ? '' : 's'} on record, the oldest from ${clock(a.since_ms)}. The record lives in memory, so a restart empties it.` : 'No requests yet.')),
+      h('section', { class: 'plate' },
+        h('div', { class: 'plate-head' }, h('h2', null, 'Why it is loaded'), h('span', { class: 'label' }, 'the request that started each engine')),
+        h('div', { class: 'stack', style: 'gap:14px' }, whyLoaded,
+          h('div', { class: 'row' }, spark(a.spark, 'All requests, one bar per minute for the last hour'), h('span', { class: 'label' }, 'all requests, last hour')))),
+      h('section', { class: 'plate' },
+        h('div', { class: 'plate-head' }, h('h2', null, 'Keys'), h('span', { class: 'label' }, 'busiest in the last hour first')),
+        table([th('Key'), th('Last hour', 'hide-sm'), th('Hour', 'num'), th('Total', 'num'), th('Woke', 'num'), th('Failed', 'num'), th('Last', 'num hide-sm')], callers, 'No keys have made a request yet.')),
+      h('section', { class: 'plate' },
+        h('div', { class: 'plate-head' }, h('h2', null, 'Wake-ups'), h('span', { class: 'label' }, 'requests that started an engine')),
+        table([th('When'), th('Key'), th('Engine'), th('Took', 'num')], wakes, 'No request has had to start an engine since the record began.')),
+      h('section', { class: 'plate' },
+        h('div', { class: 'plate-head' }, h('h2', null, 'Recent requests'), h('span', { class: 'label' }, 'newest first')),
+        table([th('When'), th('Key'), th('Call', 'hide-sm'), th('Asked for'), th('Result'), th('Took', 'num')], recent, 'Nothing has been asked yet.'))));
+  }
+}
+customElements.define('cab-activity', CabActivity);

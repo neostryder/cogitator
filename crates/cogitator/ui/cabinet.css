@@ -113,7 +113,7 @@ nav.tabs a svg { display: none; width: 22px; height: 22px; }
   .frame { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
   nav.tabs {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; margin: 0; gap: 0;
-    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr);
     padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
     background: color-mix(in srgb, var(--ground) 94%, transparent); backdrop-filter: blur(10px);
     border-top: 1px solid var(--plate-edge);
@@ -195,6 +195,10 @@ label.field { display: grid; gap: 6px; }
 .dial text { fill: var(--text); font-family: var(--mono); text-anchor: middle; }
 .dial .big { font-size: 26px; font-weight: 500; }
 .dial .small { font-size: 10px; letter-spacing: .14em; fill: var(--label); text-transform: uppercase; }
+
+/* ---- activity ---- */
+.spark { width: 132px; height: 22px; display: block; flex: none; border-bottom: 1px solid var(--plate-edge); }
+.spark rect { fill: var(--brass); }
 
 table { width: 100%; border-collapse: collapse; }
 th { text-align: left; font: 500 11px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--label); padding: 0 10px 10px 0; }

@@ -1,5 +1,6 @@
 //! The one public listener. Engines stay on localhost behind it.
 
+use crate::activity::{self, Activity};
 use crate::discovery;
 use crate::fleet::{self, Fleet};
 use crate::installer;
@@ -20,7 +21,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 /// JSON requests (chat, embeddings, with images inline) stay modest; an audio upload is a whole recording.
 const MAX_BODY: usize = 64 * 1024 * 1024;
@@ -34,6 +35,7 @@ pub struct AppState {
     installs: InstallQueue,
     fleet: Arc<Fleet>,
     hf: String,
+    activity: Arc<Activity>,
 }
 
 impl AppState {
@@ -100,7 +102,7 @@ pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, 
     let registrar = manager.clone();
     let installs = InstallQueue::open(manager.data_dir().to_path_buf(), installer::hf_endpoint())
         .with_registrar(Arc::new(move || registrar.register_installed()));
-    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string() })
+    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default() })
 }
 
 pub fn router(state: AppState) -> Router {
@@ -120,6 +122,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/stream", get(stream))
         .route("/api/v1/gate", get(gate_view))
         .route("/api/v1/vram", get(vram_view))
+        .route("/api/v1/activity", get(activity_view))
         .route("/api/v1/yield", post(yield_now))
         .route("/api/v1/unload", post(unload))
         .route("/api/v1/resolve", post(resolve_page))
@@ -140,6 +143,9 @@ pub fn router(state: AppState) -> Router {
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
     let body = json!({"error": {"message": message, "type": "cogitator_error", "code": code}});
     let mut resp = (status, Json(body)).into_response();
+    if let Ok(v) = HeaderValue::from_str(code) {
+        resp.headers_mut().insert("x-cogitator-error", v);
+    }
     if status == StatusCode::SERVICE_UNAVAILABLE {
         resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
     }
@@ -195,12 +201,26 @@ fn load_error(e: LoadError, model: &str) -> Response {
 }
 
 /// Loads a model (or a role's first workable model) now, so the next request starts warm.
-async fn ensure(State(state): State<AppState>, Extension(class): Extension<Class>, Json(body): Json<serde_json::Value>) -> Response {
+async fn ensure(State(state): State<AppState>, Extension(class): Extension<Class>, Extension(Caller(caller)): Extension<Caller>, Json(body): Json<serde_json::Value>) -> Response {
+    let began = Instant::now();
+    let mut note = Note::default();
+    let resp = ensure_run(&state, class, &body, &mut note).await;
+    state.log(&caller, class, "ensure", note, &resp, began);
+    resp
+}
+
+async fn ensure_run(state: &AppState, class: Class, body: &serde_json::Value, note: &mut Note) -> Response {
     let Some(model) = body.get("model").and_then(|m| m.as_str()) else {
         return error(StatusCode::BAD_REQUEST, "missing_model", "request needs a model field");
     };
+    note.asked = model.to_string();
+    let loaded = state.manager.loaded_ids();
     match state.manager.ensure_any(model, class).await {
-        Ok((_lease, served_by)) => Json(json!({"state": "ready", "serving": served_by})).into_response(),
+        Ok((_lease, served_by)) => {
+            note.woke = !loaded.contains(&served_by);
+            note.served = Some((state.fleet.name().to_string(), served_by.clone()));
+            Json(json!({"state": "ready", "serving": served_by})).into_response()
+        }
         Err(e) => load_error(e, model),
     }
 }
@@ -304,6 +324,45 @@ fn vram_doc(state: &AppState) -> serde_json::Value {
     serde_json::to_value(view).unwrap_or_else(|_| json!({}))
 }
 
+async fn activity_view(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(state.activity.view(activity::now_ms()))
+}
+
+/// What a request handler learned about its request, for the activity record.
+#[derive(Default)]
+struct Note {
+    asked: String,
+    woke: bool,
+    /// Set when the handler answered without a relayed engine response (the warm-up endpoint).
+    served: Option<(String, String)>,
+}
+
+impl AppState {
+    /// Adds one request to the activity record. The answer's own headers say who served it and why it was refused.
+    fn log(&self, caller: &str, class: Class, kind: &str, note: Note, resp: &Response, began: Instant) {
+        let text = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(String::from);
+        let (host, model) = match (text("x-cogitator-host"), text("x-cogitator-model"), note.served) {
+            (Some(h), Some(m), _) => (Some(h), Some(m)),
+            (_, _, Some((h, m))) => (Some(h), Some(m)),
+            _ => (None, None),
+        };
+        self.activity.record(activity::Event {
+            at_ms: activity::now_ms().saturating_sub(began.elapsed().as_millis() as u64),
+            caller: caller.to_string(),
+            low: class == Class::Low,
+            kind: kind.to_string(),
+            asked: note.asked,
+            host,
+            model,
+            status: resp.status().as_u16(),
+            error: text("x-cogitator-error"),
+            ms: began.elapsed().as_millis() as u64,
+            woke: note.woke,
+            degraded: resp.headers().contains_key("x-cogitator-degraded"),
+        });
+    }
+}
+
 async fn vram_view(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(vram_doc(&state))
 }
@@ -325,7 +384,7 @@ async fn hosts(State(state): State<AppState>) -> Json<serde_json::Value> {
 }
 
 /// Fields that tick every second and would make every snapshot look new.
-const CLOCKS: [&str; 3] = ["checked_secs_ago", "idle_secs", "unloads_in_secs"];
+const CLOCKS: [&str; 4] = ["checked_secs_ago", "idle_secs", "unloads_in_secs", "server_now_ms"];
 
 fn without_clocks(v: &serde_json::Value) -> serde_json::Value {
     match v {
@@ -359,6 +418,7 @@ async fn stream(State(state): State<AppState>) -> Response {
                 "hosts": hosts(State(p.state.clone())).await.0,
                 "installs": json!({"requests": p.state.installs.list()}),
                 "catalog": p.catalog,
+                "activity": p.state.activity.view(activity::now_ms()),
             });
             let steady = without_clocks(&doc).to_string();
             let changed = p.last.as_deref() != Some(steady.as_str());
@@ -499,7 +559,16 @@ fn model_of(content_type: Option<&str>, body: &[u8]) -> Option<String> {
 /// Routes an OpenAI-style request to the engine that serves its `model`, streaming the answer back.
 /// Reaches the own API of an engine marked `passthrough`, for services with no `model` field in their requests.
 /// The engine loads if it is not up, and the answer says which engine served it.
-async fn app_proxy(State(state): State<AppState>, Extension(class): Extension<Class>, Path((id, rest)): Path<(String, String)>, req: Request) -> Response {
+async fn app_proxy(State(state): State<AppState>, Extension(class): Extension<Class>, Extension(Caller(caller)): Extension<Caller>, Path((id, rest)): Path<(String, String)>, req: Request) -> Response {
+    let began = Instant::now();
+    let mut note = Note { asked: id.clone(), ..Note::default() };
+    let kind = format!("app/{id}");
+    let resp = app_proxy_run(&state, class, id, rest, req, &mut note).await;
+    state.log(&caller, class, &kind, note, &resp, began);
+    resp
+}
+
+async fn app_proxy_run(state: &AppState, class: Class, id: String, rest: String, req: Request, note: &mut Note) -> Response {
     if !state.manager.engine_config(&id).is_some_and(|c| c.passthrough) {
         return error(StatusCode::NOT_FOUND, "model_not_found", "no such service");
     }
@@ -508,13 +577,15 @@ async fn app_proxy(State(state): State<AppState>, Extension(class): Extension<Cl
         Ok(b) => b,
         Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", "request body too large"),
     };
+    let was_loaded = state.manager.is_loaded(&id);
     let lease = match state.manager.ensure_loaded(&id, class).await {
         Ok(l) => l,
         Err(e) => return load_error(e, &id),
     };
+    note.woke = !was_loaded;
     let query = parts.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
     let path = format!("/{rest}{query}");
-    match send_local(&state, &parts, &bytes, &path, &lease).await {
+    match send_local(state, &parts, &bytes, &path, &lease).await {
         Ok(resp) => {
             let served = Served { host: state.fleet.name().to_string(), model: id, position: 1, of: 1, degraded: false };
             relay(resp, Some(lease), served)
@@ -529,6 +600,15 @@ async fn app_proxy(State(state): State<AppState>, Extension(class): Extension<Cl
 }
 
 async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>, Extension(Caller(caller)): Extension<Caller>, req: Request) -> Response {
+    let began = Instant::now();
+    let kind = req.uri().path().strip_prefix("/v1/").unwrap_or("").to_string();
+    let mut note = Note::default();
+    let resp = proxy_run(&state, class, &caller, req, &mut note).await;
+    state.log(&caller, class, &kind, note, &resp, began);
+    resp
+}
+
+async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, note: &mut Note) -> Response {
     let (parts, body) = req.into_parts();
     let upload = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("multipart/form-data"));
     let bytes = match axum::body::to_bytes(body, if upload { MAX_UPLOAD } else { MAX_BODY }).await {
@@ -541,6 +621,7 @@ async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>
     };
     // One line per request, so what keeps an engine loaded can be traced to the key that asked for it.
     tracing::info!(%caller, %model, path = %parts.uri.path(), low = (class == Class::Low), "request");
+    note.asked = model.clone();
 
     let chain = if model.contains('@') { vec![model.clone()] } else { state.manager.candidates(&model) };
     if model.contains('@') && split_member(&model).1.is_none_or(|peer| state.fleet.peer(peer).is_none()) {
@@ -548,11 +629,12 @@ async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>
     }
     let remote = chain.iter().any(|m| split_member(m).1.is_some());
     if remote || state.fleet.refuses_degrade(&model) || state.manager.is_spread(&model) {
-        return proxy_chain(&state, class, &parts, bytes, &model, chain).await;
+        return proxy_chain(state, class, &parts, bytes, &model, chain, note).await;
     }
 
     let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     let mut failed: Vec<String> = Vec::new();
+    let loaded = state.manager.loaded_ids();
     let (lease, served_by, resp) = loop {
         let (lease, served_by) = match state.manager.ensure_any_except(&model, class, &failed).await {
             Ok(l) => l,
@@ -561,7 +643,7 @@ async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>
             }
             Err(e) => return load_error(e, &model),
         };
-        match send_local(&state, &parts, &bytes, path, &lease).await {
+        match send_local(state, &parts, &bytes, path, &lease).await {
             Ok(resp) => break (lease, served_by, resp),
             Err(e) => {
                 tracing::error!(%model, served_by = %served_by, error = %e, "engine request failed");
@@ -572,6 +654,7 @@ async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>
             }
         }
     };
+    note.woke = !loaded.contains(&served_by);
     let position = chain.iter().position(|m| *m == served_by).map_or(1, |i| i + 1);
     let served = Served { host: state.fleet.name().to_string(), model: served_by, position, of: chain.len().max(1), degraded: position > 1 };
     relay(resp, Some(lease), served)
@@ -641,6 +724,7 @@ async fn proxy_chain(
     bytes: axum::body::Bytes,
     asked: &str,
     mut chain: Vec<String>,
+    note: &mut Note,
 ) -> Response {
     let fleet = &state.fleet;
     let forwarded = parts.headers.contains_key(fleet::VIA_HEADER);
@@ -656,6 +740,7 @@ async fn proxy_chain(
         state.manager.order_by_load(&mut chain);
     }
     let mut tried: Vec<String> = Vec::new();
+    let loaded = state.manager.loaded_ids();
 
     for (i, member) in chain.iter().enumerate() {
         let (name, peer) = split_member(member);
@@ -681,7 +766,10 @@ async fn proxy_chain(
                         drop(lease);
                         tried.push(format!("{}/{name}: stepped aside", fleet.name()));
                     }
-                    Ok(resp) => return relay(resp, (Some(lease), local_hold), served(fleet.name(), name)),
+                    Ok(resp) => {
+                        note.woke = !loaded.iter().any(|l| l == name);
+                        return relay(resp, (Some(lease), local_hold), served(fleet.name(), name));
+                    }
                     Err(e) => {
                         tracing::error!(model = %name, error = %e, "engine request failed");
                         drop(lease);

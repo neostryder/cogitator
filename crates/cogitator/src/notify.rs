@@ -16,3 +16,14 @@ pub fn toast(title: &str, body: &str) {
 pub fn toast(title: &str, body: &str) {
     tracing::info!(%title, %body, "notice");
 }
+
+#[cfg(test)]
+mod tests {
+    /// Shows a real notice; run by hand with `cargo test shows_a_notice -- --ignored` to see the desktop toast.
+    #[test]
+    #[ignore = "shows a desktop notice"]
+    fn shows_a_notice() {
+        super::toast("Cogitator is still using the GPU", "gemma-4-12b (6.8 GB) is idle and releases in about 1 min 40 s. Nothing new loads until the machine has been quiet for 5 min.");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}

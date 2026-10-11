@@ -4,6 +4,7 @@
 //! are never interleaved with another load. Ledger changes happen synchronously under a
 //! std mutex and never across an await.
 
+use crate::gate::Gate;
 use cogitator_core::config::{Config, EngineConfig, RegisterTemplate};
 use cogitator_core::keys::Class;
 use cogitator_core::ledger::{Admission, Entry, Ledger};
@@ -25,6 +26,8 @@ pub enum LoadError {
     StartFailed(String),
     #[error("a low-priority request would have to evict another model")]
     Deferred,
+    #[error("the load gate is closed: {0}")]
+    GateClosed(String),
 }
 
 /// What an owner's request to unload one model came to.
@@ -69,6 +72,8 @@ pub struct Manager {
     yielded: Mutex<HashMap<String, Vec<String>>>,
     /// Requests this host has in flight per chain member (`model` or `model@peer`), for spreading.
     member_load: Mutex<HashMap<String, u32>>,
+    /// Keeps gated engines off a desktop GPU while the person is there; absent when the config has no `[gate]`.
+    gate: Option<Arc<Gate>>,
     http: reqwest::Client,
 }
 
@@ -155,6 +160,11 @@ pub struct LedgerView {
 
 impl Manager {
     pub fn new(cfg: &Config) -> Arc<Self> {
+        Self::with_gate(cfg, cfg.gate.clone().map(|g| Arc::new(Gate::new(g))))
+    }
+
+    /// Like `new`, with the gate given (a test supplies one with its own sensors).
+    pub fn with_gate(cfg: &Config, gate: Option<Arc<Gate>>) -> Arc<Self> {
         let engines = cfg
             .engines
             .iter()
@@ -174,6 +184,7 @@ impl Manager {
             spread: cfg.roles.iter().filter(|r| r.spread).map(|r| r.name.clone()).collect(),
             yielded: Mutex::new(HashMap::new()),
             member_load: Mutex::new(HashMap::new()),
+            gate,
             http: reqwest::Client::builder().no_proxy().build().expect("http client"),
         })
     }
@@ -241,6 +252,11 @@ impl Manager {
         self.engine(id).and_then(|e| e.cfg.upstream_model.clone())
     }
 
+    /// JSON fields the engine wants added to a request that lacks them.
+    pub fn body_defaults(&self, id: &str) -> std::collections::BTreeMap<String, serde_json::Value> {
+        self.engine(id).map(|e| e.cfg.body_defaults.clone()).unwrap_or_default()
+    }
+
     pub fn is_elastic(&self, id: &str) -> bool {
         self.engine(id).is_some_and(|e| e.cfg.elastic)
     }
@@ -274,6 +290,44 @@ impl Manager {
             load.get(m).copied().unwrap_or(0) + if local && yielded.contains_key(m) { 1000 } else { 0 }
         };
         chain.sort_by_key(key);
+    }
+
+    pub fn gate(&self) -> Option<&Arc<Gate>> {
+        self.gate.as_ref()
+    }
+
+    /// Why the load gate refuses this engine to a caller right now, if it does. Only gated, on-demand engines are subject to it.
+    fn gate_refusal(&self, cfg: &EngineConfig, class: Class, loaded: bool) -> Option<String> {
+        let gate = self.gate.as_ref()?;
+        (cfg.gated && !cfg.resident).then(|| gate.check(class, cfg.memory_mb, loaded).err()).flatten()
+    }
+
+    /// The gated engines that are loaded now: id, MB, requests in flight, and seconds until an idle one unloads.
+    pub fn gated_loaded(&self) -> Vec<(String, u64, u32, Option<u64>)> {
+        let now = self.now_ms();
+        let ledger = self.ledger.lock().unwrap();
+        ledger
+            .entries()
+            .iter()
+            .filter_map(|e| {
+                let cfg = self.engine(&e.id)?.cfg.clone();
+                (cfg.gated && !cfg.resident).then(|| {
+                    let left = (e.in_flight == 0).then(|| (cfg.idle_ttl_secs * 1000).saturating_sub(now.saturating_sub(e.last_used)).div_ceil(1000));
+                    (e.id.clone(), e.mb, e.in_flight, left)
+                })
+            })
+            .collect()
+    }
+
+    /// Unloads every gated engine that has nothing in flight. Returns the ids.
+    pub async fn unload_gated_idle(self: &Arc<Self>) -> Vec<String> {
+        let mut freed = Vec::new();
+        for (id, _, in_flight, _) in self.gated_loaded() {
+            if in_flight == 0 && self.unload(&id).await == Unload::Done {
+                freed.push(id);
+            }
+        }
+        freed
     }
 
     /// The ids of the always-on engines.
@@ -392,6 +446,9 @@ impl Manager {
         for id in self.candidates(name) {
             let Some(engine) = self.engine(&id) else { continue };
             let cfg = &engine.cfg;
+            if self.gate_refusal(cfg, class, ledger.entries().iter().any(|e| e.id == id)).is_some() {
+                continue;
+            }
             match ledger.entries().iter().find(|e| e.id == id) {
                 Some(e) if e.in_flight == 0 => return Probe::Idle(id),
                 Some(_) => continue,
@@ -487,6 +544,7 @@ impl Manager {
                 Err(e) => {
                     tracing::warn!(model = %id, error = %e, "candidate could not serve, trying the next");
                     let rank = |e: &LoadError| match e {
+                        LoadError::GateClosed(_) => 4,
                         LoadError::Deferred => 3,
                         LoadError::NoCapacity => 2,
                         LoadError::StartFailed(_) => 1,
@@ -505,6 +563,9 @@ impl Manager {
     /// A low-class caller may load only when nothing has to be evicted.
     pub async fn ensure_loaded(self: &Arc<Self>, id: &str, class: Class) -> Result<Lease, LoadError> {
         let engine = self.engine(id).ok_or(LoadError::NotFound)?;
+        if let Some(why) = self.gate_refusal(&engine.cfg, class, self.is_loaded(id)) {
+            return Err(LoadError::GateClosed(why));
+        }
         let _own = engine.load_lock.lock().await;
         if let Some(lease) = self.try_lease(id) {
             return Ok(lease);
@@ -783,4 +844,52 @@ fn read_env_file(path: &std::path::Path) -> Vec<(String, String)> {
             (!k.is_empty() && k.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')).then(|| (k.to_string(), v.trim().to_string()))
         })
         .collect()
+}
+
+/// Watches the load gate: unloads idle gated engines while a game runs or video memory is short, and tells the person
+/// what is still loaded when they come back to the machine.
+pub fn spawn_gate_watch(manager: Arc<Manager>) {
+    let Some(gate) = manager.gate().cloned() else { return };
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        let mut present = false;
+        loop {
+            tick.tick().await;
+            if let Some(why) = gate.forces_unload() {
+                let freed = manager.unload_gated_idle().await;
+                if !freed.is_empty() {
+                    tracing::info!(%why, models = %freed.join(", "), "the load gate unloaded idle engines");
+                }
+            }
+            let now_present = gate.sample().idle_secs < gate.config().idle_secs;
+            if now_present && !present && gate.config().notify {
+                let held = manager.gated_loaded();
+                if !held.is_empty() {
+                    crate::notify::toast("Cogitator is still using the GPU", &return_notice(&held, gate.config().idle_secs));
+                }
+            }
+            present = now_present;
+        }
+    });
+}
+
+/// What is still loaded and when it lets go, for the notice shown on return.
+fn return_notice(held: &[(String, u64, u32, Option<u64>)], away_secs: u64) -> String {
+    let mut lines: Vec<String> = held
+        .iter()
+        .map(|(id, mb, in_flight, left)| match (in_flight, left) {
+            (0, Some(secs)) => format!("{id} ({:.1} GB) is idle and releases in about {}.", *mb as f64 / 1024.0, duration_words(*secs)),
+            _ => format!("{id} ({:.1} GB) is answering a request and releases {} after it finishes.", *mb as f64 / 1024.0, "shortly"),
+        })
+        .collect();
+    lines.push(format!("Nothing new loads until the machine has been quiet for {}.", duration_words(away_secs)));
+    lines.join(" ")
+}
+
+fn duration_words(secs: u64) -> String {
+    match (secs / 60, secs % 60) {
+        (0, s) => format!("{s} s"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m} min {s} s"),
+    }
 }

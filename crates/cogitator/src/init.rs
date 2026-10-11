@@ -111,6 +111,7 @@ pub fn build_config(opts: &InitOptions) -> Result<Config, String> {
         idle_ttl_secs: idle,
         health_path: "/health".into(),
         startup_timeout_secs: startup,
+        gated: false,
     };
     let mut register = std::collections::HashMap::new();
     register.insert("text".to_string(), template(&llama, chat_args.clone(), 0, 120, 300));
@@ -129,6 +130,7 @@ pub fn build_config(opts: &InitOptions) -> Result<Config, String> {
         roles: opts.roles.clone(),
         register,
         register_port_base: 18200,
+        gate: None,
     };
     cfg.validate().map_err(|e| e.to_string())?;
     Ok(cfg)

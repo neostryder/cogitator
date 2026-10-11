@@ -25,6 +25,39 @@ pub struct Config {
     /// The first port tried for registered engines.
     #[serde(default = "default_port_base")]
     pub register_port_base: u16,
+    /// When the GPU may be used by engines marked `gated`. Unset, nothing is gated.
+    #[serde(default)]
+    pub gate: Option<GateConfig>,
+}
+
+/// The load gate for a desktop GPU: a gated engine loads only while the person is away, no game is running, and enough
+/// video memory is free. Background (low-class) callers wait for the person to be away; everyone waits for a game and for memory.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GateConfig {
+    /// Seconds without keyboard or mouse input before background work may load a gated engine.
+    #[serde(default = "default_gate_idle")]
+    pub idle_secs: u64,
+    /// Video memory that must stay free after a gated engine loads, in MB, for the desktop and anything else running.
+    #[serde(default = "default_gate_headroom")]
+    pub vram_headroom_mb: u64,
+    /// Executable names (matched without regard to case) that close the gate to every caller and unload idle gated engines while they run.
+    #[serde(default)]
+    pub games: Vec<String>,
+    /// Show a desktop notice when the person returns while a gated engine is still loaded.
+    #[serde(default = "default_true")]
+    pub notify: bool,
+}
+
+fn default_gate_idle() -> u64 {
+    300
+}
+
+fn default_gate_headroom() -> u64 {
+    3000
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// An engine recipe. `${PORT}` and `${MODEL}` are replaced in `args`; `${MMPROJ_ARGS}` becomes
@@ -42,6 +75,9 @@ pub struct RegisterTemplate {
     pub health_path: String,
     #[serde(default = "default_startup")]
     pub startup_timeout_secs: u64,
+    /// Engines registered from this template are subject to the load gate.
+    #[serde(default)]
+    pub gated: bool,
 }
 
 /// Another Cogitator on the network. The key needs `infer` scope, and `manage` as well to show the peer's ledger.
@@ -160,6 +196,13 @@ pub struct EngineConfig {
     /// For an elastic engine: a GET path whose JSON answer says whether it has stepped aside (`busy` true or `ready` false).
     #[serde(default)]
     pub status_path: Option<String>,
+    /// JSON fields added to a request body when the client did not send them. Apple's `fm serve` streams unless told not to,
+    /// so `body_defaults = { stream = false }` gives it the OpenAI default of a single JSON answer.
+    #[serde(default)]
+    pub body_defaults: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Subject to the `[gate]`: loads only while the person is away, no game runs, and video memory is free.
+    #[serde(default)]
+    pub gated: bool,
 }
 
 impl EngineConfig {

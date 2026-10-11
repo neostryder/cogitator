@@ -117,6 +117,7 @@ pub fn router(state: AppState) -> Router {
     let manage = Router::new()
         .route("/api/v1/ledger", get(ledger))
         .route("/api/v1/hosts", get(hosts))
+        .route("/api/v1/gate", get(gate_view))
         .route("/api/v1/yield", post(yield_now))
         .route("/api/v1/unload", post(unload))
         .route("/api/v1/resolve", post(resolve_page))
@@ -181,6 +182,7 @@ fn load_error(e: LoadError, model: &str) -> Response {
             "low-priority work waits until a model can load without evicting another",
         ),
         LoadError::NoCapacity => error(StatusCode::SERVICE_UNAVAILABLE, "no_capacity", "not enough memory right now"),
+        LoadError::GateClosed(why) => error(StatusCode::SERVICE_UNAVAILABLE, "gate_closed", &format!("the GPU is kept free right now: {why}")),
         LoadError::StartFailed(why) => {
             tracing::error!(%model, %why, "engine start failed");
             error(StatusCode::SERVICE_UNAVAILABLE, "engine_unavailable", "engine failed to start")
@@ -391,6 +393,25 @@ async fn ui_asset(path: Option<axum::extract::Path<String>>) -> Response {
     ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
+/// The load gate's state: what the sensors see, who may load now, and what gated engines are still loaded.
+async fn gate_view(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let Some(gate) = state.manager.gate() else {
+        return Json(json!({"enabled": false}));
+    };
+    let held: Vec<serde_json::Value> = state
+        .manager
+        .gated_loaded()
+        .into_iter()
+        .map(|(id, mb, in_flight, left)| json!({"id": id, "memory_mb": mb, "in_flight": in_flight, "unloads_in_secs": left}))
+        .collect();
+    let mut doc = serde_json::to_value(gate.status()).unwrap_or_else(|_| json!({}));
+    doc["enabled"] = json!(true);
+    doc["idle_secs_needed"] = json!(gate.config().idle_secs);
+    doc["vram_headroom_mb"] = json!(gate.config().vram_headroom_mb);
+    doc["loaded"] = json!(held);
+    Json(doc)
+}
+
 async fn yield_now(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({"unloaded": state.manager.yield_all().await}))
 }
@@ -462,7 +483,7 @@ async fn app_proxy(State(state): State<AppState>, Extension(class): Extension<Cl
     }
 }
 
-async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>, req: Request) -> Response {
+async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>, Extension(Caller(caller)): Extension<Caller>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let upload = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("multipart/form-data"));
     let bytes = match axum::body::to_bytes(body, if upload { MAX_UPLOAD } else { MAX_BODY }).await {
@@ -473,6 +494,8 @@ async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>
     let Some(model) = model else {
         return error(StatusCode::BAD_REQUEST, "missing_model", "request needs a model field");
     };
+    // One line per request, so what keeps an engine loaded can be traced to the key that asked for it.
+    tracing::info!(%caller, %model, path = %parts.uri.path(), low = (class == Class::Low), "request");
 
     let chain = if model.contains('@') { vec![model.clone()] } else { state.manager.candidates(&model) };
     if model.contains('@') && split_member(&model).1.is_none_or(|peer| state.fleet.peer(peer).is_none()) {
@@ -522,6 +545,7 @@ async fn send_local(
         Some(model) => fleet::with_model(content_type, bytes, &model).unwrap_or_else(|| bytes.clone()),
         None => bytes.clone(),
     };
+    let body = fleet::with_defaults(content_type, &body, &state.manager.body_defaults(lease.id()));
     let mut upstream = state.manager.http().request(parts.method.clone(), url).body(body);
     if let Some(ct) = parts.headers.get(header::CONTENT_TYPE) {
         upstream = upstream.header(header::CONTENT_TYPE, ct);

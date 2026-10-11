@@ -41,6 +41,8 @@ fn engine(id: &str, mb: u64, priority: u8, idle: u64) -> EngineConfig {
         passthrough: false,
         elastic: false,
         status_path: None,
+        body_defaults: Default::default(),
+        gated: false,
     }
 }
 
@@ -74,6 +76,18 @@ async fn start_node(
     register: std::collections::HashMap<String, cogitator_core::config::RegisterTemplate>,
     peers: Vec<cogitator_core::config::PeerConfig>,
 ) -> Harness {
+    start_node_gated(tag, name, engines, roles, register, peers, None).await
+}
+
+async fn start_node_gated(
+    tag: &str,
+    name: &str,
+    engines: Vec<EngineConfig>,
+    roles: Vec<RoleConfig>,
+    register: std::collections::HashMap<String, cogitator_core::config::RegisterTemplate>,
+    peers: Vec<cogitator_core::config::PeerConfig>,
+    gate: Option<std::sync::Arc<cogitator::gate::Gate>>,
+) -> Harness {
     let dir = std::env::temp_dir().join(format!("cog-gw-{}-{}", tag, std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
@@ -87,6 +101,7 @@ async fn start_node(
         roles,
         register,
         register_port_base: free_port(),
+        gate: None,
     };
     cfg.validate().unwrap();
     let keys_path = dir.join("keys.json");
@@ -95,9 +110,10 @@ async fn start_node(
     let manage = store.create("test-manage", Scope::Manage).unwrap();
     let low = store.create_with_class("test-low", Scope::Infer, Class::Low).unwrap();
 
-    let manager = Manager::new(&cfg);
+    let manager = Manager::with_gate(&cfg, gate);
     cogitator::manager::spawn_idle_sweeper(manager.clone());
     cogitator::manager::spawn_resident_watchdog(manager.clone());
+    cogitator::manager::spawn_gate_watch(manager.clone());
     let installs = cogitator::installs::InstallQueue::open(dir.clone(), "http://127.0.0.1:9".into());
     let fleet = std::sync::Arc::new(cogitator::fleet::Fleet::from_config(&cfg).unwrap());
     fleet.spawn_poller();
@@ -545,6 +561,7 @@ async fn an_installed_catalog_model_becomes_servable_through_its_template() {
         idle_ttl_secs: 600,
         health_path: "/health".into(),
         startup_timeout_secs: 10,
+        gated: false,
     };
     let h = start_full("register", vec![engine("a", 2000, 1, 600)], Vec::new(), [("embedding".to_string(), template)].into()).await;
     let nomic = || h.client.get(format!("{}/v1/models", h.base)).bearer_auth(&h.infer).send();
@@ -578,6 +595,7 @@ async fn a_model_an_engine_already_runs_is_not_registered_a_second_time() {
         idle_ttl_secs: 600,
         health_path: "/health".into(),
         startup_timeout_secs: 10,
+        gated: false,
     };
     let dir = std::env::temp_dir().join(format!("cog-dupe-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1082,4 +1100,82 @@ async fn a_peer_lists_only_its_own_models_so_names_never_nest() {
     near.finish().await;
     mid.finish().await;
     far.finish().await;
+}
+
+/// Sensors a test moves by hand.
+struct Dial(std::sync::Arc<std::sync::Mutex<cogitator::gate::Sample>>);
+
+impl cogitator::gate::Sensors for Dial {
+    fn sample(&self, _games: &[String]) -> cogitator::gate::Sample {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// A node whose `heavy` engine is gated and whose `light` engine is not, in one role, with the sensors in the test's hands.
+async fn gated_node(tag: &str) -> (Harness, std::sync::Arc<std::sync::Mutex<cogitator::gate::Sample>>) {
+    let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 900, ..Default::default() }));
+    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: vec!["Game.exe".into()], notify: false };
+    let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial.clone()))));
+    let mut heavy = engine("heavy", 2000, 1, 600);
+    heavy.gated = true;
+    let light = engine("light", 500, 1, 600);
+    let h = start_node_gated(tag, "test", vec![heavy, light], vec![role("work", &["heavy", "light"])], Default::default(), Vec::new(), Some(gate)).await;
+    (h, dial)
+}
+
+fn served_by(resp: &reqwest::Response) -> String {
+    resp.headers().get("x-cogitator-model").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string()
+}
+
+#[tokio::test]
+async fn background_work_leaves_a_gated_engine_alone_while_a_person_is_present_and_uses_it_when_they_are_away() {
+    let (h, dial) = gated_node("gate-background").await;
+    dial.lock().unwrap().idle_secs = 5;
+    let resp = h.chat_as(&h.low, "work").await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(served_by(&resp), "light", "the next member serves while someone is at the keyboard");
+    assert_eq!(Harness::state_of(&h.ledger().await, "heavy"), "installed", "the gated engine was never started");
+
+    dial.lock().unwrap().idle_secs = 900;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let resp = h.chat_as(&h.low, "work").await;
+    assert_eq!(served_by(&resp), "heavy", "after enough quiet the gated engine loads for background work");
+}
+
+#[tokio::test]
+async fn a_trickle_of_background_work_cannot_keep_a_loaded_gated_engine_alive_but_interactive_work_can_use_it() {
+    let (h, dial) = gated_node("gate-keepalive").await;
+    assert_eq!(served_by(&h.chat_as(&h.infer, "work").await), "heavy");
+    dial.lock().unwrap().idle_secs = 5;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(Harness::state_of(&h.ledger().await, "heavy"), "ready", "leaving it loaded is the rule");
+    assert_eq!(served_by(&h.chat_as(&h.low, "work").await), "light", "background work skips a loaded gated engine");
+    assert_eq!(served_by(&h.chat_as(&h.infer, "work").await), "heavy", "interactive work may still use it");
+}
+
+#[tokio::test]
+async fn a_running_game_closes_the_gate_to_everyone_and_unloads_the_idle_gated_engine() {
+    let (h, dial) = gated_node("gate-game").await;
+    assert_eq!(served_by(&h.chat_as(&h.infer, "work").await), "heavy");
+    dial.lock().unwrap().games = vec!["Game.exe".into()];
+    assert!(wait_for_state(&h, "heavy", "installed", 8).await, "the watcher frees the engine when a game starts");
+    assert_eq!(served_by(&h.chat_as(&h.infer, "work").await), "light", "even an interactive request goes to the next member");
+    let gate: Value = h.client.get(format!("{}/api/v1/gate", h.base)).bearer_auth(&h.manage).send().await.unwrap().json().await.unwrap();
+    assert_eq!(gate["enabled"], true);
+    assert_eq!(gate["open_for_interactive"], false);
+    assert!(gate["reasons"][0].as_str().unwrap().contains("Game.exe"));
+}
+
+#[tokio::test]
+async fn when_nothing_else_can_serve_a_closed_gate_answers_503_with_the_reason() {
+    let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 1, ..Default::default() }));
+    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), notify: false };
+    let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial))));
+    let mut only = engine("only", 1000, 1, 600);
+    only.gated = true;
+    let h = start_node_gated("gate-503", "test", vec![only], Vec::new(), Default::default(), Vec::new(), Some(gate)).await;
+    let resp = h.chat_as(&h.low, "only").await;
+    assert_eq!(resp.status(), 503);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "gate_closed");
 }

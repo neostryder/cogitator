@@ -301,6 +301,7 @@ async fn main() -> Result<()> {
             let manager = Manager::new(&cfg);
             manager.register_installed();
             manager::spawn_idle_sweeper(manager.clone());
+            manager::spawn_gate_watch(manager.clone());
             manager::spawn_resident_watchdog(manager.clone());
             let fleet = std::sync::Arc::new(cogitator::fleet::Fleet::from_config(&cfg).map_err(anyhow::Error::msg)?);
             fleet.spawn_poller();

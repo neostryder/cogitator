@@ -261,9 +261,40 @@ pub fn with_model(content_type: Option<&str>, body: &Bytes, model: &str) -> Opti
     serde_json::to_vec(&v).ok().map(Bytes::from)
 }
 
+/// Returns the request body with each of `defaults` added to its JSON object unless the client already sent that field.
+/// A body that is not a JSON object (a multipart upload, say) is returned as it is.
+pub fn with_defaults(content_type: Option<&str>, body: &Bytes, defaults: &std::collections::BTreeMap<String, Value>) -> Bytes {
+    if defaults.is_empty() || content_type.unwrap_or("").starts_with("multipart/form-data") {
+        return body.clone();
+    }
+    let Ok(mut v) = serde_json::from_slice::<Value>(body) else { return body.clone() };
+    let Some(object) = v.as_object_mut() else { return body.clone() };
+    for (key, value) in defaults {
+        object.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    serde_json::to_vec(&v).map(Bytes::from).unwrap_or_else(|_| body.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn defaults_fill_missing_fields_and_never_override_the_clients() {
+        let defaults: std::collections::BTreeMap<String, Value> = [("stream".to_string(), json!(false))].into();
+        let plain = Bytes::from(r#"{"model":"m","messages":[]}"#);
+        let out: Value = serde_json::from_slice(&with_defaults(Some("application/json"), &plain, &defaults)).unwrap();
+        assert_eq!(out["stream"], json!(false));
+        let streaming = Bytes::from(r#"{"model":"m","stream":true}"#);
+        let out: Value = serde_json::from_slice(&with_defaults(Some("application/json"), &streaming, &defaults)).unwrap();
+        assert_eq!(out["stream"], json!(true));
+        let upload = Bytes::from("--b
+name=\"model\"
+
+m
+--b--");
+        assert_eq!(with_defaults(Some("multipart/form-data; boundary=b"), &upload, &defaults), upload);
+    }
 
     #[test]
     fn a_json_body_gets_the_peers_name_for_the_model() {

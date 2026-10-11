@@ -61,6 +61,8 @@ pub fn engine_for(
         passthrough: false,
         elastic: false,
         status_path: None,
+        body_defaults: Default::default(),
+        gated: template.gated,
     })
 }
 
@@ -77,6 +79,7 @@ mod tests {
             idle_ttl_secs: 600,
             health_path: "/health".into(),
             startup_timeout_secs: 120,
+            gated: false,
         };
         [("vision".to_string(), t.clone()), ("text".to_string(), t)].into()
     }

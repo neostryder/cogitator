@@ -74,6 +74,7 @@ async fn start(tag: &str) -> Harness {
         roles: Vec::new(),
         register: Default::default(),
         register_port_base: 0,
+        gate: None,
     };
     cfg.validate().unwrap();
     let keys_path = dir.join("keys.json");

@@ -38,6 +38,8 @@ async fn main() {
         .route("/v1/chat/completions", post(chat))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/audio/transcriptions", post(transcribe))
+        .route("/whoami", get(whoami))
+        .route("/classify", post(classify))
         .with_state(Fake { name: args.name, crash: args.crash_on_chat });
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await.expect("bind");
     axum::serve(listener, app).await.expect("serve");
@@ -66,6 +68,20 @@ async fn chat(State(Fake { name, crash }): State<Fake>, Json(body): Json<Value>)
     }
     Json(json!({"model": model, "served_by": name, "choices": [{"message": {"role": "assistant", "content": "hello"}}]}))
         .into_response()
+}
+
+/// What the process was started with, so a test can check the working folder and the environment reach it.
+async fn whoami(State(Fake { name, .. }): State<Fake>) -> Json<Value> {
+    Json(json!({
+        "served_by": name,
+        "cwd": std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
+        "mark": std::env::var("FAKE_MARK").ok(),
+    }))
+}
+
+/// A service whose requests carry no `model` field, like a text classifier.
+async fn classify(State(Fake { name, .. }): State<Fake>, axum::extract::RawQuery(query): axum::extract::RawQuery, Json(body): Json<Value>) -> Json<Value> {
+    Json(json!({"served_by": name, "query": query, "label": "safe", "text": body.get("text")}))
 }
 
 async fn transcribe(State(Fake { name, .. }): State<Fake>, body: axum::body::Bytes) -> Json<Value> {

@@ -52,6 +52,11 @@ pub fn engine_for(
         idle_ttl_secs: template.idle_ttl_secs,
         health_path: template.health_path.clone(),
         startup_timeout_secs: template.startup_timeout_secs,
+        cwd: None,
+        env: Default::default(),
+        resident: false,
+        serves: Vec::new(),
+        passthrough: false,
     })
 }
 

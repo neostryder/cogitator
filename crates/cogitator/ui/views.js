@@ -176,8 +176,8 @@ class CabHost extends View {
   engines(host, l) {
     const rows = l.models.map((m) => {
       const loaded = m.state === 'ready' || m.state === 'busy';
-      const chip = m.state === 'busy' ? h('span', { class: 'chip warn' }, `busy (${m.in_flight})`) : loaded ? h('span', { class: 'chip ok' }, 'loaded') : h('span', { class: 'chip quiet' }, 'not loaded');
-      const act = host.self && m.state === 'ready'
+      const chip = m.state === 'busy' ? h('span', { class: 'chip warn' }, `busy (${m.in_flight})`) : loaded ? h('span', { class: 'chip ok' }, m.resident ? 'always on' : 'loaded') : h('span', { class: 'chip quiet' }, m.resident ? 'starting' : 'not loaded');
+      const act = host.self && m.state === 'ready' && !m.resident
         ? h('button', { type: 'button', onclick: async (e) => {
           e.target.disabled = true;
           try { await api('/api/v1/unload', { method: 'POST', body: { model: m.id } }); toast(`${m.id} unloaded.`); } catch (ex) { toast(ex.message, true); }

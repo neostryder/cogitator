@@ -121,6 +121,35 @@ pub struct EngineConfig {
     pub health_path: String,
     #[serde(default = "default_startup")]
     pub startup_timeout_secs: u64,
+    /// Working folder for the process; a Python app that finds its files beside itself needs this.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    /// Extra environment for the process. `${PORT}` in a value is replaced like it is in `args`.
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
+    /// An always-on service rather than a model that loads on demand: it starts with Cogitator, is never
+    /// idled out or swept up by a manual yield, and is started again when it dies. It still counts on the ledger.
+    #[serde(default)]
+    pub resident: bool,
+    /// Other model names this engine answers to. A trailing `*` matches a prefix, so `laya:*` routes every
+    /// adapter name to one Laya server.
+    #[serde(default)]
+    pub serves: Vec<String>,
+    /// Lets clients reach this engine's own paths at `/v1/cogitator/app/<id>/<path>`, for services whose
+    /// API has no `model` field (a classifier, for example). Off by default, so a model engine's raw
+    /// endpoints are never exposed.
+    #[serde(default)]
+    pub passthrough: bool,
+}
+
+impl EngineConfig {
+    /// True when this engine answers to `name`, by an exact entry in `serves` or a `prefix*` entry.
+    pub fn serves_name(&self, name: &str) -> bool {
+        self.serves.iter().any(|s| match s.strip_suffix('*') {
+            Some(prefix) => name.starts_with(prefix),
+            None => s == name,
+        })
+    }
 }
 
 fn default_listen() -> String {

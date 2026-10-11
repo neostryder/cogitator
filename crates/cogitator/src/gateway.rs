@@ -7,7 +7,7 @@ use crate::installs::{InstallQueue, RequestError};
 use crate::resolver::{self, HostBudget, PinRequest, ResolveError};
 use crate::manager::{Lease, LoadError, Manager, Probe};
 use axum::body::Body;
-use axum::extract::{Extension, Query, Request, State};
+use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -111,6 +111,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/cogitator/ensure", post(ensure))
         .route("/v1/cogitator/catalog", get(catalog))
         .route("/v1/cogitator/installs", get(list_installs).post(request_install))
+        .route("/v1/cogitator/app/{id}/{*path}", any(app_proxy))
         .route("/v1/{*rest}", any(proxy))
         .route_layer(middleware::from_fn_with_state(state.clone(), |s, r, n| auth(s, r, n, Scope::Infer)));
     let manage = Router::new()
@@ -307,6 +308,7 @@ async fn unload(State(state): State<AppState>, Json(body): Json<serde_json::Valu
         crate::manager::Unload::Done => Json(json!({"unloaded": model})).into_response(),
         crate::manager::Unload::NotLoaded => error(StatusCode::CONFLICT, "not_loaded", "that model is not loaded"),
         crate::manager::Unload::Busy => error(StatusCode::CONFLICT, "busy", "that model has requests in flight"),
+        crate::manager::Unload::Resident => error(StatusCode::CONFLICT, "resident", "that service is always on; it is not unloaded by hand"),
     }
 }
 
@@ -424,6 +426,37 @@ fn model_of(content_type: Option<&str>, body: &[u8]) -> Option<String> {
 }
 
 /// Routes an OpenAI-style request to the engine that serves its `model`, streaming the answer back.
+/// Reaches the own API of an engine marked `passthrough`, for services with no `model` field in their requests.
+/// The engine loads if it is not up, and the answer says which engine served it.
+async fn app_proxy(State(state): State<AppState>, Extension(class): Extension<Class>, Path((id, rest)): Path<(String, String)>, req: Request) -> Response {
+    if !state.manager.engine_config(&id).is_some_and(|c| c.passthrough) {
+        return error(StatusCode::NOT_FOUND, "model_not_found", "no such service");
+    }
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, MAX_BODY).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", "request body too large"),
+    };
+    let lease = match state.manager.ensure_loaded(&id, class).await {
+        Ok(l) => l,
+        Err(e) => return load_error(e, &id),
+    };
+    let query = parts.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+    let path = format!("/{rest}{query}");
+    match send_local(&state, &parts, &bytes, &path, &lease).await {
+        Ok(resp) => {
+            let served = Served { host: state.fleet.name().to_string(), model: id, position: 1, of: 1, degraded: false };
+            relay(resp, Some(lease), served)
+        }
+        Err(e) => {
+            tracing::error!(model = %id, error = %e, "service request failed");
+            drop(lease);
+            state.manager.report_dead(&id).await;
+            error(StatusCode::BAD_GATEWAY, "engine_error", "service did not answer")
+        }
+    }
+}
+
 async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let upload = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("multipart/form-data"));

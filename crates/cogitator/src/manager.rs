@@ -33,6 +33,8 @@ pub enum Unload {
     Done,
     NotLoaded,
     Busy,
+    /// An always-on service: it is not unloaded by hand, since it would only be started again.
+    Resident,
 }
 
 /// What a probe of a model or role found.
@@ -92,6 +94,8 @@ pub struct ModelState {
     pub priority: u8,
     /// How long the model may sit idle before it is unloaded.
     pub idle_ttl_secs: u64,
+    /// An always-on service: started with Cogitator, never idled out.
+    pub resident: bool,
     /// Seconds until an idle, loaded model is unloaded; absent when it is not loaded or has requests in flight.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unloads_in_secs: Option<u64>,
@@ -144,15 +148,49 @@ impl Manager {
     }
 
     pub fn has_model(&self, id: &str) -> bool {
-        self.engines.read().unwrap().contains_key(id) || self.roles.contains_key(id)
+        self.engines.read().unwrap().values().any(|e| e.cfg.id == id || e.cfg.serves_name(id)) || self.roles.contains_key(id)
     }
 
-    /// The models that may serve a name, in order: itself for a model, its chain for a role.
+    /// The models that may serve a name, in order: itself for a model, its chain for a role, and
+    /// otherwise the engines that list the name in `serves`.
     pub fn candidates(&self, name: &str) -> Vec<String> {
-        if self.engines.read().unwrap().contains_key(name) {
-            vec![name.to_string()]
-        } else {
-            self.roles.get(name).cloned().unwrap_or_default()
+        let engines = self.engines.read().unwrap();
+        if engines.contains_key(name) {
+            return vec![name.to_string()];
+        }
+        if let Some(chain) = self.roles.get(name) {
+            return chain.clone();
+        }
+        let mut ids: Vec<String> = engines.values().filter(|e| e.cfg.serves_name(name)).map(|e| e.cfg.id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    /// The ids of the always-on engines.
+    pub fn resident_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.engines.read().unwrap().values().filter(|e| e.cfg.resident).map(|e| e.cfg.id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    fn is_resident(&self, id: &str) -> bool {
+        self.engine(id).is_some_and(|e| e.cfg.resident)
+    }
+
+    pub fn is_loaded(&self, id: &str) -> bool {
+        self.ledger.lock().unwrap().entries().iter().any(|e| e.id == id)
+    }
+
+    /// Frees an engine whose process has exited, so the next request (or the watchdog) starts it fresh.
+    async fn reap_if_exited(self: &Arc<Self>, id: &str) {
+        let exited = {
+            let Some(engine) = self.engine(id) else { return };
+            let mut guard = engine.child.lock().unwrap();
+            matches!(guard.as_mut().map(|c| c.try_wait()), Some(Ok(Some(_))))
+        };
+        if exited && self.is_loaded(id) {
+            tracing::warn!(model = %id, "the engine process exited; freeing its memory");
+            self.report_dead(id).await;
         }
     }
 
@@ -260,7 +298,8 @@ impl Manager {
                         in_flight: e.in_flight,
                         priority: cfg.priority,
                         idle_ttl_secs: cfg.idle_ttl_secs,
-                        unloads_in_secs: (e.in_flight == 0)
+                        resident: cfg.resident,
+                        unloads_in_secs: (e.in_flight == 0 && !cfg.resident)
                             .then(|| (cfg.idle_ttl_secs * 1000).saturating_sub(now.saturating_sub(e.last_used)).div_ceil(1000)),
                         idle_secs: (e.in_flight == 0).then(|| now.saturating_sub(e.last_used) / 1000),
                     },
@@ -271,6 +310,7 @@ impl Manager {
                         in_flight: 0,
                         priority: cfg.priority,
                         idle_ttl_secs: cfg.idle_ttl_secs,
+                        resident: cfg.resident,
                         unloads_in_secs: None,
                         idle_secs: None,
                     },
@@ -388,6 +428,12 @@ impl Manager {
         let log_err = log.try_clone().map_err(|e| LoadError::StartFailed(e.to_string()))?;
 
         let mut cmd = Command::new(&cfg.command);
+        if let Some(dir) = &cfg.cwd {
+            cmd.current_dir(dir);
+        }
+        for (k, v) in &cfg.env {
+            cmd.env(k, v.replace("${PORT}", &port));
+        }
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
@@ -458,7 +504,11 @@ impl Manager {
                 .entries()
                 .iter()
                 .filter(|e| {
-                    let ttl = self.engine(&e.id).map_or(0, |en| en.cfg.idle_ttl_secs) * 1000;
+                    let engine = self.engine(&e.id);
+                    if engine.as_ref().is_some_and(|en| en.cfg.resident) {
+                        return false;
+                    }
+                    let ttl = engine.map_or(0, |en| en.cfg.idle_ttl_secs) * 1000;
                     e.in_flight == 0 && now.saturating_sub(e.last_used) >= ttl
                 })
                 .map(|e| e.id.clone())
@@ -476,6 +526,9 @@ impl Manager {
 
     /// Unloads one model now; a model with requests in flight is refused.
     pub async fn unload(self: &Arc<Self>, id: &str) -> Unload {
+        if self.is_resident(id) {
+            return Unload::Resident;
+        }
         let _admit = self.admit.lock().await;
         {
             let mut ledger = self.ledger.lock().unwrap();
@@ -496,7 +549,12 @@ impl Manager {
         let _admit = self.admit.lock().await;
         let ids: Vec<String> = {
             let mut ledger = self.ledger.lock().unwrap();
-            let ids: Vec<String> = ledger.entries().iter().filter(|e| e.in_flight == 0).map(|e| e.id.clone()).collect();
+            let ids: Vec<String> = ledger
+                .entries()
+                .iter()
+                .filter(|e| e.in_flight == 0 && !self.engine(&e.id).is_some_and(|en| en.cfg.resident))
+                .map(|e| e.id.clone())
+                .collect();
             for id in &ids {
                 ledger.remove(id);
             }
@@ -528,6 +586,41 @@ pub fn spawn_idle_sweeper(manager: Arc<Manager>) {
         loop {
             tick.tick().await;
             manager.sweep_idle().await;
+        }
+    });
+}
+
+/// Starts every always-on engine and starts it again when it dies, waiting longer after each failure (5 s, doubling to 5 min).
+pub fn spawn_resident_watchdog(manager: Arc<Manager>) {
+    tokio::spawn(async move {
+        let mut wait: HashMap<String, u64> = HashMap::new();
+        let mut next_try: HashMap<String, Instant> = HashMap::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            for id in manager.resident_ids() {
+                manager.reap_if_exited(&id).await;
+                if manager.is_loaded(&id) {
+                    wait.remove(&id);
+                    continue;
+                }
+                if next_try.get(&id).is_some_and(|t| Instant::now() < *t) {
+                    continue;
+                }
+                match manager.ensure_loaded(&id, Class::Normal).await {
+                    Ok(lease) => {
+                        drop(lease);
+                        tracing::info!(model = %id, "always-on engine is up");
+                        wait.remove(&id);
+                    }
+                    Err(e) => {
+                        let secs = wait.entry(id.clone()).or_insert(5);
+                        tracing::warn!(model = %id, error = %e, retry_in_secs = *secs, "always-on engine did not start");
+                        next_try.insert(id.clone(), Instant::now() + Duration::from_secs(*secs));
+                        *secs = (*secs * 2).min(300);
+                    }
+                }
+            }
         }
     });
 }

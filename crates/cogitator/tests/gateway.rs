@@ -32,6 +32,11 @@ fn engine(id: &str, mb: u64, priority: u8, idle: u64) -> EngineConfig {
         idle_ttl_secs: idle,
         health_path: "/health".into(),
         startup_timeout_secs: 10,
+        cwd: None,
+        env: Default::default(),
+        resident: false,
+        serves: Vec::new(),
+        passthrough: false,
     }
 }
 
@@ -88,6 +93,7 @@ async fn start_node(
 
     let manager = Manager::new(&cfg);
     cogitator::manager::spawn_idle_sweeper(manager.clone());
+    cogitator::manager::spawn_resident_watchdog(manager.clone());
     let installs = cogitator::installs::InstallQueue::open(dir.clone(), "http://127.0.0.1:9".into());
     let fleet = std::sync::Arc::new(cogitator::fleet::Fleet::from_config(&cfg).unwrap());
     fleet.spawn_poller();
@@ -848,4 +854,113 @@ async fn a_low_key_stays_low_when_its_work_is_forwarded_to_a_peer() {
     assert_eq!(sneaky.status(), 503, "a low key stays low");
     near.finish().await;
     far.finish().await;
+}
+
+fn service(id: &str, mb: u64) -> EngineConfig {
+    EngineConfig { resident: true, idle_ttl_secs: 1, ..engine(id, mb, 0, 1) }
+}
+
+async fn wait_for_state(h: &Harness, id: &str, want: &str, secs: u64) -> bool {
+    for _ in 0..secs * 10 {
+        if Harness::state_of(&h.ledger().await, id) == want {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn an_always_on_service_starts_by_itself_and_ignores_idle_yield_and_unload() {
+    let h = start("resident", vec![service("guard", 500), engine("plain", 1000, 1, 1)]).await;
+    assert!(wait_for_state(&h, "guard", "ready", 12).await, "the watchdog starts it with no request");
+    assert_eq!(Harness::state_of(&h.ledger().await, "plain"), "installed", "a model engine still waits for a request");
+    h.chat("plain", json!({})).await;
+    tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+    let l = h.ledger().await;
+    assert_eq!(Harness::state_of(&l, "plain"), "installed", "an ordinary engine idles out");
+    assert_eq!(Harness::state_of(&l, "guard"), "ready", "the service does not");
+    let guard = l["models"].as_array().unwrap().iter().find(|m| m["id"] == "guard").unwrap().clone();
+    assert_eq!(guard["resident"], true);
+    assert!(guard.get("unloads_in_secs").is_none(), "no unload countdown for a service");
+
+    let r = h.client.post(format!("{}/api/v1/yield", h.base)).bearer_auth(&h.manage).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(Harness::state_of(&h.ledger().await, "guard"), "ready", "a yield leaves services alone");
+    let r = h.client.post(format!("{}/api/v1/unload", h.base)).bearer_auth(&h.manage).json(&json!({"model": "guard"})).send().await.unwrap();
+    assert_eq!(r.status(), 409);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn an_always_on_service_comes_back_after_it_dies() {
+    let mut svc = service("guard", 500);
+    svc.args.push("--crash-on-chat".into());
+    let h = start("resident-crash", vec![svc]).await;
+    assert!(wait_for_state(&h, "guard", "ready", 12).await);
+    let r = h.chat("guard", json!({})).await;
+    assert_eq!(r.status(), 502, "the engine exits mid-request");
+    assert!(wait_for_state(&h, "guard", "ready", 20).await, "the watchdog starts it again");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn an_engine_answers_to_the_names_it_serves_and_gets_its_folder_and_environment() {
+    let dir = std::env::temp_dir().join(format!("cog-cwd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut laya = engine("laya", 800, 1, 600);
+    laya.serves = vec!["laya:*".into(), "jev".into()];
+    laya.cwd = Some(dir.clone());
+    laya.env.insert("FAKE_MARK".into(), "port-${PORT}".into());
+    laya.passthrough = true;
+    let port = laya.port;
+    let h = start("serves", vec![laya, engine("other", 800, 1, 600)]).await;
+    for name in ["laya:gcu_rubric", "laya:", "jev", "laya"] {
+        let r = h.chat(name, json!({})).await;
+        assert_eq!(r.status(), 200, "{name}");
+        assert_eq!(r.headers()["x-cogitator-model"], "laya", "{name}");
+    }
+    assert_eq!(h.chat("layaX", json!({})).await.status(), 404, "a prefix needs its colon");
+    assert_eq!(h.chat("unknown", json!({})).await.status(), 404);
+
+    let who: Value = h
+        .client
+        .get(format!("{}/v1/cogitator/app/laya/whoami", h.base))
+        .bearer_auth(&h.infer)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(who["mark"], format!("port-{port}"));
+    assert_eq!(std::fs::canonicalize(who["cwd"].as_str().unwrap()).unwrap(), std::fs::canonicalize(&dir).unwrap());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn the_app_route_reaches_an_engine_own_api_only_when_it_is_marked_passthrough() {
+    let mut guard = service("guard", 100);
+    guard.passthrough = true;
+    let h = start("passthrough", vec![guard, engine("closed", 100, 1, 600)]).await;
+    let r = h
+        .client
+        .post(format!("{}/v1/cogitator/app/guard/classify?mode=fast", h.base))
+        .bearer_auth(&h.infer)
+        .json(&json!({"text": "hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-cogitator-model"], "guard");
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["label"], "safe");
+    assert_eq!(body["query"], "mode=fast");
+    assert_eq!(body["text"], "hello");
+
+    let closed = h.client.post(format!("{}/v1/cogitator/app/closed/classify", h.base)).bearer_auth(&h.infer).json(&json!({})).send().await.unwrap();
+    assert_eq!(closed.status(), 404, "an engine that is not marked is not reachable by path");
+    let none = h.client.post(format!("{}/v1/cogitator/app/guard/classify", h.base)).json(&json!({})).send().await.unwrap();
+    assert_eq!(none.status(), 401, "the app route needs a key like every other");
+    h.finish().await;
 }

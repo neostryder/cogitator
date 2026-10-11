@@ -22,6 +22,7 @@ const APP_ICONS: [(&str, &[u8]); 5] = [
     ("apple-touch-icon.png", include_bytes!("../ui/icons/apple-touch-icon.png")),
     ("app.ico", include_bytes!("../ui/icons/app.ico")),
 ];
+const TOUCH_ICON: &[u8] = include_bytes!("../ui/icons/apple-touch-icon.jpg");
 const FONTS_CSS: &str = include_str!("../ui/fonts/fonts.css");
 const FONT_FILES: [(&str, &[u8]); 4] = [
     ("fonts/ibm-plex-mono-400.woff2", include_bytes!("../ui/fonts/ibm-plex-mono-400.woff2")),
@@ -40,6 +41,16 @@ struct Asset {
 fn etag_of(body: &[u8]) -> String {
     let digest = Sha256::digest(body);
     format!("\"{}\"", hex::encode(&digest[..12]))
+}
+
+/// The page with its home-screen icons carried inline. A phone fetches linked icons in a separate process that holds no sign-in
+/// cookie, so a host behind a login gate would answer the login page and the saved app would get a monogram.
+fn page(html: &str) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let touch = format!("data:image/jpeg;base64,{}", b64.encode(TOUCH_ICON));
+    let favicon = format!("data:image/svg+xml;base64,{}", b64.encode(icon::svg(&Look::tray(true, 0.0, Dot::None))));
+    html.replace("__TOUCH_ICON__", &touch).replace("__FAVICON__", &favicon)
 }
 
 /// A short stamp of every UI file, so the service worker's cache changes with each build.
@@ -71,7 +82,7 @@ const DAY: &str = "public, max-age=86400";
 fn build(name: &str, query: &HashMap<String, String>) -> Option<Asset> {
     let text = |s: &str, mime| make(s.as_bytes().to_vec(), mime, REVALIDATE);
     match name {
-        "index.html" => Some(text(INDEX, "text/html; charset=utf-8")),
+        "index.html" => Some(make(page(INDEX).into_bytes(), "text/html; charset=utf-8", REVALIDATE)),
         "cabinet.css" => Some(text(CSS, "text/css; charset=utf-8")),
         "cabinet.js" => Some(text(CABINET_JS, "text/javascript; charset=utf-8")),
         "views.js" => Some(text(VIEWS_JS, "text/javascript; charset=utf-8")),
@@ -117,7 +128,7 @@ fn from_disk(name: &str) -> Option<Asset> {
         _ => return None,
     };
     let text = std::fs::read_to_string(std::path::Path::new(&dir).join(name)).ok()?;
-    let text = text.replace("__BUILD__", "dev");
+    let text = if name == "index.html" { page(&text) } else { text.replace("__BUILD__", "dev") };
     Some(make(text.into_bytes(), mime, REVALIDATE))
 }
 

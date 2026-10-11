@@ -395,6 +395,7 @@ dependencies = [
  "anyhow",
  "audioadapter-buffers",
  "axum",
+ "base64",
  "bytes",
  "clap",
  "cogitator-core",

@@ -171,7 +171,12 @@ async fn the_ui_is_served_without_a_key_and_the_api_is_not() {
     let page = h.client.get(format!("{}/", h.base)).send().await.unwrap();
     assert_eq!(page.status(), 200);
     assert!(page.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
-    assert!(page.text().await.unwrap().contains("<cab-app"));
+    let html = page.text().await.unwrap();
+    assert!(html.contains("<cab-app"));
+    // The home-screen icons ride inside the page, since a phone fetches linked ones without the sign-in cookie.
+    assert!(html.contains(r#"rel="apple-touch-icon" href="data:image/jpeg;base64,"#), "touch icon is not inline");
+    assert!(!html.contains("__TOUCH_ICON__") && !html.contains("__FAVICON__"));
+    assert!(html.contains(r#"rel="manifest" href="/ui/manifest.webmanifest" crossorigin="use-credentials""#));
     for (path, mime) in [("cabinet.css", "text/css"), ("cabinet.js", "text/javascript"), ("views.js", "text/javascript")] {
         let r = h.client.get(format!("{}/ui/{path}", h.base)).send().await.unwrap();
         assert_eq!(r.status(), 200, "{path}");

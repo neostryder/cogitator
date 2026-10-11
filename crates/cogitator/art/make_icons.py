@@ -31,4 +31,6 @@ rounded(192).save(os.path.join(OUT, 'icon-192.png'), optimize=True)
 rounded(512).save(os.path.join(OUT, 'icon-512.png'), optimize=True)
 sized(512).save(os.path.join(OUT, 'icon-maskable-512.png'), optimize=True)
 sized(180).save(os.path.join(OUT, 'apple-touch-icon.png'), optimize=True)
+# The page carries this one inline as a data URI: a phone fetches linked home-screen icons without the sign-in cookie.
+sized(180).convert('RGB').save(os.path.join(OUT, 'apple-touch-icon.jpg'), quality=88, optimize=True)
 rounded(256).save(os.path.join(OUT, 'app.ico'), sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])

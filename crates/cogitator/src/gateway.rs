@@ -128,8 +128,10 @@ pub fn router(state: AppState) -> Router {
     let ui = Router::new()
         .route("/", get(|| async { axum::response::Redirect::to("/ui/") }))
         .route("/ui", get(|| async { axum::response::Redirect::to("/ui/") }))
-        .route("/ui/", get(ui_asset))
-        .route("/ui/{*path}", get(ui_asset));
+        .route("/ui/", get(crate::ui::asset))
+        .route("/ui/{*path}", get(crate::ui::asset))
+        .route("/favicon.ico", get(|h| crate::ui::asset(Some(axum::extract::Path("favicon.ico".into())), axum::extract::Query(Default::default()), h)))
+        .layer(tower_http::compression::CompressionLayer::new());
     Router::new().route("/health", get(health)).merge(ui).merge(infer).merge(manage).with_state(state)
 }
 
@@ -366,31 +368,6 @@ async fn pin_page(State(state): State<AppState>, Json(req): Json<PinRequest>) ->
             .into_response(),
         Err(e) => resolve_error(e),
     }
-}
-
-/// The management UI: static files compiled into the binary. They hold no secrets; the page asks for a key.
-async fn ui_asset(path: Option<axum::extract::Path<String>>) -> Response {
-    let name = path.map(|p| p.0).filter(|p| !p.is_empty()).unwrap_or_else(|| "index.html".into());
-    // While working on the UI, COGITATOR_UI_DIR serves the files from disk so an edit shows on reload.
-    if let Ok(dir) = std::env::var("COGITATOR_UI_DIR")
-        && matches!(name.as_str(), "index.html" | "cabinet.css" | "cabinet.js" | "views.js")
-        && let Ok(text) = std::fs::read_to_string(std::path::Path::new(&dir).join(&name))
-    {
-        let mime = match name.rsplit('.').next() {
-            Some("css") => "text/css; charset=utf-8",
-            Some("js") => "text/javascript; charset=utf-8",
-            _ => "text/html; charset=utf-8",
-        };
-        return ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")], text).into_response();
-    }
-    let (body, mime) = match name.as_str() {
-        "index.html" => (include_str!("../ui/index.html"), "text/html; charset=utf-8"),
-        "cabinet.css" => (include_str!("../ui/cabinet.css"), "text/css; charset=utf-8"),
-        "cabinet.js" => (include_str!("../ui/cabinet.js"), "text/javascript; charset=utf-8"),
-        "views.js" => (include_str!("../ui/views.js"), "text/javascript; charset=utf-8"),
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-    ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
 /// The load gate's state: what the sensors see, who may load now, and what gated engines are still loaded.

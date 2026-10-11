@@ -1,0 +1,17 @@
+{
+  "name": "Cogitator",
+  "short_name": "Cogitator",
+  "description": "The control center for local AI.",
+  "id": "/ui/",
+  "start_url": "/ui/",
+  "scope": "/ui/",
+  "display": "standalone",
+  "background_color": "#13100d",
+  "theme_color": "#13100d",
+  "icons": [
+    { "src": "/ui/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/ui/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/ui/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "/ui/icon.svg?form=app", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

@@ -112,6 +112,38 @@ fn pin_body(q8_hash: &str) -> Value {
 }
 
 #[tokio::test]
+async fn the_app_pieces_are_installable_and_cacheable() {
+    let h = start("pwa").await;
+    let get = |path: &str| h.client.get(format!("{}{path}", h.base)).send();
+    let manifest = get("/ui/manifest.webmanifest").await.unwrap();
+    assert_eq!(manifest.status(), 200);
+    let doc: Value = manifest.json().await.unwrap();
+    assert_eq!(doc["name"], "Cogitator");
+    assert_eq!(doc["scope"], "/ui/");
+    assert!(doc["icons"].as_array().unwrap().iter().any(|i| i["purpose"] == "maskable"));
+    for path in ["/ui/icon-192.png", "/ui/icon-512.png", "/ui/icon-maskable-512.png", "/ui/apple-touch-icon.png"] {
+        let r = get(path).await.unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        assert_eq!(r.headers()["content-type"], "image/png", "{path}");
+        assert_eq!(&r.bytes().await.unwrap()[1..4], b"PNG", "{path}");
+    }
+    let ico = get("/favicon.ico").await.unwrap();
+    assert_eq!(ico.headers()["content-type"], "image/x-icon");
+    let svg = get("/ui/icon.svg?form=tray&ledger=0.5&dot=red").await.unwrap().text().await.unwrap();
+    assert!(svg.starts_with("<svg") && svg.contains("#ff6b5e"));
+    let sw = get("/ui/sw.js").await.unwrap();
+    assert_eq!(sw.headers()["service-worker-allowed"], "/ui/");
+    let body = sw.text().await.unwrap();
+    assert!(!body.contains("__BUILD__"), "the build stamp is filled in");
+    let first = get("/ui/cabinet.js").await.unwrap();
+    let etag = first.headers()["etag"].to_str().unwrap().to_string();
+    let again = h.client.get(format!("{}/ui/cabinet.js", h.base)).header("if-none-match", &etag).send().await.unwrap();
+    assert_eq!(again.status(), 304, "an unchanged file revalidates for free");
+    let packed = h.client.get(format!("{}/ui/cabinet.js", h.base)).header("accept-encoding", "gzip").send().await.unwrap();
+    assert_eq!(packed.headers()["content-encoding"], "gzip");
+}
+
+#[tokio::test]
 async fn the_ui_is_served_without_a_key_and_the_api_is_not() {
     let h = start("ui").await;
     let page = h.client.get(format!("{}/ui/", h.base)).send().await.unwrap();

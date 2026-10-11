@@ -194,7 +194,7 @@ class CabApp extends HTMLElement {
       h('label', { class: 'field' }, h('span', { class: 'label' }, 'Manage key'), input),
       h('label', { class: 'row', for: 'remember' }, remember, h('span', { class: 'muted' }, 'Remember it on this device (otherwise it is forgotten when the tab closes)')),
       h('button', { class: 'primary', type: 'submit' }, 'Open the cabinet'),
-      h('p', { class: 'faint' }, 'Create one on this machine with: cogitator keys create --scope manage'),
+      h('p', { class: 'faint' }, 'Create one on this machine with: cogitator keys new <name> --scope manage'),
     );
     this.replaceChildren(h('div', { class: 'frame' }, form));
     input.focus();

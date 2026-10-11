@@ -119,7 +119,8 @@ async fn the_app_pieces_are_installable_and_cacheable() {
     assert_eq!(manifest.status(), 200);
     let doc: Value = manifest.json().await.unwrap();
     assert_eq!(doc["name"], "Cogitator");
-    assert_eq!(doc["scope"], "/ui/");
+    assert_eq!(doc["scope"], "/");
+    assert_eq!(doc["start_url"], "/");
     assert!(doc["icons"].as_array().unwrap().iter().any(|i| i["purpose"] == "maskable"));
     for path in ["/ui/icon-192.png", "/ui/icon-512.png", "/ui/icon-maskable-512.png", "/ui/apple-touch-icon.png"] {
         let r = get(path).await.unwrap();
@@ -136,7 +137,7 @@ async fn the_app_pieces_are_installable_and_cacheable() {
     assert_eq!(&font.bytes().await.unwrap()[..4], b"wOF2");
     assert!(get("/ui/fonts/fonts.css").await.unwrap().text().await.unwrap().contains("Marcellus SC"));
     let sw = get("/ui/sw.js").await.unwrap();
-    assert_eq!(sw.headers()["service-worker-allowed"], "/ui/");
+    assert_eq!(sw.headers()["service-worker-allowed"], "/");
     let body = sw.text().await.unwrap();
     assert!(!body.contains("__BUILD__"), "the build stamp is filled in");
     let first = get("/ui/cabinet.js").await.unwrap();
@@ -167,7 +168,7 @@ async fn the_stream_pushes_a_snapshot_and_wants_a_manage_key() {
 #[tokio::test]
 async fn the_ui_is_served_without_a_key_and_the_api_is_not() {
     let h = start("ui").await;
-    let page = h.client.get(format!("{}/ui/", h.base)).send().await.unwrap();
+    let page = h.client.get(format!("{}/", h.base)).send().await.unwrap();
     assert_eq!(page.status(), 200);
     assert!(page.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
     assert!(page.text().await.unwrap().contains("<cab-app"));

@@ -127,9 +127,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/installs/{id}/deny", post(deny_install))
         .route_layer(middleware::from_fn_with_state(state.clone(), |s, r, n| auth(s, r, n, Scope::Manage)));
     let ui = Router::new()
-        .route("/", get(|| async { axum::response::Redirect::to("/ui/") }))
-        .route("/ui", get(|| async { axum::response::Redirect::to("/ui/") }))
-        .route("/ui/", get(crate::ui::asset))
+        .route("/", get(crate::ui::asset))
+        .route("/ui", get(|| async { axum::response::Redirect::to("/") }))
+        .route("/ui/", get(|| async { axum::response::Redirect::to("/") }))
         .route("/ui/{*path}", get(crate::ui::asset))
         .route("/favicon.ico", get(|h| crate::ui::asset(Some(axum::extract::Path("favicon.ico".into())), axum::extract::Query(Default::default()), h)))
         .layer(tower_http::compression::CompressionLayer::new());

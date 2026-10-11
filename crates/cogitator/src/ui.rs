@@ -155,7 +155,7 @@ pub async fn asset(path: Option<Path<String>>, Query(query): Query<HashMap<Strin
         h.insert(header::ETAG, v);
     }
     if name == "sw.js" {
-        h.insert("service-worker-allowed", HeaderValue::from_static("/ui/"));
+        h.insert("service-worker-allowed", HeaderValue::from_static("/"));
     }
     response
 }

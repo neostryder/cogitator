@@ -9,7 +9,7 @@
 <link rel="icon" href="/ui/icon.svg?form=tray&ledger=0&open=0" type="image/svg+xml" id="favicon">
 <link rel="icon" href="/favicon.ico" sizes="48x48">
 <link rel="apple-touch-icon" href="/ui/apple-touch-icon.png">
-<link rel="manifest" href="/ui/manifest.webmanifest">
+<link rel="manifest" href="/ui/manifest.webmanifest" crossorigin="use-credentials">
 <link rel="preload" href="/ui/fonts/ibm-plex-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/ui/fonts/marcellus-sc-400.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/ui/fonts/fonts.css">
@@ -23,7 +23,11 @@ try {
 </script>
 <script>
 if ('serviceWorker' in navigator) {
-  addEventListener('load', () => navigator.serviceWorker.register('/ui/sw.js', { scope: '/ui/' }).catch(() => {}));
+  addEventListener('load', () => {
+    // The first release registered the worker under /ui/; drop it so only the root worker controls the page.
+    navigator.serviceWorker.getRegistrations().then((all) => all.filter((r) => new URL(r.scope).pathname === '/ui/').forEach((r) => r.unregister())).catch(() => {});
+    navigator.serviceWorker.register('/ui/sw.js', { scope: '/' }).catch(() => {});
+  });
 }
 </script>
 </head>

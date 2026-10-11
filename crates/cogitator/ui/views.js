@@ -157,7 +157,7 @@ class CabHost extends View {
       h('p', { class: 'label' }, h('a', { href: '#/' }, 'Fleet'), ' / ', host.self ? 'this machine' : 'peer'),
       h('div', { class: 'row' }, h('h1', null, host.name), upChip(host)))];
     if (!host.up) parts.push(h('div', { class: 'note bad' }, host.error || 'No answer.'));
-    if (!host.self && host.url) parts.push(h('p', { class: 'muted' }, 'Its own cabinet: ', h('a', { href: host.url.replace(/\/$/, '') + '/ui/', ...EXTERNAL }, host.url.replace(/\/$/, '') + '/ui/')));
+    if (!host.self && host.url) parts.push(h('p', { class: 'muted' }, 'Its own cabinet: ', h('a', { href: host.url.replace(/\/$/, '') + '/', ...EXTERNAL }, host.url.replace(/\/$/, ''))));
     if (l) {
       const next = nextToUnload(l);
       parts.push(h('section', { class: 'plate' },

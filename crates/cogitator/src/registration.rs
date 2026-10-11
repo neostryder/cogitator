@@ -54,6 +54,7 @@ pub fn engine_for(
         startup_timeout_secs: template.startup_timeout_secs,
         cwd: None,
         env: Default::default(),
+        env_files: Vec::new(),
         resident: false,
         serves: Vec::new(),
         upstream_model: None,

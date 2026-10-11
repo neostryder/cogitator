@@ -565,6 +565,11 @@ impl Manager {
         if let Some(dir) = &cfg.cwd {
             cmd.current_dir(dir);
         }
+        for file in &cfg.env_files {
+            for (k, v) in read_env_file(file) {
+                cmd.env(k, v);
+            }
+        }
         for (k, v) in &cfg.env {
             cmd.env(k, v.replace("${PORT}", &port));
         }
@@ -761,4 +766,21 @@ pub fn spawn_resident_watchdog(manager: Arc<Manager>) {
             }
         }
     });
+}
+
+/// The KEY=VALUE pairs of an env file: `#` lines and anything that is not `KEY=VALUE` are skipped, and a file that
+/// is missing or unreadable is empty. Values are used as written, never logged.
+fn read_env_file(path: &std::path::Path) -> Vec<(String, String)> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.starts_with('#') {
+                return None;
+            }
+            let (k, v) = line.split_once('=')?;
+            let k = k.trim();
+            (!k.is_empty() && k.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')).then(|| (k.to_string(), v.trim().to_string()))
+        })
+        .collect()
 }

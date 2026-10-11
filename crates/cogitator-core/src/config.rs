@@ -131,6 +131,11 @@ pub struct EngineConfig {
     /// Extra environment for the process. `${PORT}` in a value is replaced like it is in `args`.
     #[serde(default)]
     pub env: std::collections::HashMap<String, String>,
+    /// KEY=VALUE files read in order into the process environment before `env` (so `env` wins; later files beat earlier
+    /// ones; `#` lines and missing files are skipped). It lets a service keep its settings, secrets included, in its own
+    /// file while Cogitator launches it directly, with no shell between the service and Cogitator's job.
+    #[serde(default)]
+    pub env_files: Vec<PathBuf>,
     /// An always-on service rather than a model that loads on demand: it starts with Cogitator, is never
     /// idled out or swept up by a manual yield, and is started again when it dies. It still counts on the ledger.
     #[serde(default)]

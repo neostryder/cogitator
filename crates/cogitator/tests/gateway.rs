@@ -34,6 +34,7 @@ fn engine(id: &str, mb: u64, priority: u8, idle: u64) -> EngineConfig {
         startup_timeout_secs: 10,
         cwd: None,
         env: Default::default(),
+        env_files: Vec::new(),
         resident: false,
         serves: Vec::new(),
         upstream_model: None,
@@ -1038,5 +1039,28 @@ async fn an_engine_with_an_upstream_model_receives_that_name_instead_of_the_one_
     assert_eq!(r.status(), 200);
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["model"], "system", "the engine sees its own model name");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_settings_file_reaches_the_engine_and_the_env_table_wins_over_it() {
+    let dir = std::env::temp_dir().join(format!("cog-settings-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("first.vars");
+    let second = dir.join("second.vars");
+    std::fs::write(&first, "# defaults\nFAKE_MARK=from-first\nnot a pair\n").unwrap();
+    std::fs::write(&second, "FAKE_MARK = from-second  \n").unwrap();
+    let mut svc = engine("filed", 500, 1, 600);
+    svc.passthrough = true;
+    svc.env_files = vec![dir.join("missing.vars"), first, second.clone()];
+    let mut over = engine("over", 500, 1, 600);
+    over.passthrough = true;
+    over.env_files = vec![second];
+    over.env.insert("FAKE_MARK".into(), "from-table".into());
+    let h = start("settings-files", vec![svc, over]).await;
+    for (id, want) in [("filed", "from-second"), ("over", "from-table")] {
+        let who: Value = h.client.get(format!("{}/v1/cogitator/app/{id}/whoami", h.base)).bearer_auth(&h.infer).send().await.unwrap().json().await.unwrap();
+        assert_eq!(who["mark"], want, "{id}");
+    }
     h.finish().await;
 }

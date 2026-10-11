@@ -102,6 +102,13 @@ pub struct Lease {
     pub port: u16,
 }
 
+impl Lease {
+    /// The engine this lease holds.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
         let now = self.manager.now_ms();
@@ -227,6 +234,11 @@ impl Manager {
     /// True when requests for `name` should go to the least busy member of its chain.
     pub fn is_spread(&self, name: &str) -> bool {
         self.spread.contains(name) || self.engine_serving(name).is_some_and(|id| self.spread.contains(&id))
+    }
+
+    /// The model name an engine's own API expects, when it differs from the name clients ask for.
+    pub fn upstream_model(&self, id: &str) -> Option<String> {
+        self.engine(id).and_then(|e| e.cfg.upstream_model.clone())
     }
 
     pub fn is_elastic(&self, id: &str) -> bool {

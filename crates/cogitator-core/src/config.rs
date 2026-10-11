@@ -139,6 +139,10 @@ pub struct EngineConfig {
     /// adapter name to one Laya server.
     #[serde(default)]
     pub serves: Vec<String>,
+    /// The model name the engine's own API expects, sent in place of the name the client asked for (Apple's `fm serve`
+    /// only knows `system`, for example). Unset, the body goes through untouched.
+    #[serde(default)]
+    pub upstream_model: Option<String>,
     /// Lets clients reach this engine's own paths at `/v1/cogitator/app/<id>/<path>`, for services whose
     /// API has no `model` field (a classifier, for example). Off by default, so a model engine's raw
     /// endpoints are never exposed.

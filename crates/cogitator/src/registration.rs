@@ -56,6 +56,7 @@ pub fn engine_for(
         env: Default::default(),
         resident: false,
         serves: Vec::new(),
+        upstream_model: None,
         passthrough: false,
         elastic: false,
         status_path: None,

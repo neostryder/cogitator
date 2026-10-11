@@ -36,6 +36,7 @@ fn engine(id: &str, mb: u64, priority: u8, idle: u64) -> EngineConfig {
         env: Default::default(),
         resident: false,
         serves: Vec::new(),
+        upstream_model: None,
         passthrough: false,
         elastic: false,
         status_path: None,
@@ -1025,5 +1026,17 @@ async fn a_role_named_like_an_engine_wins_and_a_served_name_follows_it() {
         assert_eq!(r.status(), 200, "{name}");
         assert_eq!(r.headers()["x-cogitator-chain-position"], "1/2", "{name} is served through the role");
     }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn an_engine_with_an_upstream_model_receives_that_name_instead_of_the_one_asked_for() {
+    let mut apple = engine("apple-foundation", 500, 1, 600);
+    apple.upstream_model = Some("system".into());
+    let h = start_with("upstream-model", vec![apple], vec![]).await;
+    let r = h.chat("apple-foundation", json!({})).await;
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["model"], "system", "the engine sees its own model name");
     h.finish().await;
 }

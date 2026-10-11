@@ -512,7 +512,12 @@ async fn send_local(
     lease: &Lease,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let url = format!("http://127.0.0.1:{}{}", lease.port, path);
-    let mut upstream = state.manager.http().request(parts.method.clone(), url).body(bytes.clone());
+    let content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let body = match state.manager.upstream_model(lease.id()) {
+        Some(model) => fleet::with_model(content_type, bytes, &model).unwrap_or_else(|| bytes.clone()),
+        None => bytes.clone(),
+    };
+    let mut upstream = state.manager.http().request(parts.method.clone(), url).body(body);
     if let Some(ct) = parts.headers.get(header::CONTENT_TYPE) {
         upstream = upstream.header(header::CONTENT_TYPE, ct);
     }

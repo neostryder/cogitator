@@ -148,6 +148,23 @@ async fn the_app_pieces_are_installable_and_cacheable() {
 }
 
 #[tokio::test]
+async fn the_stream_pushes_a_snapshot_and_wants_a_manage_key() {
+    let h = start("stream").await;
+    let url = format!("{}/api/v1/stream", h.base);
+    assert_eq!(h.client.get(&url).send().await.unwrap().status(), 401);
+    assert_eq!(h.client.get(&url).bearer_auth(&h.infer).send().await.unwrap().status(), 403);
+    let mut resp = h.client.get(&url).bearer_auth(&h.manage).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    let first = resp.chunk().await.unwrap().expect("a first frame");
+    let text = String::from_utf8(first.to_vec()).unwrap();
+    let doc: Value = serde_json::from_str(text.strip_prefix("data: ").unwrap().trim()).unwrap();
+    assert!(doc["hosts"]["self"]["name"].is_string());
+    assert!(doc["installs"]["requests"].is_array());
+    assert!(doc["catalog"]["models"].is_array());
+}
+
+#[tokio::test]
 async fn the_ui_is_served_without_a_key_and_the_api_is_not() {
     let h = start("ui").await;
     let page = h.client.get(format!("{}/ui/", h.base)).send().await.unwrap();

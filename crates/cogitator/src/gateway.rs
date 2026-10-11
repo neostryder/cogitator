@@ -117,6 +117,7 @@ pub fn router(state: AppState) -> Router {
     let manage = Router::new()
         .route("/api/v1/ledger", get(ledger))
         .route("/api/v1/hosts", get(hosts))
+        .route("/api/v1/stream", get(stream))
         .route("/api/v1/gate", get(gate_view))
         .route("/api/v1/yield", post(yield_now))
         .route("/api/v1/unload", post(unload))
@@ -307,6 +308,59 @@ async fn hosts(State(state): State<AppState>) -> Json<serde_json::Value> {
         },
         "peers": state.fleet.peer_view(),
     }))
+}
+
+/// Fields that tick every second and would make every snapshot look new.
+const CLOCKS: [&str; 3] = ["checked_secs_ago", "idle_secs", "unloads_in_secs"];
+
+fn without_clocks(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(m) => serde_json::Value::Object(m.iter().filter(|(k, _)| !CLOCKS.contains(&k.as_str())).map(|(k, v)| (k.clone(), without_clocks(v))).collect()),
+        serde_json::Value::Array(a) => serde_json::Value::Array(a.iter().map(without_clocks).collect()),
+        other => other.clone(),
+    }
+}
+
+struct Pulse {
+    state: AppState,
+    tick: u64,
+    last: Option<String>,
+    catalog: serde_json::Value,
+}
+
+/// One long answer that carries the fleet, the install requests and the catalog. A snapshot goes out the moment anything
+/// besides a clock changes, and every five seconds regardless so the clocks stay fresh and a dead connection shows quickly.
+async fn stream(State(state): State<AppState>) -> Response {
+    let pulse = Pulse { state, tick: 0, last: None, catalog: json!({"models": []}) };
+    let body = futures_util::stream::unfold(pulse, |mut p| async move {
+        loop {
+            if p.tick > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            if p.tick % 5 == 0 {
+                p.catalog = catalog(State(p.state.clone())).await.0;
+            }
+            p.tick += 1;
+            let doc = json!({
+                "hosts": hosts(State(p.state.clone())).await.0,
+                "installs": json!({"requests": p.state.installs.list()}),
+                "catalog": p.catalog,
+            });
+            let steady = without_clocks(&doc).to_string();
+            let changed = p.last.as_deref() != Some(steady.as_str());
+            p.last = Some(steady);
+            if changed || p.tick % 5 == 1 {
+                let frame = bytes::Bytes::from(format!("data: {doc}\n\n"));
+                return Some((Ok::<_, std::convert::Infallible>(frame), p));
+            }
+        }
+    });
+    let mut resp = Response::new(Body::from_stream(body));
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache, no-transform"));
+    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp
 }
 
 async fn unload(State(state): State<AppState>, Json(body): Json<serde_json::Value>) -> Response {

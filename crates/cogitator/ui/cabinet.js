@@ -80,6 +80,7 @@ export async function api(path, opts = {}) {
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
   const data = await r.json().catch(() => null);
+  if (path === '/api/v1/hosts') store.offline = r.headers.has('x-cogitator-offline');
   if (r.status === 401 || r.status === 403) {
     const e = new ApiError(data?.error?.message || 'the key was refused', r.status, data?.error?.code);
     if (opts.quietAuth !== true) signOut(r.status === 403 ? 'That key can read but not manage. Use a manage key.' : 'That key was refused.');
@@ -89,30 +90,98 @@ export async function api(path, opts = {}) {
   return data;
 }
 
-// ---- the poller ----
-export const store = { hosts: null, installs: [], catalog: [], failing: false };
+// ---- live data ----
+// One long request carries every change as it happens. If it cannot be held, a plain poll keeps the page honest until it can.
+export const store = { hosts: null, installs: [], catalog: [], failing: false, offline: false, live: false };
 const bus = new EventTarget();
 export const onData = (fn) => { bus.addEventListener('data', fn); return () => bus.removeEventListener('data', fn); };
 let timer = null;
+let stream = null;
+let hiddenTimer = null;
+
+function apply(hosts, installs, catalog) {
+  store.hosts = hosts; store.installs = installs?.requests || []; store.catalog = catalog?.models || [];
+  store.failing = false;
+  bus.dispatchEvent(new Event('data'));
+}
 
 export async function refresh() {
   try {
     const [hosts, installs, catalog] = await Promise.all([
       api('/api/v1/hosts'), api('/v1/cogitator/installs'), api('/v1/cogitator/catalog'),
     ]);
-    store.hosts = hosts; store.installs = installs.requests || []; store.catalog = catalog.models || []; store.failing = false;
+    apply(hosts, installs, catalog);
+    return;
   } catch (e) {
     if (e instanceof ApiError && (e.status === 401 || e.status === 403)) return;
     store.failing = true;
   }
   bus.dispatchEvent(new Event('data'));
 }
+
+async function hold(signal) {
+  const r = await fetch('/api/v1/stream', { headers: { authorization: 'Bearer ' + key }, signal });
+  if (r.status === 401 || r.status === 403) {
+    signOut(r.status === 403 ? 'That key can read but not manage. Use a manage key.' : 'That key was refused.');
+    return false;
+  }
+  if (!r.ok || !r.body) throw new Error('no stream');
+  const reader = r.body.getReader();
+  const text = new TextDecoder();
+  let pending = '';
+  store.live = true;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    pending += text.decode(value, { stream: true });
+    let end;
+    while ((end = pending.indexOf('\n\n')) >= 0) {
+      const frame = pending.slice(0, end);
+      pending = pending.slice(end + 2);
+      if (!frame.startsWith('data: ')) continue;
+      try {
+        const doc = JSON.parse(frame.slice(6));
+        store.offline = false;
+        apply(doc.hosts, doc.installs, doc.catalog);
+      } catch (e) { /* a torn frame is dropped; the next snapshot replaces it */ }
+    }
+  }
+  return true;
+}
+
+async function keepLive() {
+  const mine = new AbortController();
+  stream = mine;
+  while (!mine.signal.aborted) {
+    try {
+      if (await hold(mine.signal) === false) return;
+    } catch (e) {
+      if (mine.signal.aborted) return;
+    }
+    store.live = false;
+    // The stream dropped: read once the old way so the page shows the truth, then try the stream again.
+    await refresh();
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+  }
+}
+
 function startPolling() {
   stopPolling();
   refresh();
-  timer = setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+  keepLive();
 }
-function stopPolling() { if (timer) clearInterval(timer); timer = null; }
+function stopPolling() {
+  stream?.abort(); stream = null; store.live = false;
+  if (timer) clearInterval(timer);
+  timer = null;
+}
+// A tab nobody is looking at gives up its connection after a minute and takes it back when it is shown again.
+document.addEventListener('visibilitychange', () => {
+  if (!key) return;
+  clearTimeout(hiddenTimer);
+  if (document.hidden) hiddenTimer = setTimeout(() => { stream?.abort(); stream = null; store.live = false; }, 60000);
+  else if (!stream) startPolling();
+});
 
 let appEl = null;
 export function signOut(message) {
@@ -234,7 +303,9 @@ class CabApp extends HTMLElement {
     this.need.replaceChildren(pend.length
       ? h('a', { class: 'pill-need', href: pend.length === 1 ? '#/approve/' + pend[0].id : '#/approve' }, h('span', { class: 'dot' }), pend.length + ' needs you')
       : '');
-    this.status.hidden = !store.failing;
+    this.status.hidden = !(store.failing || store.offline);
+    this.status.textContent = store.offline ? 'offline, last known' : 'gateway unreachable';
+    this.status.className = store.offline ? 'chip warn' : 'chip bad';
   }
 
   route() {

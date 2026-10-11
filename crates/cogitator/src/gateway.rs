@@ -474,7 +474,7 @@ async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>
         return error(StatusCode::NOT_FOUND, "model_not_found", "no such model");
     }
     let remote = chain.iter().any(|m| split_member(m).1.is_some());
-    if remote || state.fleet.refuses_degrade(&model) {
+    if remote || state.fleet.refuses_degrade(&model) || state.manager.is_spread(&model) {
         return proxy_chain(&state, class, &parts, bytes, &model, chain).await;
     }
 
@@ -528,9 +528,9 @@ struct Served {
     degraded: bool,
 }
 
-/// Streams an upstream answer back with the headers that say who served it. A local lease rides inside the stream,
-/// so the model stays pinned until the client has read the last byte.
-fn relay(resp: reqwest::Response, lease: Option<Lease>, served: Served) -> Response {
+/// Streams an upstream answer back with the headers that say who served it. Whatever must outlive the request (a
+/// local lease, an in-flight count) rides inside the stream, so the model stays pinned until the client has read the last byte.
+fn relay<H: Send + 'static>(resp: reqwest::Response, held: H, served: Served) -> Response {
     let mut out = Response::builder().status(resp.status());
     if let Ok(v) = HeaderValue::from_str(&served.model) {
         out = out.header("x-cogitator-model", v);
@@ -546,7 +546,7 @@ fn relay(resp: reqwest::Response, lease: Option<Lease>, served: Served) -> Respo
         out = out.header(header::CONTENT_TYPE, ct);
     }
     let stream = resp.bytes_stream().map(move |chunk| {
-        let _held = &lease;
+        let _held = &held;
         chunk
     });
     out.body(Body::from_stream(stream)).unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "engine_error", "bad engine response"))
@@ -561,7 +561,7 @@ async fn proxy_chain(
     parts: &axum::http::request::Parts,
     bytes: axum::body::Bytes,
     asked: &str,
-    chain: Vec<String>,
+    mut chain: Vec<String>,
 ) -> Response {
     let fleet = &state.fleet;
     let forwarded = parts.headers.contains_key(fleet::VIA_HEADER);
@@ -571,6 +571,11 @@ async fn proxy_chain(
     let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     let primary = split_member(&chain[0]).0.to_string();
     let of = chain.len();
+    // A served-name request (`laya:pilot`) keeps its name when it is handed to a peer, because the name picks the adapter.
+    let keep_name = state.manager.engine_serving(asked);
+    if state.manager.is_spread(asked) {
+        state.manager.order_by_load(&mut chain);
+    }
     let mut tried: Vec<String> = Vec::new();
 
     for (i, member) in chain.iter().enumerate() {
@@ -583,6 +588,7 @@ async fn proxy_chain(
         let served = |host: &str, model: &str| Served { host: host.to_string(), model: model.to_string(), position: i + 1, of, degraded };
         match peer {
             None => {
+                let local_hold = state.manager.hold(name);
                 let lease = match state.manager.ensure_loaded(name, class).await {
                     Ok(l) => l,
                     Err(e) => {
@@ -591,7 +597,12 @@ async fn proxy_chain(
                     }
                 };
                 match send_local(state, parts, &bytes, path, &lease).await {
-                    Ok(resp) => return relay(resp, Some(lease), served(fleet.name(), name)),
+                    // An elastic engine that has stepped aside answers 503: try the next member, and leave the engine running.
+                    Ok(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE && state.manager.is_elastic(name) => {
+                        drop(lease);
+                        tried.push(format!("{}/{name}: stepped aside", fleet.name()));
+                    }
+                    Ok(resp) => return relay(resp, (Some(lease), local_hold), served(fleet.name(), name)),
                     Err(e) => {
                         tracing::error!(model = %name, error = %e, "engine request failed");
                         drop(lease);
@@ -610,13 +621,19 @@ async fn proxy_chain(
                     tried.push(format!("{peer_name}/{name}: peer is down"));
                     continue;
                 }
-                let Some(body) = fleet::with_model(ct_text, &bytes, name) else {
-                    return error(StatusCode::BAD_REQUEST, "bad_request", "request body could not be forwarded");
+                let body = if keep_name.as_deref() == Some(name) {
+                    bytes.clone()
+                } else {
+                    let Some(body) = fleet::with_model(ct_text, &bytes, name) else {
+                        return error(StatusCode::BAD_REQUEST, "bad_request", "request body could not be forwarded");
+                    };
+                    body
                 };
+                let hold = state.manager.hold(member);
                 match fleet.forward(peer, parts.method.clone(), path, content_type, body, class == Class::Low).await {
                     Ok(resp) if !fleet::should_fail_over(resp.status().as_u16()) => {
                         let model = resp.headers().get("x-cogitator-model").and_then(|v| v.to_str().ok()).unwrap_or(name).to_string();
-                        return relay(resp, None, served(peer_name, &model));
+                        return relay(resp, hold, served(peer_name, &model));
                     }
                     Ok(resp) => {
                         let status = resp.status().as_u16();

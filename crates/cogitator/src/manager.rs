@@ -8,7 +8,7 @@ use cogitator_core::config::{Config, EngineConfig, RegisterTemplate};
 use cogitator_core::keys::Class;
 use cogitator_core::ledger::{Admission, Entry, Ledger};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
@@ -63,7 +63,36 @@ pub struct Manager {
     templates: HashMap<String, RegisterTemplate>,
     port_base: u16,
     roles: HashMap<String, Vec<String>>,
+    /// Roles whose requests go to the least busy member rather than the first.
+    spread: HashSet<String>,
+    /// Why an elastic engine has stepped aside right now (its own status answer), by engine id.
+    yielded: Mutex<HashMap<String, Vec<String>>>,
+    /// Requests this host has in flight per chain member (`model` or `model@peer`), for spreading.
+    member_load: Mutex<HashMap<String, u32>>,
     http: reqwest::Client,
+}
+
+/// Counts one in-flight request on a chain member while it lives.
+pub struct LoadHold {
+    manager: Arc<Manager>,
+    member: String,
+}
+
+impl Drop for LoadHold {
+    fn drop(&mut self) {
+        let mut load = self.manager.member_load.lock().unwrap();
+        if let Some(n) = load.get_mut(&self.member) {
+            *n = n.saturating_sub(1);
+        }
+    }
+}
+
+/// An elastic engine is always on too.
+fn always_on(mut cfg: EngineConfig) -> EngineConfig {
+    if cfg.elastic {
+        cfg.resident = true;
+    }
+    cfg
 }
 
 /// Holds a loaded model open: while a lease exists the model cannot be evicted or idled out.
@@ -96,6 +125,11 @@ pub struct ModelState {
     pub idle_ttl_secs: u64,
     /// An always-on service: started with Cogitator, never idled out.
     pub resident: bool,
+    /// A guest on a shared device that counts for nothing on the ledger and steps aside by itself.
+    pub elastic: bool,
+    /// Why an elastic engine has stepped aside right now; absent when it has not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yielded: Option<Vec<String>>,
     /// Seconds until an idle, loaded model is unloaded; absent when it is not loaded or has requests in flight.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unloads_in_secs: Option<u64>,
@@ -118,7 +152,7 @@ impl Manager {
             .engines
             .iter()
             .map(|e| {
-                (e.id.clone(), Arc::new(Engine { cfg: e.clone(), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None) }))
+                (e.id.clone(), Arc::new(Engine { cfg: always_on(e.clone()), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None) }))
             })
             .collect();
         Arc::new(Self {
@@ -130,6 +164,9 @@ impl Manager {
             templates: cfg.register.clone(),
             port_base: cfg.register_port_base,
             roles: cfg.roles.iter().map(|r| (r.name.clone(), r.chain.clone())).collect(),
+            spread: cfg.roles.iter().filter(|r| r.spread).map(|r| r.name.clone()).collect(),
+            yielded: Mutex::new(HashMap::new()),
+            member_load: Mutex::new(HashMap::new()),
             http: reqwest::Client::builder().no_proxy().build().expect("http client"),
         })
     }
@@ -154,16 +191,77 @@ impl Manager {
     /// The models that may serve a name, in order: itself for a model, its chain for a role, and
     /// otherwise the engines that list the name in `serves`.
     pub fn candidates(&self, name: &str) -> Vec<String> {
+        // A role wins over an engine of the same name, so a role can put the local engine first and peers after it.
+        if let Some(chain) = self.roles.get(name) {
+            return chain.clone();
+        }
         let engines = self.engines.read().unwrap();
         if engines.contains_key(name) {
             return vec![name.to_string()];
         }
-        if let Some(chain) = self.roles.get(name) {
-            return chain.clone();
-        }
         let mut ids: Vec<String> = engines.values().filter(|e| e.cfg.serves_name(name)).map(|e| e.cfg.id.clone()).collect();
         ids.sort();
+        // A served name (`laya:pilot`) that lands on one engine follows that engine's role, if it has one.
+        if let [only] = ids.as_slice()
+            && let Some(chain) = self.roles.get(only)
+        {
+            return chain.clone();
+        }
         ids
+    }
+
+    /// The engine a request for `name` reaches through a served-name pattern, when it is not named by id or role.
+    pub fn engine_serving(&self, name: &str) -> Option<String> {
+        if self.roles.contains_key(name) {
+            return None;
+        }
+        let engines = self.engines.read().unwrap();
+        if engines.contains_key(name) {
+            return None;
+        }
+        let mut ids = engines.values().filter(|e| e.cfg.serves_name(name)).map(|e| e.cfg.id.clone());
+        let first = ids.next()?;
+        ids.next().is_none().then_some(first)
+    }
+
+    /// True when requests for `name` should go to the least busy member of its chain.
+    pub fn is_spread(&self, name: &str) -> bool {
+        self.spread.contains(name) || self.engine_serving(name).is_some_and(|id| self.spread.contains(&id))
+    }
+
+    pub fn is_elastic(&self, id: &str) -> bool {
+        self.engine(id).is_some_and(|e| e.cfg.elastic)
+    }
+
+    /// Records whether an elastic engine has stepped aside, and why.
+    fn set_yield(&self, id: &str, reasons: Option<Vec<String>>) {
+        let mut map = self.yielded.lock().unwrap();
+        match reasons {
+            Some(r) => map.insert(id.to_string(), r),
+            None => map.remove(id),
+        };
+    }
+
+    pub fn yield_reasons(&self, id: &str) -> Option<Vec<String>> {
+        self.yielded.lock().unwrap().get(id).cloned()
+    }
+
+    /// Counts one request in flight on a chain member until the returned guard is dropped.
+    pub fn hold(self: &Arc<Self>, member: &str) -> LoadHold {
+        *self.member_load.lock().unwrap().entry(member.to_string()).or_insert(0) += 1;
+        LoadHold { manager: self.clone(), member: member.to_string() }
+    }
+
+    /// Puts the least busy member of `chain` first. A local engine that has stepped aside sorts last; ties keep the
+    /// order of the chain.
+    pub fn order_by_load(&self, chain: &mut [String]) {
+        let load = self.member_load.lock().unwrap();
+        let yielded = self.yielded.lock().unwrap();
+        let key = |m: &String| -> u32 {
+            let local = !m.contains('@');
+            load.get(m).copied().unwrap_or(0) + if local && yielded.contains_key(m) { 1000 } else { 0 }
+        };
+        chain.sort_by_key(key);
     }
 
     /// The ids of the always-on engines.
@@ -179,6 +277,26 @@ impl Manager {
 
     pub fn is_loaded(&self, id: &str) -> bool {
         self.ledger.lock().unwrap().entries().iter().any(|e| e.id == id)
+    }
+
+    /// Asks an elastic engine whether it has stepped aside (its `status_path` answers `busy` or `ready`).
+    async fn poll_status(&self, id: &str) {
+        let Some(engine) = self.engine(id) else { return };
+        let (true, Some(path)) = (engine.cfg.elastic, engine.cfg.status_path.as_ref()) else { return };
+        let url = format!("http://127.0.0.1:{}{}", engine.cfg.port, path);
+        let answer = self.http.get(url).timeout(Duration::from_secs(2)).send().await;
+        let Ok(resp) = answer else { return };
+        let Ok(doc) = resp.json::<serde_json::Value>().await else { return };
+        let busy = doc["busy"].as_bool().unwrap_or(false) || doc["ready"].as_bool() == Some(false);
+        if busy {
+            let mut reasons: Vec<String> = doc["reasons"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect()).unwrap_or_default();
+            if reasons.is_empty() {
+                reasons.push("stepped aside".to_string());
+            }
+            self.set_yield(id, Some(reasons));
+        } else {
+            self.set_yield(id, None);
+        }
     }
 
     /// Frees an engine whose process has exited, so the next request (or the watchdog) starts it fresh.
@@ -228,7 +346,7 @@ impl Manager {
         if engines.contains_key(&cfg.id) || engines.values().any(|e| e.cfg.port == cfg.port) {
             return false;
         }
-        engines.insert(cfg.id.clone(), Arc::new(Engine { cfg, load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None) }));
+        engines.insert(cfg.id.clone(), Arc::new(Engine { cfg: always_on(cfg), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None) }));
         true
     }
 
@@ -266,7 +384,7 @@ impl Manager {
                 Some(e) if e.in_flight == 0 => return Probe::Idle(id),
                 Some(_) => continue,
                 None => {
-                    let admit = ledger.plan(&id, cfg.memory_mb, cfg.priority);
+                    let admit = ledger.plan(&id, cfg.ledger_mb(), cfg.priority);
                     let ok = match class {
                         Class::Low => admit == Admission::Fits,
                         Class::Normal => admit != Admission::NoCapacity,
@@ -299,6 +417,8 @@ impl Manager {
                         priority: cfg.priority,
                         idle_ttl_secs: cfg.idle_ttl_secs,
                         resident: cfg.resident,
+                        elastic: cfg.elastic,
+                        yielded: self.yield_reasons(id),
                         unloads_in_secs: (e.in_flight == 0 && !cfg.resident)
                             .then(|| (cfg.idle_ttl_secs * 1000).saturating_sub(now.saturating_sub(e.last_used)).div_ceil(1000)),
                         idle_secs: (e.in_flight == 0).then(|| now.saturating_sub(e.last_used) / 1000),
@@ -311,6 +431,8 @@ impl Manager {
                         priority: cfg.priority,
                         idle_ttl_secs: cfg.idle_ttl_secs,
                         resident: cfg.resident,
+                        elastic: cfg.elastic,
+                        yielded: self.yield_reasons(id),
                         unloads_in_secs: None,
                         idle_secs: None,
                     },
@@ -383,7 +505,7 @@ impl Manager {
         let victims = {
             let now = self.now_ms();
             let mut ledger = self.ledger.lock().unwrap();
-            let victims = match ledger.plan(id, engine.cfg.memory_mb, engine.cfg.priority) {
+            let victims = match ledger.plan(id, engine.cfg.ledger_mb(), engine.cfg.priority) {
                 Admission::Fits => Vec::new(),
                 Admission::Evict(_) if class == Class::Low => return Err(LoadError::Deferred),
                 Admission::Evict(v) => v,
@@ -394,7 +516,7 @@ impl Manager {
             }
             ledger.add(Entry {
                 id: id.to_string(),
-                mb: engine.cfg.memory_mb,
+                mb: engine.cfg.ledger_mb(),
                 priority: engine.cfg.priority,
                 last_used: now,
                 in_flight: 1,
@@ -602,6 +724,7 @@ pub fn spawn_resident_watchdog(manager: Arc<Manager>) {
                 manager.reap_if_exited(&id).await;
                 if manager.is_loaded(&id) {
                     wait.remove(&id);
+                    manager.poll_status(&id).await;
                     continue;
                 }
                 if next_try.get(&id).is_some_and(|t| Instant::now() < *t) {

@@ -76,6 +76,10 @@ pub struct RoleConfig {
     pub chain: Vec<String>,
     #[serde(default)]
     pub degrade: Degrade,
+    /// Send each request to the member with the fewest requests in flight instead of always trying the first.
+    /// Ties keep the order of the chain, so the first member still wins when everything is idle.
+    #[serde(default)]
+    pub spread: bool,
 }
 
 /// Splits a chain member into its model and the peer it lives on, if any.
@@ -140,9 +144,21 @@ pub struct EngineConfig {
     /// endpoints are never exposed.
     #[serde(default)]
     pub passthrough: bool,
+    /// A guest on a shared device: always on like `resident`, but it counts as zero on the memory ledger because it
+    /// gives the device back on its own when something else needs it (Laya's load gate on a GPU). Implies `resident`.
+    #[serde(default)]
+    pub elastic: bool,
+    /// For an elastic engine: a GET path whose JSON answer says whether it has stepped aside (`busy` true or `ready` false).
+    #[serde(default)]
+    pub status_path: Option<String>,
 }
 
 impl EngineConfig {
+    /// What this engine counts for on the memory ledger: an elastic one counts for nothing.
+    pub fn ledger_mb(&self) -> u64 {
+        if self.elastic { 0 } else { self.memory_mb }
+    }
+
     /// True when this engine answers to `name`, by an exact entry in `serves` or a `prefix*` entry.
     pub fn serves_name(&self, name: &str) -> bool {
         self.serves.iter().any(|s| match s.strip_suffix('*') {
@@ -202,7 +218,7 @@ impl Config {
             if !ports.insert(e.port) {
                 return Err(ConfigError::Invalid(format!("duplicate engine port {}", e.port)));
             }
-            if e.memory_mb > self.ledger.budget_mb() {
+            if e.ledger_mb() > self.ledger.budget_mb() {
                 return Err(ConfigError::Invalid(format!(
                     "engine {} needs {} MB but the ledger budget is {} MB",
                     e.id,
@@ -238,7 +254,8 @@ impl Config {
             if r.name.contains('@') {
                 return Err(ConfigError::Invalid(format!("role name {} may not contain @", r.name)));
             }
-            if ids.contains(r.name.as_str()) || !names.insert(r.name.as_str()) {
+            // A role may share its name with an engine only when its chain names that engine, so the engine is not shadowed.
+            if (ids.contains(r.name.as_str()) && !r.chain.contains(&r.name)) || !names.insert(r.name.as_str()) {
                 return Err(ConfigError::Invalid(format!("role name {} is already used", r.name)));
             }
             for m in &r.chain {

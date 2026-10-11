@@ -37,6 +37,8 @@ fn engine(id: &str, mb: u64, priority: u8, idle: u64) -> EngineConfig {
         resident: false,
         serves: Vec::new(),
         passthrough: false,
+        elastic: false,
+        status_path: None,
     }
 }
 
@@ -45,7 +47,7 @@ async fn start(tag: &str, engines: Vec<EngineConfig>) -> Harness {
 }
 
 fn role(name: &str, chain: &[&str]) -> RoleConfig {
-    RoleConfig { name: name.into(), chain: chain.iter().map(|c| c.to_string()).collect(), degrade: Default::default() }
+    RoleConfig { name: name.into(), chain: chain.iter().map(|c| c.to_string()).collect(), degrade: Default::default(), spread: false }
 }
 
 async fn start_with(tag: &str, engines: Vec<EngineConfig>, roles: Vec<RoleConfig>) -> Harness {
@@ -962,5 +964,66 @@ async fn the_app_route_reaches_an_engine_own_api_only_when_it_is_marked_passthro
     assert_eq!(closed.status(), 404, "an engine that is not marked is not reachable by path");
     let none = h.client.post(format!("{}/v1/cogitator/app/guard/classify", h.base)).json(&json!({})).send().await.unwrap();
     assert_eq!(none.status(), 401, "the app route needs a key like every other");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn an_elastic_engine_counts_for_nothing_on_the_ledger_and_steps_aside_for_the_next_member() {
+    // 99999 MB would never fit; an elastic engine is not weighed. It reports busy, so a spread role skips it.
+    let mut guest = engine("guest", 99_999, 1, 600);
+    guest.elastic = true;
+    guest.status_path = Some("/load".into());
+    guest.args.push("--busy".into());
+    let spare = engine("spare", 500, 1, 600);
+    let pool = RoleConfig { spread: true, ..role("pool", &["guest", "spare"]) };
+    let h = start_with("elastic", vec![guest, spare], vec![pool]).await;
+    assert!(wait_for_state(&h, "guest", "ready", 12).await, "an elastic engine is always on");
+    let ledger = h.ledger().await;
+    assert_eq!(ledger["used_mb"], 0, "an elastic engine weighs nothing");
+    let r = h.chat("pool", json!({})).await;
+    assert_eq!(r.status(), 200, "the busy guest is skipped");
+    assert_eq!(r.headers()["x-cogitator-model"], "spare");
+    assert_eq!(Harness::state_of(&h.ledger().await, "guest"), "ready", "stepping aside does not stop the engine");
+    let mut seen = false;
+    for _ in 0..120 {
+        let models = h.ledger().await["models"].clone();
+        if models.as_array().unwrap().iter().any(|m| m["id"] == "guest" && m["yielded"][0] == "video memory over 80%") {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(seen, "the ledger view says why it stepped aside");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_spread_role_sends_a_second_request_to_the_member_that_is_not_busy() {
+    let pool = RoleConfig { spread: true, ..role("pool", &["a", "b"]) };
+    let h = start_with("spread", vec![engine("a", 500, 1, 600), engine("b", 500, 1, 600)], vec![pool]).await;
+    let first = h.chat("pool", json!({"sleep_ms": 700}));
+    let second = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        h.chat("pool", json!({})).await
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(first.headers()["x-cogitator-model"], "a", "the first member wins when everything is idle");
+    assert_eq!(second.headers()["x-cogitator-model"], "b", "the next request goes to the idle one");
+    let third = h.chat("pool", json!({})).await;
+    assert_eq!(third.headers()["x-cogitator-model"], "a", "ties go back to the first member");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_role_named_like_an_engine_wins_and_a_served_name_follows_it() {
+    let mut laya = engine("laya", 500, 1, 600);
+    laya.serves = vec!["laya:*".into()];
+    let backup = engine("backup", 500, 1, 600);
+    let h = start_with("role-over-engine", vec![laya, backup], vec![role("laya", &["laya", "backup"])]).await;
+    for name in ["laya", "laya:pilot"] {
+        let r = h.chat(name, json!({})).await;
+        assert_eq!(r.status(), 200, "{name}");
+        assert_eq!(r.headers()["x-cogitator-chain-position"], "1/2", "{name} is served through the role");
+    }
     h.finish().await;
 }

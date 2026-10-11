@@ -21,12 +21,16 @@ struct Args {
     /// Exit the process on the first chat request, to imitate an engine that crashes mid-request.
     #[arg(long)]
     crash_on_chat: bool,
+    /// Report busy on /load and answer 503 to chat, like a GPU service that has stepped aside.
+    #[arg(long)]
+    busy: bool,
 }
 
 #[derive(Clone)]
 struct Fake {
     name: String,
     crash: bool,
+    busy: bool,
 }
 
 #[tokio::main]
@@ -39,15 +43,19 @@ async fn main() {
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/audio/transcriptions", post(transcribe))
         .route("/whoami", get(whoami))
+        .route("/load", get(load))
         .route("/classify", post(classify))
-        .with_state(Fake { name: args.name, crash: args.crash_on_chat });
+        .with_state(Fake { name: args.name, crash: args.crash_on_chat, busy: args.busy });
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await.expect("bind");
     axum::serve(listener, app).await.expect("serve");
 }
 
-async fn chat(State(Fake { name, crash }): State<Fake>, Json(body): Json<Value>) -> Response {
+async fn chat(State(Fake { name, crash, busy }): State<Fake>, Json(body): Json<Value>) -> Response {
     if crash {
         std::process::exit(1);
+    }
+    if busy {
+        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "busy"}))).into_response();
     }
     if let Some(ms) = body.get("sleep_ms").and_then(Value::as_u64) {
         tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -68,6 +76,15 @@ async fn chat(State(Fake { name, crash }): State<Fake>, Json(body): Json<Value>)
     }
     Json(json!({"model": model, "served_by": name, "choices": [{"message": {"role": "assistant", "content": "hello"}}]}))
         .into_response()
+}
+
+/// The load gate's answer: busy with a reason, or free.
+async fn load(State(Fake { busy, .. }): State<Fake>) -> Json<Value> {
+    if busy {
+        Json(json!({"busy": true, "ready": false, "reasons": ["video memory over 80%"]}))
+    } else {
+        Json(json!({"busy": false, "ready": true, "reasons": []}))
+    }
 }
 
 /// What the process was started with, so a test can check the working folder and the environment reach it.

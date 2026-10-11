@@ -57,6 +57,23 @@ impl AppState {
         self
     }
 
+    /// What the tray shows, gathered from the live gateway.
+    pub fn tray_inputs(&self) -> crate::tray::Inputs {
+        let ledger = self.manager.view();
+        let ids = |keep: &dyn Fn(&crate::manager::ModelState) -> bool| ledger.models.iter().filter(|m| keep(m)).map(|m| m.id.clone()).collect::<Vec<_>>();
+        crate::tray::Inputs {
+            budget_mb: ledger.budget_mb,
+            used_mb: ledger.used_mb,
+            serving: ids(&|m| m.state == "busy"),
+            loaded: ids(&|m| m.state == "busy" || m.state == "ready"),
+            down_services: ids(&|m| m.resident && m.state == "installed"),
+            down_peers: self.fleet.peer_view().iter().filter(|p| p["up"] == false).filter_map(|p| p["name"].as_str().map(String::from)).collect(),
+            pending_installs: self.installs.list().iter().filter(|r| r.status == crate::installs::Status::Pending).count(),
+            paused_secs: self.manager.gate().and_then(|g| g.paused_for()).map(|d| d.as_secs()),
+            has_gate: self.manager.gate().is_some(),
+        }
+    }
+
     /// Replaces the install queue, for a host that downloads from somewhere other than Hugging Face.
     pub fn with_installs(mut self, installs: InstallQueue) -> Self {
         self.installs = installs;
@@ -123,6 +140,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/gate", get(gate_view))
         .route("/api/v1/vram", get(vram_view))
         .route("/api/v1/activity", get(activity_view))
+        .route("/api/v1/gate/pause", post(gate_pause))
+        .route("/api/v1/gate/resume", post(gate_resume))
         .route("/api/v1/yield", post(yield_now))
         .route("/api/v1/unload", post(unload))
         .route("/api/v1/resolve", post(resolve_page))
@@ -515,6 +534,25 @@ async fn gate_view(State(state): State<AppState>) -> Json<serde_json::Value> {
     doc["vram_headroom_mb"] = json!(gate.config().vram_headroom_mb);
     doc["loaded"] = json!(held);
     Json(doc)
+}
+
+/// Keeps the GPU free for `minutes` (default 60, at most a day): nothing gated loads and idle gated engines unload.
+async fn gate_pause(State(state): State<AppState>, body: Option<Json<serde_json::Value>>) -> Response {
+    let Some(gate) = state.manager.gate() else {
+        return error(StatusCode::CONFLICT, "no_gate", "this machine has no load gate to pause");
+    };
+    let minutes = body.and_then(|b| b.0.get("minutes").and_then(|m| m.as_u64())).unwrap_or(60).clamp(1, 24 * 60);
+    gate.pause(std::time::Duration::from_secs(minutes * 60));
+    let unloaded = state.manager.unload_gated_idle().await;
+    Json(json!({"paused_secs": gate.paused_for().map(|d| d.as_secs()), "unloaded": unloaded})).into_response()
+}
+
+async fn gate_resume(State(state): State<AppState>) -> Response {
+    let Some(gate) = state.manager.gate() else {
+        return error(StatusCode::CONFLICT, "no_gate", "this machine has no load gate to resume");
+    };
+    gate.resume();
+    Json(json!({"paused_secs": null})).into_response()
 }
 
 async fn yield_now(State(state): State<AppState>) -> Json<serde_json::Value> {

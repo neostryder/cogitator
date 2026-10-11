@@ -18,5 +18,6 @@ pub mod notify;
 pub mod registration;
 pub mod resolver;
 pub mod stale;
+pub mod tray;
 pub mod ui;
 pub mod vram;

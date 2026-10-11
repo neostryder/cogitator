@@ -1195,6 +1195,38 @@ async fn a_running_game_closes_the_gate_to_everyone_and_unloads_the_idle_gated_e
 }
 
 #[tokio::test]
+async fn pausing_the_gate_by_hand_frees_the_gpu_until_it_is_resumed() {
+    let (h, _dial) = gated_node("gate-pause").await;
+    assert_eq!(served_by(&h.chat_as(&h.infer, "work").await), "heavy");
+    let post = |path: &'static str, key: String, body: Value| {
+        let (client, url) = (h.client.clone(), format!("{}{path}", h.base));
+        async move { client.post(url).bearer_auth(key).json(&body).send().await.unwrap() }
+    };
+    assert_eq!(post("/api/v1/gate/pause", h.infer.clone(), json!({"minutes": 30})).await.status(), 403, "pausing is for the owner");
+
+    let paused: Value = post("/api/v1/gate/pause", h.manage.clone(), json!({"minutes": 30})).await.json().await.unwrap();
+    assert!(paused["paused_secs"].as_u64().unwrap() > 1790);
+    assert_eq!(paused["unloaded"][0], "heavy", "the idle gated engine is freed at once");
+    assert_eq!(served_by(&h.chat_as(&h.infer, "work").await), "light", "even an interactive request goes to the next member");
+    let gate: Value = h.client.get(format!("{}/api/v1/gate", h.base)).bearer_auth(&h.manage).send().await.unwrap().json().await.unwrap();
+    assert_eq!(gate["open_for_interactive"], false);
+    assert!(gate["reasons"][0].as_str().unwrap().contains("paused by the owner"));
+    assert!(gate["paused_secs"].as_u64().is_some());
+
+    assert_eq!(post("/api/v1/gate/resume", h.manage.clone(), json!({})).await.status(), 200);
+    assert_eq!(served_by(&h.chat_as(&h.infer, "work").await), "heavy", "the gate is open again");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_machine_with_no_gate_has_nothing_to_pause() {
+    let h = start("no-gate-pause", vec![engine("a", 2000, 1, 600)]).await;
+    let r = h.client.post(format!("{}/api/v1/gate/pause", h.base)).bearer_auth(&h.manage).json(&json!({})).send().await.unwrap();
+    assert_eq!(r.status(), 409);
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn when_nothing_else_can_serve_a_closed_gate_answers_503_with_the_reason() {
     let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 1, ..Default::default() }));
     let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), notify: false };

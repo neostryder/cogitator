@@ -4,6 +4,9 @@
 //! the person has been away for `idle_secs`; everyone waits while a game runs and while loading would leave less
 //! than `vram_headroom_mb` of video memory free. A request the gate refuses falls to the next member of its
 //! role chain, so work moves to another machine instead of queueing here.
+//!
+//! The owner can also pause the gate by hand (from the tray or the API): until the pause ends it behaves as if a game were
+//! running, so nothing gated loads and idle gated engines unload, with no game to name.
 
 use cogitator_core::config::GateConfig;
 use cogitator_core::keys::Class;
@@ -41,6 +44,9 @@ pub struct GateStatus {
     /// Seconds until the gate opens for background work if only the person's presence is holding it shut.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opens_in_secs: Option<u64>,
+    /// Seconds left on a pause the owner set by hand; absent when the gate is not paused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_secs: Option<u64>,
     pub sample: Sample,
 }
 
@@ -48,6 +54,7 @@ pub struct Gate {
     cfg: GateConfig,
     sensors: Box<dyn Sensors>,
     last: Mutex<Option<(Instant, Sample)>>,
+    paused_until: Mutex<Option<Instant>>,
 }
 
 impl Gate {
@@ -56,11 +63,30 @@ impl Gate {
     }
 
     pub fn with_sensors(cfg: GateConfig, sensors: Box<dyn Sensors>) -> Self {
-        Self { cfg, sensors, last: Mutex::new(None) }
+        Self { cfg, sensors, last: Mutex::new(None), paused_until: Mutex::new(None) }
     }
 
     pub fn config(&self) -> &GateConfig {
         &self.cfg
+    }
+
+    /// Keeps every gated engine out for `span`, replacing any pause already running.
+    pub fn pause(&self, span: Duration) {
+        *self.paused_until.lock().unwrap() = Some(Instant::now() + span);
+    }
+
+    pub fn resume(&self) {
+        *self.paused_until.lock().unwrap() = None;
+    }
+
+    /// How long the owner's pause has left, if one is running.
+    pub fn paused_for(&self) -> Option<Duration> {
+        let mut until = self.paused_until.lock().unwrap();
+        let left = until.map(|t| t.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero());
+        if left.is_none() {
+            *until = None;
+        }
+        left
     }
 
     pub fn sample(&self) -> Sample {
@@ -80,6 +106,9 @@ impl Gate {
     /// person is present, so a steady trickle of background work cannot keep it loaded.
     pub fn check(&self, class: Class, need_mb: u64, loaded: bool) -> Result<(), String> {
         let s = self.sample();
+        if let Some(left) = self.paused_for() {
+            return Err(format!("paused by the owner for {} more min", left.as_secs().div_ceil(60)));
+        }
         if let Some(game) = s.games.first() {
             return Err(format!("{game} is running"));
         }
@@ -98,6 +127,9 @@ impl Gate {
     /// True while something other than the person's presence keeps every caller out: a game, or too little free video
     /// memory to hold even the smallest load. The watcher unloads idle gated engines while this holds.
     pub fn forces_unload(&self) -> Option<String> {
+        if let Some(left) = self.paused_for() {
+            return Some(format!("paused by the owner for {} more min", left.as_secs().div_ceil(60)));
+        }
         let s = self.sample();
         if let Some(game) = s.games.first() {
             return Some(format!("{game} is running"));
@@ -124,6 +156,7 @@ impl Gate {
             open_for_interactive: interactive.is_ok(),
             reasons,
             opens_in_secs: presence_only.then(|| self.cfg.idle_secs.saturating_sub(s.idle_secs)),
+            paused_secs: self.paused_for().map(|d| d.as_secs()),
             sample: s,
         }
     }
@@ -335,6 +368,26 @@ mod tests {
     fn a_quiet_machine_with_room_lets_everyone_load() {
         let (g, _) = gate(quiet());
         assert!(g.check(Class::Low, 7000, false).is_ok());
+        assert!(g.check(Class::Normal, 7000, false).is_ok());
+    }
+
+    #[test]
+    fn a_pause_closes_the_gate_to_everyone_and_unloads_until_it_ends() {
+        let (g, _) = gate(quiet());
+        assert!(g.paused_for().is_none() && g.forces_unload().is_none());
+        g.pause(Duration::from_secs(3600));
+        let left = g.paused_for().unwrap();
+        assert!(left > Duration::from_secs(3590) && left <= Duration::from_secs(3600));
+        assert!(g.check(Class::Normal, 0, true).unwrap_err().contains("paused"));
+        assert!(g.check(Class::Low, 0, false).is_err());
+        assert!(g.forces_unload().unwrap().contains("60 more min"));
+        let status = g.status();
+        assert!(!status.open_for_interactive && status.paused_secs.is_some());
+        g.resume();
+        assert!(g.check(Class::Normal, 7000, false).is_ok() && g.status().paused_secs.is_none());
+        g.pause(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(g.paused_for().is_none(), "a pause that ran out is gone");
         assert!(g.check(Class::Normal, 7000, false).is_ok());
     }
 

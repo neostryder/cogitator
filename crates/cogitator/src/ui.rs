@@ -15,6 +15,13 @@ const CABINET_JS: &str = include_str!("../ui/cabinet.js");
 const VIEWS_JS: &str = include_str!("../ui/views.js");
 const MANIFEST: &str = include_str!("../ui/manifest.webmanifest");
 const SERVICE_WORKER: &str = include_str!("../ui/sw.js");
+const APP_ICONS: [(&str, &[u8]); 5] = [
+    ("icon-192.png", include_bytes!("../ui/icons/icon-192.png")),
+    ("icon-512.png", include_bytes!("../ui/icons/icon-512.png")),
+    ("icon-maskable-512.png", include_bytes!("../ui/icons/icon-maskable-512.png")),
+    ("apple-touch-icon.png", include_bytes!("../ui/icons/apple-touch-icon.png")),
+    ("app.ico", include_bytes!("../ui/icons/app.ico")),
+];
 const FONTS_CSS: &str = include_str!("../ui/fonts/fonts.css");
 const FONT_FILES: [(&str, &[u8]); 4] = [
     ("fonts/ibm-plex-mono-400.woff2", include_bytes!("../ui/fonts/ibm-plex-mono-400.woff2")),
@@ -60,10 +67,6 @@ fn cache() -> &'static Mutex<HashMap<String, Arc<Asset>>> {
 const REVALIDATE: &str = "no-cache";
 const DAY: &str = "public, max-age=86400";
 
-fn png_asset(look: &Look, size: u32) -> Option<Asset> {
-    icon::png(look, size).map(|b| make(b, "image/png", DAY))
-}
-
 /// Build one asset by name. `query` only matters for the drawn icon.
 fn build(name: &str, query: &HashMap<String, String>) -> Option<Asset> {
     let text = |s: &str, mime| make(s.as_bytes().to_vec(), mime, REVALIDATE);
@@ -93,10 +96,11 @@ fn build(name: &str, query: &HashMap<String, String>) -> Option<Asset> {
             let open = query.get("open").map(|v| v != "0").unwrap_or(true);
             Some(make(icon::svg(&Look { form, open, ledger, dot }).into_bytes(), "image/svg+xml", "public, max-age=300"))
         }
-        "icon-192.png" => png_asset(&Look::app(), 192),
-        "icon-512.png" => png_asset(&Look::app(), 512),
-        "icon-maskable-512.png" => png_asset(&Look::maskable(), 512),
-        "apple-touch-icon.png" => png_asset(&Look::maskable(), 180),
+        "icon-192.png" | "icon-512.png" | "icon-maskable-512.png" | "apple-touch-icon.png" | "app.ico" => {
+            let (_, bytes) = APP_ICONS.iter().find(|(n, _)| *n == name)?;
+            let mime = if name.ends_with(".ico") { "image/x-icon" } else { "image/png" };
+            Some(make(bytes.to_vec(), mime, DAY))
+        }
         "favicon.ico" => icon::ico(&Look::tray(true, 0.0, Dot::None), &[16, 32, 48]).map(|b| make(b, "image/x-icon", DAY)),
         other => FONT_FILES.iter().find(|(n, _)| *n == other).map(|(_, bytes)| make(bytes.to_vec(), "font/woff2", "public, max-age=31536000, immutable")),
     }

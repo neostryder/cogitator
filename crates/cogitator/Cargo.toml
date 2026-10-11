@@ -10,6 +10,10 @@ publish.workspace = true
 name = "cogitator-asr"
 path = "src/bin/asr_engine.rs"
 
+[[bin]]
+name = "cogitator-tray"
+path = "src/bin/tray.rs"
+
 [dependencies]
 anyhow = "1.0.104"
 audioadapter-buffers = "5.2.0"
@@ -22,9 +26,11 @@ futures-util = "0.3.34"
 getrandom = "0.4.3"
 base64 = "0.23.1"
 hex = "0.4.3"
+keyring = "4.2.0"
 libloading = "0.9.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "multipart"] }
 resvg = "0.48.1"
+rpassword = "7.5.4"
 rubato = "5.0.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
@@ -45,4 +51,4 @@ tempfile = "3.27.0"
 [target."cfg(windows)".dependencies]
 tauri-winrt-notification = "0.8.1"
 tray-icon = "0.26.1"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }

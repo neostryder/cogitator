@@ -1,12 +1,15 @@
-//! The tray icon: the cabinet's state at a glance, for the person at the machine.
+//! The tray icon: the fleet's state at a glance, for the person at the machine.
 //!
 //! The mark is the Patient Eye. The eye is shut while nothing is being served and open while a request is in flight, the ring
-//! around it shows how much of the memory budget is in use, and a dot appears only when something needs the owner (amber) or has
-//! failed (red). The tooltip and the menu carry the same few lines. Left click opens the cabinet; the menu can pause the GPU
-//! loads for a while or free the GPU now.
+//! around it shows how much of the connected machine's memory budget is in use, and a dot appears only when something needs the
+//! owner (amber) or has failed (red). The tooltip and the menu carry the same few lines. Left click opens the cabinet; the menu can
+//! pause the GPU loads for a while or free the GPU now.
 //!
-//! What to show is worked out by `summarize`, which is plain data in and out and runs everywhere. Only the Windows notification
-//! area is wired up so far; the macOS menu bar follows.
+//! The tray is its own program, `cogitator-tray`, which connects to a gateway the way any other client does (see `tray_link`) and
+//! reads the same live stream the cabinet reads. What to show is worked out here, by `Inputs::from_doc` and `summarize`, which are
+//! plain data in and out and run everywhere.
+
+use serde_json::Value;
 
 use crate::icon::{Dot, Look};
 
@@ -27,6 +30,56 @@ pub struct Inputs {
     pub paused_secs: Option<u64>,
     /// Whether this machine has a load gate, which decides whether the pause items are offered.
     pub has_gate: bool,
+    /// Set when the tray cannot read the gateway: the one line that says why. Everything else is then unknown and is not shown.
+    pub offline: Option<String>,
+}
+
+impl Inputs {
+    /// A tray that has no connection to show: one line saying why, a shut eye and a red dot.
+    pub fn offline(why: impl Into<String>) -> Self {
+        Inputs { offline: Some(why.into()), ..Inputs::default() }
+    }
+
+    /// Reads one frame of `/api/v1/stream` (and, when it is known, the gate's answer from `/api/v1/gate`). The connected machine
+    /// drives the ring and the pause items; a peer adds to what is being served and is named when it stops answering.
+    pub fn from_doc(doc: &Value, gate: Option<&Value>) -> Inputs {
+        let ledger = &doc["hosts"]["self"]["ledger"];
+        let models = |ledger: &Value, keep: &dyn Fn(&str) -> bool| -> Vec<String> {
+            ledger["models"]
+                .as_array()
+                .map(|all| all.iter().filter(|m| m["state"].as_str().is_some_and(keep)).filter_map(|m| m["id"].as_str().map(String::from)).collect())
+                .unwrap_or_default()
+        };
+        let mut serving = models(ledger, &|s| s == "busy");
+        let loaded = models(ledger, &|s| s == "busy" || s == "ready");
+        let down_services = ledger["models"]
+            .as_array()
+            .map(|all| all.iter().filter(|m| m["resident"] == true && m["state"] == "installed").filter_map(|m| m["id"].as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let mut down_peers = Vec::new();
+        for peer in doc["hosts"]["peers"].as_array().into_iter().flatten() {
+            let name = peer["name"].as_str().unwrap_or("a peer");
+            if peer["up"] == false {
+                down_peers.push(name.to_string());
+            } else {
+                serving.extend(models(&peer["ledger"], &|s| s == "busy").into_iter().map(|m| format!("{m} on {name}")));
+            }
+        }
+        let pending_installs = doc["installs"]["requests"].as_array().map_or(0, |all| all.iter().filter(|r| r["status"] == "pending").count());
+        let gate = gate.filter(|g| g["enabled"] == true);
+        Inputs {
+            budget_mb: ledger["budget_mb"].as_u64().unwrap_or(0),
+            used_mb: ledger["used_mb"].as_u64().unwrap_or(0),
+            serving,
+            loaded,
+            down_services,
+            down_peers,
+            pending_installs,
+            paused_secs: gate.and_then(|g| g["paused_secs"].as_u64()),
+            has_gate: gate.is_some(),
+            offline: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +111,11 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 const TOOLTIP_MAX: usize = 127;
 
 pub fn summarize(i: &Inputs) -> Summary {
+    if let Some(why) = &i.offline {
+        let tooltip = format!("Cogitator: {why}");
+        let tooltip = if tooltip.chars().count() > TOOLTIP_MAX { tooltip.chars().take(TOOLTIP_MAX - 3).collect::<String>() + "..." } else { tooltip };
+        return Summary { look: Look::tray(false, 0.0, Dot::Red), tooltip, lines: vec![why.clone()] };
+    }
     let mut lines = Vec::new();
     lines.push(if !i.serving.is_empty() {
         format!("Serving {}", names(&i.serving))
@@ -96,150 +154,6 @@ pub fn summarize(i: &Inputs) -> Summary {
         tooltip = tooltip.chars().take(TOOLTIP_MAX - 3).collect::<String>() + "...";
     }
     Summary { look: Look::tray(!i.serving.is_empty(), ledger, dot), tooltip, lines }
-}
-
-#[cfg(windows)]
-pub use win::spawn;
-
-/// No tray on this platform yet.
-#[cfg(not(windows))]
-pub fn spawn(_state: crate::gateway::AppState, _rt: tokio::runtime::Handle, _url: String) {}
-
-#[cfg(windows)]
-mod win {
-    use super::{Summary, summarize};
-    use crate::gateway::AppState;
-    use std::time::Duration;
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG, SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_TIMER};
-
-    /// Starts the tray on its own thread, which owns the icon and runs the message loop the notification area needs.
-    pub fn spawn(state: AppState, rt: tokio::runtime::Handle, url: String) {
-        let started = std::thread::Builder::new().name("tray".into()).spawn(move || {
-            if let Err(e) = run(&state, &rt, &url) {
-                tracing::warn!(error = %e, "the tray icon could not start");
-            }
-        });
-        if let Err(e) = started {
-            tracing::warn!(error = %e, "the tray thread could not start");
-        }
-    }
-
-    fn icon_for(summary: &Summary) -> Result<Icon, String> {
-        let rgba = crate::icon::rgba(&summary.look, 64).ok_or("the icon did not render")?;
-        Icon::from_rgba(rgba, 64, 64).map_err(|e| e.to_string())
-    }
-
-    fn menu_for(summary: &Summary, has_gate: bool, paused: bool) -> Result<Menu, String> {
-        let menu = Menu::new();
-        let add = |item: &dyn tray_icon::menu::IsMenuItem| menu.append(item).map_err(|e| e.to_string());
-        for line in &summary.lines {
-            add(&MenuItem::new(line, false, None))?;
-        }
-        add(&PredefinedMenuItem::separator())?;
-        add(&MenuItem::with_id("open", "Open the cabinet", true, None))?;
-        if has_gate {
-            if paused {
-                add(&MenuItem::with_id("resume", "Resume GPU loads", true, None))?;
-            } else {
-                add(&MenuItem::with_id("pause1", "Pause GPU loads for 1 hour", true, None))?;
-                add(&MenuItem::with_id("pause4", "Pause GPU loads for 4 hours", true, None))?;
-            }
-        }
-        add(&MenuItem::with_id("free", "Free the GPU now", true, None))?;
-        Ok(menu)
-    }
-
-    fn open(url: &str) {
-        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-        let (verb, target) = (wide("open"), wide(url));
-        // SAFETY: both strings are NUL-terminated and outlive the call; the other arguments are documented as optional.
-        unsafe {
-            ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
-        }
-    }
-
-    fn act(id: &str, state: &AppState, rt: &tokio::runtime::Handle, url: &str) {
-        let pause = |minutes: u64| {
-            if let Some(gate) = state.manager.gate() {
-                gate.pause(Duration::from_secs(minutes * 60));
-                let manager = state.manager.clone();
-                rt.spawn(async move {
-                    manager.unload_gated_idle().await;
-                });
-            }
-        };
-        match id {
-            "open" => open(url),
-            "pause1" => pause(60),
-            "pause4" => pause(240),
-            "resume" => {
-                if let Some(gate) = state.manager.gate() {
-                    gate.resume();
-                }
-            }
-            "free" => {
-                let manager = state.manager.clone();
-                rt.spawn(async move {
-                    manager.yield_all().await;
-                });
-            }
-            _ => {}
-        }
-    }
-
-    fn run(state: &AppState, rt: &tokio::runtime::Handle, url: &str) -> Result<(), String> {
-        let inputs = state.tray_inputs();
-        let mut summary = summarize(&inputs);
-        let tray = TrayIconBuilder::new()
-            .with_icon(icon_for(&summary)?)
-            .with_tooltip(&summary.tooltip)
-            .with_menu(Box::new(menu_for(&summary, inputs.has_gate, inputs.paused_secs.is_some())?))
-            .with_menu_on_left_click(false)
-            .build()
-            .map_err(|e| e.to_string())?;
-        tracing::info!("the tray icon is up");
-
-        // A thread timer wakes the loop each second to refresh the icon; menu and click events arrive as messages in between.
-        // SAFETY: a null window handle makes this a thread timer, which posts WM_TIMER to this thread's queue.
-        unsafe { SetTimer(std::ptr::null_mut(), 1, 1000, None) };
-        // SAFETY: MSG is plain data for which all-zero is a valid empty value.
-        let mut msg: MSG = unsafe { std::mem::zeroed() };
-        // SAFETY: standard message loop on the thread that created the tray icon.
-        while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
-            unsafe {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            while let Ok(event) = MenuEvent::receiver().try_recv() {
-                act(event.id.as_ref(), state, rt, url);
-            }
-            while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                    open(url);
-                }
-            }
-            if msg.message == WM_TIMER {
-                let inputs = state.tray_inputs();
-                let next = summarize(&inputs);
-                if next != summary {
-                    if next.look != summary.look
-                        && let Ok(icon) = icon_for(&next)
-                    {
-                        let _ = tray.set_icon(Some(icon));
-                    }
-                    let _ = tray.set_tooltip(Some(&next.tooltip));
-                    if let Ok(menu) = menu_for(&next, inputs.has_gate, inputs.paused_secs.is_some()) {
-                        tray.set_menu(Some(Box::new(menu)));
-                    }
-                    summary = next;
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -304,6 +218,56 @@ mod tests {
         let s = summarize(&many);
         assert!(s.tooltip.chars().count() <= TOOLTIP_MAX && s.tooltip.ends_with("..."));
         assert!(s.lines.len() > 12, "the menu still lists every line");
+    }
+
+    fn frame() -> Value {
+        serde_json::json!({
+            "hosts": {
+                "self": {"ledger": {"budget_mb": 11000, "used_mb": 7600, "models": [
+                    {"id": "gemma-12b", "state": "busy", "resident": false},
+                    {"id": "nomic-embed", "state": "ready", "resident": false},
+                    {"id": "laya-lora", "state": "installed", "resident": true},
+                    {"id": "other", "state": "installed", "resident": false}
+                ]}},
+                "peers": [
+                    {"name": "bilbo", "up": true, "ledger": {"models": [{"id": "qwen-9b", "state": "busy"}]}},
+                    {"name": "gamemaster", "up": false, "ledger": null}
+                ]
+            },
+            "installs": {"requests": [{"status": "pending"}, {"status": "done"}, {"status": "pending"}]},
+        })
+    }
+
+    #[test]
+    fn a_stream_frame_becomes_fleet_wide_inputs() {
+        let i = Inputs::from_doc(&frame(), Some(&serde_json::json!({"enabled": true, "paused_secs": 1800})));
+        assert_eq!((i.budget_mb, i.used_mb), (11000, 7600));
+        assert_eq!(i.serving, vec!["gemma-12b".to_string(), "qwen-9b on bilbo".to_string()]);
+        assert_eq!(i.loaded, vec!["gemma-12b".to_string(), "nomic-embed".to_string()]);
+        assert_eq!(i.down_services, vec!["laya-lora".to_string()], "only an always-on service that is not running counts");
+        assert_eq!(i.down_peers, vec!["gamemaster".to_string()]);
+        assert_eq!(i.pending_installs, 2);
+        assert_eq!((i.has_gate, i.paused_secs), (true, Some(1800)));
+        let s = summarize(&i);
+        assert_eq!(s.look.dot, Dot::Red);
+        assert!(s.look.open);
+    }
+
+    #[test]
+    fn a_machine_without_a_gate_offers_no_pause() {
+        let none = Inputs::from_doc(&frame(), Some(&serde_json::json!({"enabled": false})));
+        assert!(!none.has_gate && none.paused_secs.is_none());
+        assert!(!Inputs::from_doc(&frame(), None).has_gate, "before the gate has answered, no pause is offered");
+        let empty = Inputs::from_doc(&serde_json::json!({}), None);
+        assert_eq!((empty.budget_mb, empty.serving.len(), empty.pending_installs), (0, 0, 0));
+    }
+
+    #[test]
+    fn an_offline_tray_says_why_and_shows_a_red_dot_on_a_shut_eye() {
+        let s = summarize(&Inputs::offline("Cloudflare Access turned down the service token"));
+        assert_eq!(s.lines, vec!["Cloudflare Access turned down the service token".to_string()]);
+        assert!(!s.look.open && s.look.dot == Dot::Red && s.look.ledger == 0.0);
+        assert_eq!(s.tooltip, "Cogitator: Cloudflare Access turned down the service token");
     }
 
     #[test]

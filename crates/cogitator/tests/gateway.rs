@@ -1219,6 +1219,48 @@ async fn pausing_the_gate_by_hand_frees_the_gpu_until_it_is_resumed() {
 }
 
 #[tokio::test]
+async fn the_tray_reads_the_fleet_and_pauses_the_gate_through_the_api_like_any_client() {
+    use cogitator::tray_link::{Action, Config, Fault, Link, Shared};
+    let (h, _dial) = gated_node("tray-link").await;
+    let config = Config { urls: vec!["http://127.0.0.1:1".to_string(), h.base.clone()], access_id: String::new() };
+    let link = std::sync::Arc::new(Link::new(config.clone(), h.manage.clone(), None));
+
+    // The first address is dead; the second answers, and the picture carries the gateway's own ledger.
+    let (url, inputs) = link.probe().await.unwrap();
+    assert_eq!(url, h.base);
+    assert!(inputs.has_gate && inputs.paused_secs.is_none() && inputs.budget_mb > 0);
+
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Shared::default()));
+    let watch = tokio::spawn(link.clone().watch(shared.clone()));
+    let paused = |want: bool| {
+        let shared = shared.clone();
+        async move {
+            for _ in 0..60 {
+                if shared.lock().unwrap().inputs.paused_secs.is_some() == want && shared.lock().unwrap().inputs.offline.is_none() {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            false
+        }
+    };
+    assert!(paused(false).await, "the watcher connects");
+    link.act(&h.base, Action::PauseGate(30)).await.unwrap();
+    assert!(paused(true).await, "the pause shows up in the picture within a few seconds");
+    link.act(&h.base, Action::ResumeGate).await.unwrap();
+    assert!(paused(false).await);
+    link.act(&h.base, Action::FreeGpu).await.unwrap();
+    watch.abort();
+
+    // A key the gateway refuses is named as the key, and a gateway that is not there as unreachable.
+    let wrong = Link::new(Config { urls: vec![h.base.clone()], access_id: String::new() }, "not-a-key".to_string(), None);
+    assert_eq!(wrong.probe().await.unwrap_err(), Fault::Key);
+    let nowhere = Link::new(Config { urls: vec!["http://127.0.0.1:1".to_string()], access_id: String::new() }, h.manage.clone(), None);
+    assert!(matches!(nowhere.probe().await.unwrap_err(), Fault::Unreachable(_)));
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn a_machine_with_no_gate_has_nothing_to_pause() {
     let h = start("no-gate-pause", vec![engine("a", 2000, 1, 600)]).await;
     let r = h.client.post(format!("{}/api/v1/gate/pause", h.base)).bearer_auth(&h.manage).json(&json!({})).send().await.unwrap();

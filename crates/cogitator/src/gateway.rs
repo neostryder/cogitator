@@ -57,23 +57,6 @@ impl AppState {
         self
     }
 
-    /// What the tray shows, gathered from the live gateway.
-    pub fn tray_inputs(&self) -> crate::tray::Inputs {
-        let ledger = self.manager.view();
-        let ids = |keep: &dyn Fn(&crate::manager::ModelState) -> bool| ledger.models.iter().filter(|m| keep(m)).map(|m| m.id.clone()).collect::<Vec<_>>();
-        crate::tray::Inputs {
-            budget_mb: ledger.budget_mb,
-            used_mb: ledger.used_mb,
-            serving: ids(&|m| m.state == "busy"),
-            loaded: ids(&|m| m.state == "busy" || m.state == "ready"),
-            down_services: ids(&|m| m.resident && m.state == "installed"),
-            down_peers: self.fleet.peer_view().iter().filter(|p| p["up"] == false).filter_map(|p| p["name"].as_str().map(String::from)).collect(),
-            pending_installs: self.installs.list().iter().filter(|r| r.status == crate::installs::Status::Pending).count(),
-            paused_secs: self.manager.gate().and_then(|g| g.paused_for()).map(|d| d.as_secs()),
-            has_gate: self.manager.gate().is_some(),
-        }
-    }
-
     /// Replaces the install queue, for a host that downloads from somewhere other than Hugging Face.
     pub fn with_installs(mut self, installs: InstallQueue) -> Self {
         self.installs = installs;

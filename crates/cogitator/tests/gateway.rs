@@ -1064,3 +1064,22 @@ async fn a_settings_file_reaches_the_engine_and_the_env_table_wins_over_it() {
     }
     h.finish().await;
 }
+
+#[tokio::test]
+async fn a_peer_lists_only_its_own_models_so_names_never_nest() {
+    let far = node("fleet-nest-far", "far", vec![engine("beta", 2000, 1, 600)], vec![], vec![]).await;
+    let mid = node("fleet-nest-mid", "mid", vec![engine("gamma", 2000, 1, 600)], vec![], vec![peer_of("far", &far)]).await;
+    wait_for_peer_models(&mid, "beta@far").await;
+    // `near` starts after `mid` has heard from `far`, so its first poll would see `beta@far@mid` if `mid` passed it on.
+    let near = node("fleet-nest-near", "near", vec![], vec![], vec![peer_of("mid", &mid)]).await;
+    wait_for_peer_models(&near, "gamma@mid").await;
+    let v: Value = near.client.get(format!("{}/v1/models", near.base)).bearer_auth(&near.infer).send().await.unwrap().json().await.unwrap();
+    let ids: Vec<&str> = v["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
+    assert!(ids.iter().all(|id| id.matches('@').count() <= 1), "nested names: {ids:?}");
+    // A person asking `mid` directly still sees what `mid` knows about `far`.
+    let direct: Value = mid.client.get(format!("{}/v1/models", mid.base)).bearer_auth(&mid.infer).send().await.unwrap().json().await.unwrap();
+    assert!(direct["data"].as_array().unwrap().iter().any(|m| m["id"] == "beta@far"));
+    near.finish().await;
+    mid.finish().await;
+    far.finish().await;
+}

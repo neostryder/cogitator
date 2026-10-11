@@ -119,7 +119,7 @@ impl Fleet {
     }
 
     fn get(&self, peer: &Peer, path: &str) -> reqwest::RequestBuilder {
-        let mut req = self.http.get(format!("{}{path}", peer.url)).timeout(POLL_TIMEOUT);
+        let mut req = self.http.get(format!("{}{path}", peer.url)).header(VIA_HEADER, &self.name).timeout(POLL_TIMEOUT);
         if let Some(k) = &peer.key {
             req = req.bearer_auth(k);
         }
@@ -129,7 +129,9 @@ impl Fleet {
     pub async fn poll(&self, peer: &Peer) {
         let result = match self.get(peer, "/v1/models").send().await {
             Ok(r) if r.status().is_success() => match r.json::<Value>().await {
-                Ok(v) => Ok(v["data"].as_array().cloned().unwrap_or_default()),
+                // A peer on an older build also lists the models it heard about from others; those carry an `@` and
+                // are not this peer's own, so they are dropped rather than nested a level deeper.
+                Ok(v) => Ok(v["data"].as_array().cloned().unwrap_or_default().into_iter().filter(|m| !m["id"].as_str().is_some_and(|id| id.contains('@'))).collect()),
                 Err(e) => Err(format!("unreadable answer: {e}")),
             },
             Ok(r) if r.status() == 401 || r.status() == 403 => Err("the peer rejected this host's key".to_string()),
@@ -233,7 +235,7 @@ impl Fleet {
 }
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(3)).build().expect("http client")
+    reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(1)).build().expect("http client")
 }
 
 /// A peer's answer that means "not here, try the next link" rather than the real result.

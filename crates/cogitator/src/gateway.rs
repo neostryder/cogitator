@@ -263,7 +263,7 @@ async fn health() -> Json<serde_json::Value> {
     Json(json!({"status": "ok"}))
 }
 
-async fn list_models(State(state): State<AppState>) -> Json<serde_json::Value> {
+async fn list_models(State(state): State<AppState>, headers: axum::http::HeaderMap) -> Json<serde_json::Value> {
     let view = state.manager.view();
     let mut data: Vec<_> = view
         .models
@@ -273,7 +273,12 @@ async fn list_models(State(state): State<AppState>) -> Json<serde_json::Value> {
     for (name, chain) in state.manager.role_names() {
         data.push(json!({"id": name, "object": "model", "owned_by": "cogitator", "role": true, "chain": chain}));
     }
-    data.extend(state.fleet.peer_models());
+    // A peer polling this list wants only what this machine serves itself. Handing back the models this machine
+    // heard about from other peers would nest their names (`a@b@c@b`) and, between two machines that peer each
+    // other, grow the list on every poll.
+    if !headers.contains_key(fleet::VIA_HEADER) {
+        data.extend(state.fleet.peer_models());
+    }
     Json(json!({"object": "list", "data": data}))
 }
 

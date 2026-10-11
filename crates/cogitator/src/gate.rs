@@ -129,6 +129,16 @@ impl Gate {
     }
 }
 
+/// Free and total video memory of the first GPU in MB, whether or not a gate is configured.
+pub fn device_memory_mb() -> Option<(u64, u64)> {
+    system::vram()
+}
+
+/// Every running process as (pid, parent pid, executable name); empty where it cannot be read.
+pub fn process_table() -> Vec<(u32, u32, String)> {
+    system::process_table()
+}
+
 #[cfg(windows)]
 mod system {
     use super::Sample;
@@ -191,10 +201,8 @@ mod system {
         u64::from(now.wrapping_sub(info.time)) / 1000
     }
 
-    fn running(games: &[String]) -> Vec<String> {
-        if games.is_empty() {
-            return Vec::new();
-        }
+    /// Every running process as (pid, parent pid, executable name).
+    pub fn process_table() -> Vec<(u32, u32, String)> {
         // SAFETY: the snapshot handle is checked, used only by the Process32 calls, and closed before returning.
         unsafe {
             let snap = CreateToolhelp32Snapshot(SNAPSHOT_PROCESSES, 0);
@@ -203,21 +211,31 @@ mod system {
             }
             let mut entry: ProcessEntry = std::mem::zeroed();
             entry.size = std::mem::size_of::<ProcessEntry>() as u32;
-            let mut found: Vec<String> = Vec::new();
+            let mut found = Vec::new();
             let mut more = Process32FirstW(snap, &mut entry) != 0;
             while more {
                 let len = entry.exe.iter().position(|c| *c == 0).unwrap_or(entry.exe.len());
-                let name = String::from_utf16_lossy(&entry.exe[..len]);
-                if let Some(g) = games.iter().find(|g| g.eq_ignore_ascii_case(&name))
-                    && !found.contains(g)
-                {
-                    found.push(g.clone());
-                }
+                found.push((entry.pid, entry.parent, String::from_utf16_lossy(&entry.exe[..len])));
                 more = Process32NextW(snap, &mut entry) != 0;
             }
             CloseHandle(snap);
             found
         }
+    }
+
+    fn running(games: &[String]) -> Vec<String> {
+        if games.is_empty() {
+            return Vec::new();
+        }
+        let mut found: Vec<String> = Vec::new();
+        for (_, _, name) in process_table() {
+            if let Some(g) = games.iter().find(|g| g.eq_ignore_ascii_case(&name))
+                && !found.contains(g)
+            {
+                found.push(g.clone());
+            }
+        }
+        found
     }
 
     struct Nvml {
@@ -250,7 +268,7 @@ mod system {
         .as_ref()
     }
 
-    fn vram() -> Option<(u64, u64)> {
+    pub fn vram() -> Option<(u64, u64)> {
         let n = nvml()?;
         let mut m = NvmlMemory::default();
         // SAFETY: `device` came from NVML and `m` is a valid NVML memory struct.
@@ -271,6 +289,14 @@ mod system {
 #[cfg(not(windows))]
 mod system {
     use super::Sample;
+
+    pub fn process_table() -> Vec<(u32, u32, String)> {
+        Vec::new()
+    }
+
+    pub fn vram() -> Option<(u64, u64)> {
+        None
+    }
 
     /// Only the Windows desktop is gated; elsewhere the gate is always open.
     pub struct Sensors;

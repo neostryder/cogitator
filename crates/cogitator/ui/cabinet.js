@@ -198,7 +198,7 @@ export function pendingInstalls() { return store.installs.filter((r) => r.status
 export function hostList() {
   const h0 = store.hosts;
   if (!h0) return [];
-  const me = { name: h0.self.name, self: true, up: true, ledger: h0.self.ledger, roles: h0.self.roles || [] };
+  const me = { name: h0.self.name, self: true, up: true, ledger: h0.self.ledger, vram: h0.self.vram, roles: h0.self.roles || [] };
   const peers = (h0.peers || []).map((p) => ({ name: p.name, self: false, up: p.up, url: p.url, error: p.error, ledger: p.ledger, models: p.models || [] }));
   return [me, ...peers];
 }

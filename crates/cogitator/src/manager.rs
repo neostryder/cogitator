@@ -319,6 +319,22 @@ impl Manager {
             .collect()
     }
 
+    /// The engines Cogitator has running: id, process id, the MB the ledger holds for it, and whether it is an elastic guest.
+    pub fn engine_procs(&self) -> Vec<crate::vram::EngineProc> {
+        let ledger = self.ledger.lock().unwrap();
+        let engines = self.engines.read().unwrap();
+        let mut out: Vec<crate::vram::EngineProc> = engines
+            .iter()
+            .filter_map(|(id, engine)| {
+                let pid = engine.child.lock().unwrap().as_ref().and_then(|c| c.id())?;
+                let ledger_mb = ledger.entries().iter().find(|e| &e.id == id).map_or(0, |e| e.mb);
+                Some(crate::vram::EngineProc { id: id.clone(), pid, ledger_mb, elastic: engine.cfg.elastic })
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
     /// Unloads every gated engine that has nothing in flight. Returns the ids.
     pub async fn unload_gated_idle(self: &Arc<Self>) -> Vec<String> {
         let mut freed = Vec::new();

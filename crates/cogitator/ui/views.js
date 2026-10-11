@@ -80,6 +80,34 @@ function nextToUnload(ledger) {
   return idle.sort((a, b) => a.unloads_in_secs - b.unloads_in_secs)[0];
 }
 
+/** The GPU as the device reports it: each engine's real share, other programs, and the free space, with the drift the ledger does not know about. */
+function vramPanel(host) {
+  const v = host.vram;
+  const d = v?.device;
+  if (!d) return null;
+  const total = Math.max(d.total_mb, 1);
+  const index = new Map((host.ledger?.models || []).map((m, i) => [m.id, i]));
+  const parts = [];
+  for (const e of v.engines) if (e.real_mb) parts.push({ name: e.id, mb: e.real_mb, color: color(index.get(e.id) ?? 0), note: e.drift_mb != null && e.ledger_mb ? `ledger ${mb(e.ledger_mb)}` : '' });
+  v.others.forEach((o, i) => parts.push({ name: o.count > 1 ? `${o.name} x${o.count}` : o.name, mb: o.mb, color: `color-mix(in srgb, var(--muted) ${72 - i * 8}%, transparent)`, outside: true, desktop: o.desktop }));
+  const listed = parts.reduce((n, p) => n + p.mb, 0);
+  const rest = Math.max(d.used_mb - listed, 0);
+  const fig = (label, value) => h('div', { class: 'fig' }, h('span', { class: 'label' }, label), h('b', null, value));
+  const bar = h('div', { class: 'segbar', role: 'img', 'aria-label': `${mb(d.used_mb)} of ${mb(d.total_mb)} in use on the GPU` },
+    parts.map((p) => h('i', { style: `width:${(p.mb / total) * 100}%;background:${p.color}`, title: `${p.name}: ${mb(p.mb)}` })),
+    rest > 0 ? h('i', { style: `width:${(rest / total) * 100}%;background:color-mix(in srgb, var(--muted) 30%, transparent)`, title: `Desktop, driver and small programs: ${mb(rest)}` }) : null);
+  const rows = parts.map((p) => h('div', { class: 'item' }, h('span', { class: 'sw', style: `background:${p.color}` }), h('span', null, p.name), p.outside ? h('span', { class: 'chip quiet' }, p.desktop ? 'desktop' : 'not Cogitator') : null,
+    h('span', { class: 'v' }, p.note ? `${mb(p.mb)}  (${p.note})` : mb(p.mb))));
+  if (rest > 0) rows.push(h('div', { class: 'item' }, h('span', { class: 'sw', style: 'background:color-mix(in srgb, var(--muted) 30%, transparent)' }), h('span', null, 'Desktop, driver and small programs'), h('span', { class: 'v' }, mb(rest))));
+  return h('section', { class: 'plate' },
+    h('div', { class: 'plate-head' }, h('h2', null, 'Video memory'), h('span', { class: 'label' }, 'what the GPU reports')),
+    h('div', { class: 'stack', style: 'gap:14px' }, bar,
+      h('div', { class: 'legend' }, rows),
+      h('div', { class: 'figures' }, fig('Used', mb(d.used_mb)), fig('Free', mb(d.free_mb)), fig('Total', mb(d.total_mb))),
+      v.warnings.map((w) => h('div', { class: 'note warn' }, w)),
+      v.per_process ? null : h('div', { class: 'note' }, 'Per-process numbers cannot be read on this machine, so only the device totals are shown.')));
+}
+
 function upChip(host) {
   return host.up ? h('span', { class: 'chip ok' }, 'up') : h('span', { class: 'chip bad' }, 'down');
 }
@@ -137,6 +165,8 @@ class CabFleet extends View {
       body.push(h('div', { class: 'meter' }, segbar(x.ledger), figures(x.ledger)));
       const rows = loadedModels(x.ledger);
       body.push(rows.length ? h('p', { class: 'muted mono' }, rows.map((m) => m.id).join('  ')) : h('p', { class: 'muted' }, 'Nothing loaded.'));
+      const gpu = x.vram?.device;
+      if (gpu) body.push(h('p', { class: 'row muted' }, `GPU ${mb(gpu.used_mb)} of ${mb(gpu.total_mb)}`, x.vram.warnings.length ? h('span', { class: 'chip warn', title: x.vram.warnings.join(' ') }, `${x.vram.warnings.length} to look at`) : null));
     }
     return h('a', { class: 'plate link', href: '#/host/' + encodeURIComponent(x.name), style: 'color:inherit;display:block' },
       h('div', { class: 'plate-head' }, h('h2', null, x.name), h('span', { class: 'row' }, x.self ? h('span', { class: 'label' }, 'this machine') : null, upChip(x))),
@@ -164,6 +194,7 @@ class CabHost extends View {
         h('div', { class: 'plate-head' }, h('h2', null, 'Memory ledger'), h('span', { class: 'label' }, 'budget set by the arbiter')),
         h('div', { class: 'dialwrap' }, dial(l), h('div', { class: 'stack', style: 'gap:14px' }, segbar(l), legend(l), figures(l))),
         next ? h('div', { class: 'note' }, `Next to unload if nothing asks for it: `, h('b', null, next.id), ` in ${dur(next.unloads_in_secs)} (idle ${dur(next.idle_secs)} of a ${dur(next.idle_ttl_secs)} limit).`) : null));
+      if (host.self) parts.push(vramPanel(host));
       parts.push(this.engines(host, l));
       if (host.self) parts.push(this.ask(l));
     } else if (host.up) {

@@ -119,6 +119,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/hosts", get(hosts))
         .route("/api/v1/stream", get(stream))
         .route("/api/v1/gate", get(gate_view))
+        .route("/api/v1/vram", get(vram_view))
         .route("/api/v1/yield", post(yield_now))
         .route("/api/v1/unload", post(unload))
         .route("/api/v1/resolve", post(resolve_page))
@@ -295,12 +296,25 @@ async fn ledger(State(state): State<AppState>) -> Json<crate::manager::LedgerVie
     Json(state.manager.view())
 }
 
+/// Video memory as the GPU reports it beside what the ledger believes: the device, each engine's real share, other
+/// programs, and where the two disagree.
+fn vram_doc(state: &AppState) -> serde_json::Value {
+    let ledger = state.manager.view();
+    let view = crate::vram::analyse(&crate::vram::read(), &state.manager.engine_procs(), ledger.used_mb, ledger.budget_mb, std::process::id());
+    serde_json::to_value(view).unwrap_or_else(|_| json!({}))
+}
+
+async fn vram_view(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(vram_doc(&state))
+}
+
 /// This machine and every peer, for the fleet map: names, whether each is up, what it serves and its memory.
 async fn hosts(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({
         "self": {
             "name": state.fleet.name(),
             "ledger": state.manager.view(),
+            "vram": vram_doc(&state),
             "roles": state.manager.role_names().into_iter().map(|(name, chain)| {
                 let refuses = state.fleet.refuses_degrade(&name);
                 json!({"name": name, "chain": chain, "refuses_degrade": refuses})

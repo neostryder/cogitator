@@ -552,7 +552,7 @@ async fn an_installed_catalog_model_becomes_servable_through_its_template() {
     std::fs::create_dir_all(weights.parent().unwrap()).unwrap();
     std::fs::write(&weights, b"weights").unwrap();
     let record = json!({"models": [{
-        "name": "nomic-embed-text-v1.5.Q4_K_M.gguf", "source": "hf:nomic-ai/nomic-embed-text-v1.5-GGUF", "revision": null,
+        "name": "nomic-embed-text-v1.5.Q8_0.gguf", "source": "hf:nomic-ai/nomic-embed-text-v1.5-GGUF", "revision": null,
         "sha256": "0".repeat(64), "size": 7, "trust": "pinned", "path": weights, "catalog": "nomic-embed-text-v1.5"
     }]});
     std::fs::write(h.dir.join("models").join("lock.json"), serde_json::to_vec(&record).unwrap()).unwrap();
@@ -584,7 +584,7 @@ async fn a_model_an_engine_already_runs_is_not_registered_a_second_time() {
     hand_written.args = vec!["-m".into(), path.clone(), "--port".into(), "${PORT}".into()];
     let h = start_full("dupe", vec![hand_written], Vec::new(), [("embedding".to_string(), template)].into()).await;
     let record = json!({"models": [{
-        "name": "nomic-embed-text-v1.5.Q4_K_M.gguf", "source": "hf:nomic-ai/nomic-embed-text-v1.5-GGUF", "revision": null,
+        "name": "nomic-embed-text-v1.5.Q8_0.gguf", "source": "hf:nomic-ai/nomic-embed-text-v1.5-GGUF", "revision": null,
         "sha256": "0".repeat(64), "size": 7, "trust": "pinned", "path": path, "catalog": "nomic-embed-text-v1.5"
     }]});
     std::fs::create_dir_all(h.dir.join("models")).unwrap();

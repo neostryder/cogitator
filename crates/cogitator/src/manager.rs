@@ -561,14 +561,17 @@ impl Manager {
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(log_err))
             .kill_on_drop(true);
+        // No window, and below-normal priority so an engine loading or running never starves the desktop.
         #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
+        cmd.creation_flags(0x0800_0000 | 0x0000_4000);
         let child = cmd.spawn().map_err(|e| LoadError::StartFailed(e.to_string()))?;
+        // The service is in the job itself, so the child already is; this only covers a service that could not join.
         #[cfg(windows)]
         if let Some(handle) = child.raw_handle()
-            && !crate::jobobject::adopt(handle as usize)
+            && let Err(code) = crate::jobobject::adopt(handle as usize)
+            && code != 5
         {
-            tracing::warn!(model = %cfg.id, "could not tie the engine to the service; a crash may leave it running");
+            tracing::warn!(model = %cfg.id, code, "could not tie the engine to the service; a crash may leave it running");
         }
         if let Some(pid) = child.id() {
             crate::stale::record(&self.data_dir, &cfg.id, pid, &cfg.command.to_string_lossy());

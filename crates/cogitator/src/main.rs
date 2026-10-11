@@ -292,6 +292,9 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Serve => {
+            if let Err(code) = cogitator::jobobject::adopt_self() {
+                tracing::warn!(code, "could not join the engine job; engines may outlive the service if it is killed");
+            }
             for id in cogitator::stale::reap(&cfg.data_dir) {
                 tracing::warn!(engine = %id, "ended an engine the previous run left behind");
             }

@@ -35,6 +35,7 @@ const ICONS = {
   fxAuto: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><circle cx="19" cy="19" r="2.2"/></svg>',
   fleet: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>',
   models: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9"/></svg>',
+  discover: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21M8 10.5h5M10.5 8v5"/></svg>',
   roles: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="6" r="2.2"/><circle cx="18.5" cy="12" r="2.2"/><circle cx="5.5" cy="18" r="2.2"/><path d="M7.7 6h4.8a3 3 0 0 1 3 3v.8M7.7 18h4.8a3 3 0 0 0 3-3v-.8"/></svg>',
   activity: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-7 5 14 2.5-7h4"/></svg>',
   logo: '<svg viewBox="0 0 64 64" fill="none" stroke="currentColor"><circle cx="32" cy="32" r="21.5" stroke-width="6" stroke-dasharray="5.63 5.63"/><circle cx="32" cy="32" r="18" stroke-width="2.4"/><path d="M19 32Q32 22 45 32Q32 42 19 32Z" stroke-width="2.4" stroke-linejoin="round"/><circle cx="32" cy="32" r="4.6" fill="currentColor" stroke="none"/></svg>',
@@ -82,6 +83,7 @@ export async function api(path, opts = {}) {
     method: opts.method || 'GET',
     headers: { authorization: 'Bearer ' + key, ...(opts.body ? { 'content-type': 'application/json' } : {}) },
     body: opts.body ? JSON.stringify(opts.body) : undefined,
+    signal: opts.signal,
   });
   const data = await r.json().catch(() => null);
   if (path === '/api/v1/hosts') store.offline = r.headers.has('x-cogitator-offline');
@@ -237,7 +239,7 @@ reduce.addEventListener('change', applyLook);
 applyLook();
 
 // ---- the shell ----
-const ROUTES = [['#/', 'Fleet', 'fleet'], ['#/models', 'Models', 'models'], ['#/roles', 'Roles', 'roles'], ['#/activity', 'Activity', 'activity']];
+const ROUTES = [['#/', 'Fleet', 'fleet'], ['#/models', 'Models', 'models'], ['#/discover', 'Discover', 'discover'], ['#/roles', 'Roles', 'roles'], ['#/activity', 'Activity', 'activity']];
 
 class CabApp extends HTMLElement {
   connectedCallback() {
@@ -322,21 +324,33 @@ class CabApp extends HTMLElement {
     const hash = location.hash || '#/';
     const [, section, arg] = hash.match(/^#\/([^/]*)\/?(.*)$/) || [];
     let view;
+    const here = this.main.firstElementChild;
+    if (section === 'discover' && here?.localName === 'cab-discover') {
+      here.setRoute(decodeURIComponent(arg));
+      this.markTabs(hash, section);
+      return;
+    }
     if (section === 'host') view = h('cab-host', { name: decodeURIComponent(arg) });
     else if (section === 'models') view = h('cab-models');
+    else if (section === 'discover') view = h('cab-discover', arg ? { repo: decodeURIComponent(arg) } : {});
     else if (section === 'roles') view = h('cab-roles');
     else if (section === 'activity') view = h('cab-activity');
     else if (section === 'approve') view = h('cab-approve', arg ? { rid: arg } : {});
     else view = h('cab-fleet');
     this.main.replaceChildren(view);
+    this.markTabs(hash, section);
+    window.scrollTo(0, 0);
+    this.updateBar();
+  }
+
+  markTabs(hash, section) {
     for (const a of this.tabs.children) {
       const here = a.getAttribute('href') === '#/' ? (!section || section === 'host') : hash.startsWith(a.getAttribute('href'));
       if (here) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     }
-    window.scrollTo(0, 0);
-    this.updateBar();
   }
 }
 customElements.define('cab-app', CabApp);
 
 import('/ui/views.js').catch((e) => { document.body.append('The cabinet could not load its pages: ' + e.message); });
+import('/ui/browse.js').catch((e) => { document.body.append('The model browser could not load: ' + e.message); });

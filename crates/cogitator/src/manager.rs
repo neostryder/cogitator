@@ -155,6 +155,8 @@ pub struct LedgerView {
     pub budget_mb: u64,
     pub used_mb: u64,
     pub free_mb: u64,
+    /// What this machine is, so the model browser can judge formats and offload for it and for its peers.
+    pub platform: crate::platform::Platform,
     pub models: Vec<ModelState>,
 }
 
@@ -529,7 +531,7 @@ impl Manager {
                 }
             })
             .collect();
-        LedgerView { budget_mb: ledger.budget_mb(), used_mb: ledger.used_mb(), free_mb: ledger.free_mb(), models }
+        LedgerView { budget_mb: ledger.budget_mb(), used_mb: ledger.used_mb(), free_mb: ledger.free_mb(), platform: crate::platform::detect(), models }
     }
 
     pub fn is_busy(&self, id: &str) -> bool {

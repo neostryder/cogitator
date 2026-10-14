@@ -113,6 +113,13 @@ pub struct Resolved {
     pub architecture: Option<String>,
     pub downloads: Option<u64>,
     pub likes: Option<u64>,
+    pub pipeline: Option<String>,
+    pub tags: Vec<String>,
+    /// Parameter count from the repository's GGUF header listing, when Hugging Face has one.
+    pub gguf_total: Option<u64>,
+    pub context_length: Option<u64>,
+    /// The opening of the model card, plain text.
+    pub summary: Option<String>,
     pub recency: Recency,
     pub variants: Vec<Variant>,
     pub mmproj: Option<FileRef>,
@@ -159,7 +166,7 @@ fn is_quant_token(l: &str) -> bool {
     if matches!(l, "bf16" | "f16" | "f32" | "mxfp4" | "mxfp4_moe") {
         return true;
     }
-    let rest = l.strip_prefix("iq").or_else(|| l.strip_prefix('q'));
+    let rest = l.strip_prefix("iq").or_else(|| l.strip_prefix("tq")).or_else(|| l.strip_prefix('q'));
     matches!(rest, Some(r) if r.as_bytes().first().is_some_and(u8::is_ascii_digit) && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
 }
 
@@ -171,10 +178,13 @@ pub fn quality(quant: &str) -> u32 {
         "F32" => 100,
         "BF16" | "F16" => 99,
         "Q8_0" | "Q8_K_XL" => 95,
+        "Q6_K_L" => 91,
         "Q6_K" | "Q6_K_XL" => 90,
+        "Q5_K_L" => 88,
         "Q5_K_M" | "Q5_K_XL" => 86,
         "Q5_K_S" | "Q5_1" => 84,
         "Q5_0" => 82,
+        "Q4_K_L" => 80,
         "Q4_K_M" | "Q4_K_XL" => 78,
         "IQ4_NL" => 76,
         "Q4_K_S" | "IQ4_XS" => 74,
@@ -186,10 +196,11 @@ pub fn quality(quant: &str) -> u32 {
         "Q3_K_M" | "Q3_K_XL" => 58,
         "IQ3_S" | "IQ3_XS" | "Q3_K_S" => 52,
         "IQ3_XXS" => 48,
-        "Q2_K" | "Q2_K_XL" | "IQ2_M" => 40,
+        "Q2_K" | "Q2_K_L" | "Q2_K_XL" | "IQ2_M" => 40,
         "IQ2_S" | "IQ2_XS" | "Q2_K_S" => 36,
         "IQ2_XXS" => 30,
-        "IQ1_M" | "IQ1_S" => 20,
+        "TQ2_0" => 24,
+        "IQ1_M" | "IQ1_S" | "TQ1_0" => 20,
         "full" => 90,
         _ => 50,
     };
@@ -217,14 +228,14 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 /// Days since 1970-01-01 of an RFC 3339 timestamp, ignoring the time of day.
-fn day_of(ts: &str) -> Option<i64> {
+pub(crate) fn day_of(ts: &str) -> Option<i64> {
     let date = ts.get(..10)?;
     let mut p = date.split('-').map(|s| s.parse::<i64>().ok());
     let (y, m, d) = (p.next()??, p.next()??, p.next()??);
     Some(days_from_civil(y, m, d))
 }
 
-fn today() -> i64 {
+pub(crate) fn today() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64 / 86400).unwrap_or(0)
 }
 
@@ -287,6 +298,64 @@ pub fn newer_siblings(repo: &str, listing: &Value) -> Vec<Sibling> {
 const SUPERSEDED_HINTS: &[&str] =
     &["superseded", "deprecated", "obsolete", "replaced by", "successor", "newer version", "newer release", "no longer maintained", "succeeded by"];
 
+/// `[label](address)` becomes `label`, so a README's links read as plain words on a card.
+fn strip_links(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        match after.find("](").and_then(|c| after[c + 2..].find(')').map(|e| (c, c + 2 + e))) {
+            Some((c, end)) => {
+                out.push_str(&rest[..open]);
+                out.push_str(&after[..c]);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[..=open]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The first paragraph of a model card's prose: no front matter, headings, images, tables, code, lists or markup.
+pub fn card_summary(readme: &str) -> Option<String> {
+    let body = readme.strip_prefix("---").and_then(|r| r.split_once("
+---")).map(|(_, b)| b).unwrap_or(readme);
+    let mut fenced = false;
+    let mut para = String::new();
+    for line in body.lines().take(300) {
+        let l = line.trim();
+        if l.starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        let skip = fenced || l.starts_with('#') || l.starts_with('<') || l.starts_with('|') || l.starts_with("![") || l.starts_with("---") || l.starts_with("* ") || l.starts_with("- ") || l.starts_with("> ");
+        if l.is_empty() || skip {
+            if para.chars().count() >= 60 {
+                break;
+            }
+            para.clear();
+            continue;
+        }
+        if !para.is_empty() {
+            para.push(' ');
+        }
+        para.push_str(l);
+    }
+    let text: String = strip_links(&para).replace(['*', '`'], "");
+    if text.chars().count() < 30 {
+        return None;
+    }
+    let mut out: String = text.chars().take(420).collect();
+    if text.chars().count() > 420 {
+        out.push_str("...");
+    }
+    Some(out)
+}
+
 /// Sentences of a model card that hint the model has been replaced, quoted as written (at most three).
 pub fn superseded_notes(readme: &str) -> Vec<String> {
     let body = readme.strip_prefix("---").and_then(|r| r.split_once("\n---")).map(|(_, b)| b).unwrap_or(readme);
@@ -316,7 +385,7 @@ pub fn superseded_notes(readme: &str) -> Vec<String> {
     out
 }
 
-fn kind_of(info: &Value) -> (String, bool, Option<String>) {
+pub(crate) fn kind_of(info: &Value) -> (String, bool, Option<String>) {
     let library = info["library_name"].as_str().unwrap_or("");
     let pipeline = info["pipeline_tag"].as_str().unwrap_or("");
     let tags: Vec<&str> = info["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -508,11 +577,11 @@ fn slug(s: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
-fn http() -> reqwest::Client {
+pub(crate) fn http() -> reqwest::Client {
     reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(25)).user_agent("cogitator").build().expect("http client")
 }
 
-async fn get_json(client: &reqwest::Client, url: &str, what: &str) -> Result<Value, ResolveError> {
+pub(crate) async fn get_json(client: &reqwest::Client, url: &str, what: &str) -> Result<Value, ResolveError> {
     // One retry: a connection that Hugging Face drops mid-handshake usually works the second time.
     let resp = match client.get(url).send().await {
         Ok(r) => r,
@@ -619,6 +688,11 @@ pub async fn resolve(endpoint: &str, input: &str, hosts: &[HostBudget], data_dir
         architecture: info["gguf"]["architecture"].as_str().map(str::to_string),
         downloads: info["downloads"].as_u64(),
         likes: info["likes"].as_u64(),
+        pipeline: info["pipeline_tag"].as_str().map(str::to_string),
+        tags: info["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
+        gguf_total: info["gguf"]["total"].as_u64(),
+        context_length: info["gguf"]["context_length"].as_u64(),
+        summary: card_summary(&readme),
         recency: Recency { last_modified, created_at, age_days, verdict: verdict.into(), newer, notes },
         variants,
         mmproj,
@@ -750,6 +824,25 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ternary_quants_are_named_and_ranked_low() {
+        assert_eq!(parse_quant("Qwen3-Coder-30B-A3B-Instruct-UD-TQ1_0.gguf"), "UD-TQ1_0");
+        assert!(quality("UD-TQ1_0") < 30);
+        assert_eq!(parse_quant("model-Q2_K_L.gguf"), "Q2_K_L");
+    }
+
+    #[test]
+    fn card_summaries_drop_links_and_bullets() {
+        let readme = "- Fine-tune with our [Colab notebook](https://example.com/x)!
+
+Qwen3 is a family of models. See the [docs](https://example.com) and [more](https://example.com/y) for details on use.
+";
+        let s = card_summary(readme).expect("a summary");
+        assert!(!s.contains("]("), "{s}");
+        assert!(s.starts_with("Qwen3 is a family"), "{s}");
+        assert!(s.contains("See the docs and more for details"), "{s}");
+    }
 
     #[test]
     fn parses_pasted_addresses() {

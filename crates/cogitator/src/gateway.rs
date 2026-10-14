@@ -36,6 +36,7 @@ pub struct AppState {
     fleet: Arc<Fleet>,
     hf: String,
     activity: Arc<Activity>,
+    browse: Arc<crate::browse::Browser>,
 }
 
 impl AppState {
@@ -102,7 +103,7 @@ pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, 
     let registrar = manager.clone();
     let installs = InstallQueue::open(manager.data_dir().to_path_buf(), installer::hf_endpoint())
         .with_registrar(Arc::new(move || registrar.register_installed()));
-    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default() })
+    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default() })
 }
 
 pub fn router(state: AppState) -> Router {
@@ -129,6 +130,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/unload", post(unload))
         .route("/api/v1/resolve", post(resolve_page))
         .route("/api/v1/pin", post(pin_page))
+        .route("/api/v1/browse/search", get(browse_search))
+        .route("/api/v1/browse/model", get(browse_model))
         .route("/api/v1/installs/{id}/approve", post(approve_install))
         .route("/api/v1/installs/{id}/deny", post(deny_install))
         .route_layer(middleware::from_fn_with_state(state.clone(), |s, r, n| auth(s, r, n, Scope::Manage)));
@@ -475,6 +478,55 @@ fn budgets(state: &AppState) -> Vec<HostBudget> {
         });
     }
     out
+}
+
+/// Every machine as the model browser judges it: this one and each peer, with what each reports about its hardware.
+fn host_specs(state: &AppState) -> Vec<crate::fit::HostSpec> {
+    let spec = |name: String, up: bool, this: bool, ledger: &serde_json::Value, url: Option<String>| {
+        let platform: Option<crate::platform::Platform> = serde_json::from_value(ledger["platform"].clone()).ok();
+        crate::fit::HostSpec {
+            name,
+            up,
+            this_machine: this,
+            budget_mb: ledger["budget_mb"].as_u64().unwrap_or(0),
+            free_mb: ledger["free_mb"].as_u64().unwrap_or(0),
+            ram_mb: platform.as_ref().map_or(0, |p| p.ram_mb),
+            unified: platform.as_ref().is_some_and(|p| p.unified),
+            backend: platform.as_ref().map_or("unknown", |p| p.backend.as_str()).to_string(),
+            os: platform.as_ref().map(|p| p.os.clone()).unwrap_or_default(),
+            arch: platform.as_ref().map(|p| p.arch.clone()).unwrap_or_default(),
+            gpu: platform.as_ref().and_then(|p| p.gpu.clone()),
+            platform_known: platform.is_some(),
+            url,
+        }
+    };
+    let mut out = vec![spec(state.fleet.name().to_string(), true, true, &json!(state.manager.view()), None)];
+    for p in state.fleet.peer_view() {
+        out.push(spec(p["name"].as_str().unwrap_or("peer").to_string(), p["up"].as_bool().unwrap_or(false), false, &p["ledger"], p["url"].as_str().map(str::to_string)));
+    }
+    out
+}
+
+/// Live search over Hugging Face, judged for this fleet. Changes nothing.
+async fn browse_search(State(state): State<AppState>, axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let q = crate::browse::SearchQuery::from_map(&params);
+    match state.browse.search(&state.hf, &q, &host_specs(&state)).await {
+        Ok(page) => Json(json!(page)).into_response(),
+        Err(e) => resolve_error(e),
+    }
+}
+
+/// One model page: its quants ranked for a machine and a context size. Changes nothing.
+async fn browse_model(State(state): State<AppState>, axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let Some(repo) = params.get("repo") else {
+        return error(StatusCode::BAD_REQUEST, "missing_repo", "request needs a repo field");
+    };
+    let ctx = params.get("ctx").and_then(|c| c.parse::<u64>().ok()).unwrap_or(8192).clamp(512, 1_048_576);
+    let host = params.get("host").map(String::as_str).unwrap_or("");
+    match state.browse.detail(&state.hf, repo, &host_specs(&state), host, ctx, state.manager.data_dir()).await {
+        Ok(d) => Json(json!(d)).into_response(),
+        Err(e) => resolve_error(e),
+    }
 }
 
 /// Reads a Hugging Face page and judges it for every machine in the fleet. Changes nothing.

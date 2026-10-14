@@ -13,6 +13,7 @@ const INDEX: &str = include_str!("../ui/index.html");
 const CSS: &str = include_str!("../ui/cabinet.css");
 const CABINET_JS: &str = include_str!("../ui/cabinet.js");
 const VIEWS_JS: &str = include_str!("../ui/views.js");
+const BROWSE_JS: &str = include_str!("../ui/browse.js");
 const MANIFEST: &str = include_str!("../ui/manifest.webmanifest");
 const SERVICE_WORKER: &str = include_str!("../ui/sw.js");
 const APP_ICONS: [(&str, &[u8]); 5] = [
@@ -58,7 +59,7 @@ fn build_stamp() -> &'static str {
     static STAMP: OnceLock<String> = OnceLock::new();
     STAMP.get_or_init(|| {
         let mut hasher = Sha256::new();
-        for part in [INDEX, CSS, CABINET_JS, VIEWS_JS, MANIFEST, SERVICE_WORKER, FONTS_CSS] {
+        for part in [INDEX, CSS, CABINET_JS, VIEWS_JS, BROWSE_JS, MANIFEST, SERVICE_WORKER, FONTS_CSS] {
             hasher.update(part.as_bytes());
         }
         hex::encode(&hasher.finalize()[..6])
@@ -86,6 +87,7 @@ fn build(name: &str, query: &HashMap<String, String>) -> Option<Asset> {
         "cabinet.css" => Some(text(CSS, "text/css; charset=utf-8")),
         "cabinet.js" => Some(text(CABINET_JS, "text/javascript; charset=utf-8")),
         "views.js" => Some(text(VIEWS_JS, "text/javascript; charset=utf-8")),
+        "browse.js" => Some(text(BROWSE_JS, "text/javascript; charset=utf-8")),
         "manifest.webmanifest" => Some(text(MANIFEST, "application/manifest+json")),
         "fonts/fonts.css" => Some(text(FONTS_CSS, "text/css; charset=utf-8")),
         "sw.js" => {
@@ -123,7 +125,7 @@ fn from_disk(name: &str) -> Option<Asset> {
     let mime = match name {
         "index.html" => "text/html; charset=utf-8",
         "cabinet.css" => "text/css; charset=utf-8",
-        "cabinet.js" | "views.js" | "sw.js" => "text/javascript; charset=utf-8",
+        "cabinet.js" | "views.js" | "browse.js" | "sw.js" => "text/javascript; charset=utf-8",
         "manifest.webmanifest" => "application/manifest+json",
         _ => return None,
     };

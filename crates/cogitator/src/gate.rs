@@ -167,6 +167,11 @@ pub fn device_memory_mb() -> Option<(u64, u64)> {
     system::vram()
 }
 
+/// The first GPU's marketing name (for example "NVIDIA GeForce RTX 5080"), when NVML can read it.
+pub fn device_name() -> Option<String> {
+    system::gpu_name()
+}
+
 /// Every running process as (pid, parent pid, executable name); empty where it cannot be read.
 pub fn process_table() -> Vec<(u32, u32, String)> {
     system::process_table()
@@ -275,6 +280,7 @@ mod system {
         // Kept so the library stays loaded while the device handle is in use.
         _lib: libloading::Library,
         memory: unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32,
+        name: Option<unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> i32>,
         device: usize,
     }
 
@@ -295,10 +301,25 @@ mod system {
                     return None;
                 }
                 let memory = *memory;
-                Some(Nvml { _lib: lib, memory, device: device as usize })
+                let name = lib.get::<unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> i32>(b"nvmlDeviceGetName\0").ok().map(|f| *f);
+                Some(Nvml { _lib: lib, memory, name, device: device as usize })
             }
         })
         .as_ref()
+    }
+
+    pub fn gpu_name() -> Option<String> {
+        let n = nvml()?;
+        let get = n.name?;
+        let mut buf = [0u8; 96];
+        // SAFETY: `device` came from NVML and the length passed is the buffer's real length.
+        let rc = unsafe { get(n.device as *mut c_void, buf.as_mut_ptr(), buf.len() as u32) };
+        if rc != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+        let name = String::from_utf8_lossy(&buf[..len]).trim().to_string();
+        (!name.is_empty()).then_some(name)
     }
 
     pub fn vram() -> Option<(u64, u64)> {
@@ -322,6 +343,10 @@ mod system {
 #[cfg(not(windows))]
 mod system {
     use super::Sample;
+
+    pub fn gpu_name() -> Option<String> {
+        None
+    }
 
     pub fn process_table() -> Vec<(u32, u32, String)> {
         Vec::new()

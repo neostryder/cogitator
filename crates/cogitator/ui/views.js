@@ -275,116 +275,15 @@ class CabRoles extends View {
 }
 customElements.define('cab-roles', CabRoles);
 
-// ---- models, the catalog and the page resolver ----
+// ---- models: the catalog ----
 class CabModels extends View {
   build() {
-    this.resolved = null;
-    this.input = h('input', { type: 'text', inputmode: 'url', spellcheck: 'false', placeholder: 'https://huggingface.co/owner/model, or just owner/model', 'aria-label': 'Hugging Face model page', autocomplete: 'off' });
-    this.go = h('button', { class: 'primary', type: 'submit' }, 'Read the page');
-    this.out = h('div');
     this.cat = h('div');
-    const form = h('form', { class: 'row grow', onsubmit: (e) => { e.preventDefault(); this.resolve(this.input.value); } }, this.input, this.go);
     this.append(h('div', { class: 'stack' },
-      h('div', null, h('h1', null, 'Models'), h('p', { class: 'muted' }, 'Models this machine can install, each pinned to an exact commit with the publisher\'s file hashes. Paste a Hugging Face page to add one.')),
-      h('section', { class: 'plate' },
-        h('div', { class: 'plate-head' }, h('h2', null, 'Add from a Hugging Face page'), h('span', { class: 'label' }, 'reads the page, changes nothing')),
-        form, this.out),
+      h('div', { class: 'row', style: 'justify-content:space-between' },
+        h('div', null, h('h1', null, 'Models'), h('p', { class: 'muted' }, 'Models this machine can install, each pinned to an exact commit with the publisher\'s file hashes.')),
+        h('a', { class: 'btn primary', href: '#/discover' }, 'Find models')),
       this.cat));
-  }
-  async resolve(url) {
-    if (!url.trim()) return;
-    this.input.value = url;
-    this.go.disabled = true;
-    this.out.replaceChildren(h('p', { class: 'muted' }, 'Reading the page, its files and its card...'));
-    try {
-      this.resolved = await api('/api/v1/resolve', { method: 'POST', body: { url } });
-      this.out.replaceChildren(this.resultView(this.resolved));
-    } catch (e) {
-      this.out.replaceChildren(h('div', { class: 'note bad' }, e.message));
-    }
-    this.go.disabled = false;
-  }
-  resultView(r) {
-    const self = hostList().find((x) => x.self)?.name;
-    const parts = [];
-    parts.push(h('div', { class: 'row', style: 'margin-top:14px' },
-      h('h3', null, h('a', { href: r.url, ...EXTERNAL }, r.repo)),
-      h('span', { class: 'chip quiet' }, r.kind), h('span', { class: 'label' }, 'commit ' + r.revision.slice(0, 7)), h('span', { class: 'label' }, r.license),
-      r.downloads != null ? h('span', { class: 'label' }, r.downloads.toLocaleString() + ' downloads') : null));
-
-    // recency
-    const rc = r.recency;
-    const when = rc.last_modified ? new Date(rc.last_modified).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : 'an unknown date';
-    const verdict = { fresh: ['ok', 'recently updated'], aging: ['warn', 'not updated this year'], stale: ['warn', 'not updated for over a year'], 'newer-exists': ['warn', 'a newer one exists'], unknown: ['quiet', 'age unknown'] }[rc.verdict] || ['quiet', rc.verdict];
-    parts.push(h('div', { class: 'row' }, h('span', { class: 'chip ' + verdict[0] }, verdict[1]), h('span', { class: 'muted' }, `Last updated ${when}${rc.age_days != null ? ` (${rc.age_days} days ago)` : ''}.`)));
-    if (rc.newer.length) {
-      parts.push(h('div', { class: 'note warn' }, 'A newer release of this family looks to exist. Nothing switches on its own; look at it if you want it:',
-        h('div', { class: 'row', style: 'margin-top:8px' }, rc.newer.map((n) => h('button', { type: 'button', onclick: () => this.resolve('https://huggingface.co/' + n.repo) }, n.repo)))));
-    }
-    if (rc.notes.length) parts.push(h('div', { class: 'note warn' }, 'The model card mentions a replacement or end of support: ', rc.notes.map((n) => h('div', null, h('q', null, n)))));
-    if (r.base_model) parts.push(h('p', { class: 'muted' }, 'Derived from ', h('span', { class: 'mono' }, r.base_model), '. These files are the publisher\'s conversion, not the original authors\'.'));
-
-    if (!r.servable) {
-      parts.push(h('div', { class: 'note bad' }, r.not_servable_reason || 'Cogitator cannot serve this page.'));
-      return h('div', { class: 'stack', style: 'gap:10px' }, parts);
-    }
-    if (r.kind === 'speech' || r.kind === 'speech-diarize') parts.push(h('div', { class: 'note' }, 'A speech model: only some architectures are tested here (parakeet, Qwen3-ASR, MOSS). An untested one may fail to start; the install itself is safe.'));
-
-    // per machine
-    const usable = r.variants.filter((v) => v.shards === 1 && v.sha256);
-    const selfPick = r.hosts.find((x) => x.host === self)?.pick;
-    this.chosen = selfPick?.path || usable[0]?.path;
-    parts.push(h('div', { class: 'scroll' }, h('table', null,
-      h('thead', null, h('tr', null, h('th', null, 'Machine'), h('th', { class: 'hide-sm' }, 'Budget'), h('th', null, 'Best variant here'), h('th', null, 'Why'))),
-      h('tbody', null, r.hosts.map((x) => h('tr', null,
-        h('td', null, h('span', { class: 'mono' }, x.host), ' ', x.up ? null : h('span', { class: 'chip bad' }, 'down')),
-        h('td', { class: 'hide-sm mono' }, x.budget_mb ? `${mb(x.budget_mb)} (${mb(x.free_mb)} free)` : '-'),
-        h('td', null, x.pick ? h('span', null, h('b', null, x.pick.quant), ' ', h('span', { class: 'muted mono' }, '~' + mb(x.pick.est_mb))) : h('span', { class: 'muted' }, 'none')),
-        h('td', { class: 'muted' }, x.pick ? x.pick.reason : x.note)))))));
-    parts.push(h('p', { class: 'faint' }, 'Quality order and memory are estimates from general llama.cpp experience: weights and projector plus 15 percent and a cache allowance. The pick follows each machine\'s memory budget; override it below.'));
-
-    // variants
-    parts.push(h('details', null, h('summary', { class: 'label', style: 'cursor:pointer' }, `All ${r.variants.length} variants in the repository`),
-      h('div', { class: 'scroll' }, h('table', null,
-        h('thead', null, h('tr', null, h('th', null, 'File'), h('th', { class: 'num' }, 'Size'), h('th', { class: 'num' }, 'Memory'), h('th', { class: 'hide-sm' }, 'sha256'))),
-        h('tbody', null, r.variants.map((v) => h('tr', null,
-          h('td', null, h('span', { class: 'mono' }, v.path), v.shards > 1 ? h('span', { class: 'chip warn' }, `${v.shards} shards, not supported`) : null),
-          h('td', { class: 'num' }, bytes(v.size)), h('td', { class: 'num' }, '~' + mb(v.est_mb)), h('td', { class: 'hash hide-sm' }, short(v.sha256)))))))));
-
-    // pin
-    if (r.in_catalog) {
-      parts.push(h('div', { class: 'note ok' }, `This repository is already in the catalog as ${r.in_catalog}. `, h('a', { href: '#/models' }, 'See it below.')));
-      return h('div', { class: 'stack', style: 'gap:10px' }, parts);
-    }
-    const idIn = h('input', { value: r.suggested_id, 'aria-label': 'Catalog id', pattern: '[a-z0-9][a-z0-9._-]*' });
-    const titleIn = h('input', { value: r.suggested_title, 'aria-label': 'Title' });
-    const sel = h('select', { 'aria-label': 'Variant to pin', onchange: (e) => { this.chosen = e.target.value; } },
-      usable.map((v) => h('option', { value: v.path, selected: v.path === this.chosen }, `${v.quant}  ${bytes(v.size)}  (~${mb(v.est_mb)})`)));
-    const pinBtn = h('button', { class: 'primary', type: 'button', onclick: async () => {
-      const v = usable.find((x) => x.path === this.chosen);
-      const files = [{ path: v.path, sha256: v.sha256 }];
-      if (r.mmproj && r.mmproj.sha256) files.push({ path: r.mmproj.path, sha256: r.mmproj.sha256 });
-      pinBtn.disabled = true;
-      try {
-        await api('/api/v1/pin', { method: 'POST', body: { repo: r.repo, revision: r.revision, id: idIn.value.trim(), title: titleIn.value.trim(), kind: r.kind, files } });
-        const req = await api('/v1/cogitator/installs', { method: 'POST', body: { catalog_id: idIn.value.trim() } });
-        toast('Pinned. Review it and approve to download.');
-        refresh();
-        location.hash = '#/approve/' + req.id;
-      } catch (e) {
-        toast(e.message, true);
-        pinBtn.disabled = false;
-      }
-    } }, 'Pin it and review the install');
-    parts.push(h('div', { class: 'plate', style: 'background:var(--well)' },
-      h('div', { class: 'plate-head' }, h('h3', null, `Pin on ${self || 'this machine'}`), h('span', { class: 'label' }, 'commit and hashes captured now')),
-      h('div', { class: 'stack', style: 'gap:10px' },
-        h('label', { class: 'field' }, h('span', { class: 'label' }, 'Variant'), sel),
-        h('div', { class: 'row grow' }, h('label', { class: 'field' }, h('span', { class: 'label' }, 'Catalog id'), idIn), h('label', { class: 'field' }, h('span', { class: 'label' }, 'Title'), titleIn)),
-        r.mmproj ? h('p', { class: 'muted' }, 'The vision projector ', h('span', { class: 'mono' }, r.mmproj.path), ' comes with it.') : null,
-        h('p', { class: 'muted' }, 'Pinning records this commit and the publisher\'s sha256 of each file. A download that differs is refused. It does not download anything yet; you approve that on the next page. Other machines pin from their own cabinets.'),
-        h('div', null, pinBtn))));
-    return h('div', { class: 'stack', style: 'gap:10px' }, parts);
   }
   live() {
     const hosts = hostList();

@@ -20,7 +20,7 @@ audioadapter-buffers = "5.2.0"
 axum = { version = "0.8.9", features = ["multipart"] }
 bytes = "1.12.1"
 clap = { version = "4.6.7", features = ["derive"] }
-cogitator-core = { version = "0.0.0", path = "../cogitator-core" }
+cogitator-core = { version = "0.1.0", path = "../cogitator-core" }
 flate2 = "1.1.10"
 futures-util = "0.3.34"
 getrandom = "0.4.3"

@@ -151,7 +151,8 @@ impl ModelLock {
     }
 
     pub fn upsert(&mut self, rec: ModelRecord) {
-        self.models.retain(|m| m.name != rec.name);
+        // A file name alone is not an identity: several repositories ship a file called mmproj-BF16.gguf.
+        self.models.retain(|m| m.name != rec.name || m.path != rec.path);
         self.models.push(rec);
     }
 }
@@ -328,4 +329,23 @@ pub fn adopt_catalog(data_dir: &Path, entry: &CatalogModel, folder: &Path) -> Re
     }
     lock.save(data_dir)?;
     Ok(records)
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    fn rec(name: &str, path: &str, catalog: &str) -> ModelRecord {
+        ModelRecord { name: name.into(), source: "hf:x/y".into(), revision: None, sha256: "0".into(), size: 1, trust: Trust::Pinned, path: PathBuf::from(path), catalog: Some(catalog.into()) }
+    }
+
+    #[test]
+    fn same_file_name_from_two_models_keeps_both_records() {
+        let mut lock = ModelLock::default();
+        lock.upsert(rec("mmproj-BF16.gguf", "/m/gemma-4-e2b/mmproj-BF16.gguf", "gemma-4-e2b-it-qat"));
+        lock.upsert(rec("mmproj-BF16.gguf", "/m/embeddinggemma-2/mmproj-BF16.gguf", "embeddinggemma-2"));
+        assert_eq!(lock.models.len(), 2);
+        lock.upsert(rec("mmproj-BF16.gguf", "/m/embeddinggemma-2/mmproj-BF16.gguf", "embeddinggemma-2"));
+        assert_eq!(lock.models.len(), 2, "a re-pull of the same file replaces its own record only");
+    }
 }

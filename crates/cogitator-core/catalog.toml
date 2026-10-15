@@ -76,6 +76,27 @@ size = 146146432
 role = "model"
 
 [[model]]
+id = "embeddinggemma-2"
+title = "EmbeddingGemma 2, Q8_0, with image and audio (768-dimension embeddings, 8K context)"
+kind = "embedding"
+source = "hf:unsloth/embeddinggemma-2-GGUF"
+revision = "031f0d4b35536f69ab3509d4893c923264fcf253"
+license = "apache-2.0"
+base = "google/embeddinggemma-2"
+provenance = "Unsloth's GGUF conversion of Google DeepMind's EmbeddingGemma 2; needs llama.cpp b11642 or newer (architecture gemma-embedding2)."
+memory_mb = 0
+[[model.file]]
+path = "embeddinggemma-2-Q8_0.gguf"
+sha256 = "6f1bd4ac6c5df7444f9cca7ca36cafe6cfa34cd6f49fefb1e0b4be8143aed8bc"
+size = 309855520
+role = "model"
+[[model.file]]
+path = "mmproj-BF16.gguf"
+sha256 = "995aaa56e88b9b631f651861d659b728a625ccc02a238be37cff56cf11dc0032"
+size = 982074880
+role = "mmproj"
+
+[[model]]
 id = "qwen3-asr-1.7b"
 title = "Qwen3-ASR 1.7B, Q8_0 (speech to text, 52 languages)"
 kind = "speech"

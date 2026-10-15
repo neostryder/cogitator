@@ -4,23 +4,23 @@
 
 [[engine]]
 id = "llama-cpp"
-version = "b11429"
+version = "b11642"
 binary = "llama-server"
 
 [[engine.artifact]]
 platform = "windows-x86_64"
 variant = "cuda-13.4"
-name = "llama-b11429-bin-win-cuda-13.4-x64.zip"
-url = "https://github.com/ggml-org/llama.cpp/releases/download/b11429/llama-b11429-bin-win-cuda-13.4-x64.zip"
-sha256 = "76ddc6eff2389570789ed608881efc6977751a722015d8e8c94f302224ff1a3a"
-size = 153089864
+name = "llama-b11642-bin-win-cuda-13.4-x64.zip"
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b11642/llama-b11642-bin-win-cuda-13.4-x64.zip"
+sha256 = "1543092dd6a5939beaceef5ea339d5a15baf4c124a3dcfbb5171f866cc9225fd"
+size = 154565665
 unpack = "zip"
 
 [[engine.artifact]]
 platform = "windows-x86_64"
 variant = "cuda-13.4"
 name = "cudart-llama-bin-win-cuda-13.4-x64.zip"
-url = "https://github.com/ggml-org/llama.cpp/releases/download/b11429/cudart-llama-bin-win-cuda-13.4-x64.zip"
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b11642/cudart-llama-bin-win-cuda-13.4-x64.zip"
 sha256 = "738f8c251ac22b70c3ae6f83a10cf222725df0395246a2cf58f32bdb85fbe668"
 size = 423535356
 unpack = "zip"
@@ -28,10 +28,10 @@ unpack = "zip"
 [[engine.artifact]]
 platform = "macos-aarch64"
 variant = "metal"
-name = "llama-b11429-bin-macos-arm64.tar.gz"
-url = "https://github.com/ggml-org/llama.cpp/releases/download/b11429/llama-b11429-bin-macos-arm64.tar.gz"
-sha256 = "740288ec6887be94280a5dfa25b5e23a78285cab104519e6c7e218904ee82459"
-size = 11971406
+name = "llama-b11642-bin-macos-arm64.tar.gz"
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b11642/llama-b11642-bin-macos-arm64.tar.gz"
+sha256 = "9b08d85971cafd4fc41f3a07727e7a7ebf05c25c423ad556be300bcb7cf0df1d"
+size = 12175015
 unpack = "targz"
 
 # transcribe.cpp: one ggml runtime for many speech-to-text model families (Qwen3-ASR, Parakeet, Cohere Transcribe,

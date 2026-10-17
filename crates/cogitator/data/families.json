@@ -1,0 +1,384 @@
+{
+ "note": "Which media model parts work together. status: tested = run on this machine; documented = from the maker's or ComfyUI's documentation; claimed = reported but not checked here. Names are matched against a file's stem after lowercasing and turning underscores and spaces into hyphens. An entry starting with = must equal the whole stem.",
+ "groups": {
+  "flux2-klein": {
+   "name": "Flux.2 Klein",
+   "bases": [
+    "Flux.2 Klein"
+   ]
+  }
+ },
+ "parts": [
+  {
+   "id": "qwen3-4b",
+   "role": "text-encoder",
+   "name": "Qwen3 4B text encoder",
+   "names": [
+    "qwen-3-4b",
+    "qwen3-4b"
+   ]
+  },
+  {
+   "id": "qwen3-8b",
+   "role": "text-encoder",
+   "name": "Qwen3 8B text encoder",
+   "names": [
+    "qwen-3-8b",
+    "qwen3-8b"
+   ]
+  },
+  {
+   "id": "mistral-small-flux2",
+   "role": "text-encoder",
+   "name": "Mistral Small text encoder for Flux.2",
+   "names": [
+    "mistral-3-small-flux2"
+   ]
+  },
+  {
+   "id": "t5xxl",
+   "role": "text-encoder",
+   "name": "T5-XXL text encoder",
+   "names": [
+    "t5xxl"
+   ]
+  },
+  {
+   "id": "clip-l",
+   "role": "text-encoder",
+   "name": "CLIP-L text encoder",
+   "names": [
+    "=clip-l",
+    "clip-l-"
+   ]
+  },
+  {
+   "id": "qwen25-vl-7b",
+   "role": "text-encoder",
+   "name": "Qwen2.5 VL 7B text encoder",
+   "names": [
+    "qwen-2.5-vl-7b",
+    "qwen2.5-vl-7b"
+   ]
+  },
+  {
+   "id": "umt5-xxl",
+   "role": "text-encoder",
+   "name": "UMT5-XXL text encoder",
+   "names": [
+    "umt5-xxl"
+   ]
+  },
+  {
+   "id": "flux2-vae",
+   "role": "vae",
+   "name": "Flux.2 VAE",
+   "names": [
+    "flux2-vae",
+    "flux-2-vae"
+   ]
+  },
+  {
+   "id": "flux1-ae",
+   "role": "vae",
+   "name": "Flux.1 VAE (ae)",
+   "names": [
+    "=ae",
+    "flux1-ae",
+    "flux-ae"
+   ]
+  },
+  {
+   "id": "qwen-image-vae",
+   "role": "vae",
+   "name": "Qwen-Image VAE",
+   "names": [
+    "qwen-image-vae"
+   ]
+  },
+  {
+   "id": "wan21-vae",
+   "role": "vae",
+   "name": "Wan 2.1 VAE",
+   "names": [
+    "wan-2.1-vae",
+    "wan2.1-vae"
+   ]
+  }
+ ],
+ "families": [
+  {
+   "id": "flux2-klein-4b",
+   "group": "flux2-klein",
+   "name": "Flux.2 Klein 4B",
+   "status": "tested",
+   "names": [
+    "flux-2-klein-4b",
+    "flux2-klein-4b",
+    "klein-4b"
+   ],
+   "bases": [
+    "Flux.2 Klein 4B"
+   ],
+   "needs": [
+    {
+     "role": "text-encoder",
+     "label": "Text encoder",
+     "any_of": [
+      "qwen3-4b"
+     ]
+    },
+    {
+     "role": "vae",
+     "label": "VAE",
+     "any_of": [
+      "flux2-vae"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "flux2-klein-9b",
+   "group": "flux2-klein",
+   "name": "Flux.2 Klein 9B",
+   "status": "claimed",
+   "names": [
+    "flux-2-klein-9b",
+    "flux2-klein-9b",
+    "klein-9b"
+   ],
+   "bases": [
+    "Flux.2 Klein 9B"
+   ],
+   "needs": [
+    {
+     "role": "text-encoder",
+     "label": "Text encoder",
+     "any_of": [
+      "qwen3-8b"
+     ]
+    },
+    {
+     "role": "vae",
+     "label": "VAE",
+     "any_of": [
+      "flux2-vae"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "flux2-dev",
+   "group": "flux2-dev",
+   "name": "Flux.2 dev",
+   "status": "documented",
+   "names": [
+    "flux2-dev",
+    "flux-2-dev"
+   ],
+   "bases": [
+    "Flux.2",
+    "Flux.2 D"
+   ],
+   "needs": [
+    {
+     "role": "text-encoder",
+     "label": "Text encoder",
+     "any_of": [
+      "mistral-small-flux2"
+     ]
+    },
+    {
+     "role": "vae",
+     "label": "VAE",
+     "any_of": [
+      "flux2-vae"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "flux1",
+   "group": "flux1",
+   "name": "Flux.1",
+   "status": "documented",
+   "names": [
+    "flux1",
+    "flux-1",
+    "flux-dev",
+    "flux-schnell"
+   ],
+   "bases": [
+    "Flux.1",
+    "Flux.1 D",
+    "Flux.1 S",
+    "Flux.1 Dev",
+    "Flux.1 Schnell"
+   ],
+   "needs": [
+    {
+     "role": "text-encoder",
+     "label": "T5 text encoder",
+     "any_of": [
+      "t5xxl"
+     ]
+    },
+    {
+     "role": "text-encoder",
+     "label": "CLIP text encoder",
+     "any_of": [
+      "clip-l"
+     ]
+    },
+    {
+     "role": "vae",
+     "label": "VAE",
+     "any_of": [
+      "flux1-ae"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "qwen-image",
+   "group": "qwen-image",
+   "name": "Qwen-Image",
+   "status": "documented",
+   "names": [
+    "qwen-image"
+   ],
+   "bases": [
+    "Qwen-Image",
+    "Qwen"
+   ],
+   "needs": [
+    {
+     "role": "text-encoder",
+     "label": "Text encoder",
+     "any_of": [
+      "qwen25-vl-7b"
+     ]
+    },
+    {
+     "role": "vae",
+     "label": "VAE",
+     "any_of": [
+      "qwen-image-vae"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "wan21",
+   "group": "wan21",
+   "name": "Wan 2.1",
+   "status": "documented",
+   "names": [
+    "wan2.1",
+    "wan-2.1",
+    "wan2-1",
+    "wan-2-1"
+   ],
+   "bases": [
+    "Wan 2.1",
+    "Wan Video 14B t2v",
+    "Wan Video 14B i2v 480p",
+    "Wan Video 14B i2v 720p",
+    "Wan Video 1.3B t2v"
+   ],
+   "needs": [
+    {
+     "role": "text-encoder",
+     "label": "Text encoder",
+     "any_of": [
+      "umt5-xxl"
+     ]
+    },
+    {
+     "role": "vae",
+     "label": "VAE",
+     "any_of": [
+      "wan21-vae"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "wan22",
+   "group": "wan22",
+   "name": "Wan 2.2",
+   "status": "documented",
+   "names": [
+    "wan2.2",
+    "wan-2.2",
+    "wan22",
+    "wan2-2",
+    "wan-2-2"
+   ],
+   "bases": [
+    "Wan 2.2",
+    "Wan Video 2.2 I2V-A14B",
+    "Wan Video 2.2 T2V-A14B"
+   ],
+   "needs": [
+    {
+     "role": "text-encoder",
+     "label": "Text encoder",
+     "any_of": [
+      "umt5-xxl"
+     ]
+    },
+    {
+     "role": "vae",
+     "label": "VAE",
+     "any_of": [
+      "wan21-vae"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sdxl",
+   "group": "sdxl",
+   "name": "Stable Diffusion XL",
+   "status": "documented",
+   "names": [
+    "sdxl",
+    "xl-base"
+   ],
+   "bases": [
+    "SDXL",
+    "SDXL 1.0"
+   ],
+   "needs": []
+  },
+  {
+   "id": "sd15",
+   "group": "sd15",
+   "name": "Stable Diffusion 1.5",
+   "status": "documented",
+   "names": [
+    "sd15",
+    "sd-1.5",
+    "sd1.5"
+   ],
+   "bases": [
+    "SD 1.5"
+   ],
+   "needs": []
+  },
+  {
+   "id": "krea2",
+   "group": "krea2",
+   "name": "Krea 2",
+   "status": "claimed",
+   "names": [
+    "krea"
+   ],
+   "bases": [
+    "Krea 2"
+   ],
+   "needs": null
+  }
+ ]
+}

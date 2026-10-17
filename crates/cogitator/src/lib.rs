@@ -5,6 +5,7 @@ pub mod browse;
 pub mod client;
 pub mod comfy;
 pub mod discovery;
+pub mod families;
 pub mod fetch;
 pub mod fit;
 pub mod fleet;

@@ -123,6 +123,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/media/jobs/{id}/cancel", post(media_cancel))
         .route("/api/v1/media/jobs/{id}/files/{index}", get(media_file))
         .route("/api/v1/media/models", get(media_models))
+        .route("/api/v1/media/bundles", get(media_bundles))
         .route("/api/v1/media/models/preview", get(media_model_preview))
         .route("/v1/{*rest}", any(proxy))
         .route_layer(middleware::from_fn_with_state(state.clone(), |s, r, n| auth(s, r, n, Scope::Infer)));
@@ -316,6 +317,17 @@ async fn media_models(State(state): State<AppState>, Query(q): Query<HashMap<Str
     .unwrap_or_default();
     let models: Vec<_> = models.into_iter().filter(|m| kind.is_none_or(|k| m.kind == k)).collect();
     Json(json!({"models": models})).into_response()
+}
+
+async fn media_bundles(State(state): State<AppState>) -> Response {
+    let Some(queue) = state.media.as_ref() else { return media_unavailable() };
+    let bundles = tokio::task::spawn_blocking({
+        let queue = queue.clone();
+        move || crate::families::Catalog::builtin().bundles(&queue.models())
+    })
+    .await
+    .unwrap_or_default();
+    Json(json!({"bundles": bundles})).into_response()
 }
 
 async fn media_model_preview(State(state): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Response {

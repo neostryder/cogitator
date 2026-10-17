@@ -22,6 +22,8 @@ async fn a_real_comfyui_makes_a_picture_through_the_queue() {
     std::fs::create_dir_all(&dir).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let media = MediaConfig {
+        store_dir: None,
+        samples: Default::default(),
         comfyui_dir: PathBuf::from(comfy_dir),
         python: None,
         model_paths: None,

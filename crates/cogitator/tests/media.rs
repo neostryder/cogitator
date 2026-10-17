@@ -53,6 +53,7 @@ fn fake(id: &str, port: u16, memory_mb: u64, health: &str, idle_ttl_secs: u64) -
 fn media_config(model_dirs: Vec<PathBuf>, keep_results_secs: u64) -> MediaConfig {
     MediaConfig {
         store_dir: None,
+        samples: Default::default(),
         comfyui_dir: PathBuf::from("unused"),
         python: None,
         model_paths: None,
@@ -415,6 +416,44 @@ async fn finished_jobs_survive_a_restart_and_unfinished_ones_start_over() {
 
     let redone = again.wait_for(pending, &["done", "failed"], 30).await;
     assert_eq!(redone["state"], "done", "an interrupted job runs again after a restart: {redone}");
+}
+
+#[tokio::test]
+async fn an_own_sample_uses_the_installed_recipe_and_survives_job_retention() {
+    let h = start("own-sample").await;
+    for (folder, file) in [("diffusion_models", "flux-2-klein-4b.safetensors"), ("text_encoders", "qwen_3_4b.safetensors"), ("vae", "flux2-vae.safetensors"), ("diffusion_models", "unsupported.safetensors")] {
+        std::fs::create_dir_all(h.dir.join("models").join(folder)).unwrap();
+        std::fs::write(h.dir.join("models").join(folder).join(file), b"abc").unwrap();
+    }
+    let render_url = format!("{}/api/v1/media/samples/render", h.base);
+    let rejected = h.client.post(&render_url).bearer_auth(&h.infer).json(&json!({"model_id": "0:diffusion_models/unsupported.safetensors"})).send().await.unwrap();
+    assert_eq!(rejected.status(), 422);
+    let model_id = "0:diffusion_models/flux-2-klein-4b.safetensors";
+    let accepted = h.client.post(&render_url).bearer_auth(&h.infer).json(&json!({"model_id": model_id})).send().await.unwrap();
+    assert_eq!(accepted.status(), 202);
+    let accepted: Value = accepted.json().await.unwrap();
+    let id = accepted["job_id"].as_str().unwrap();
+    let done = h.wait_for(id, &["done", "failed"], 30).await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["provenance"]["seed"], 0);
+    let until = Instant::now() + Duration::from_secs(5);
+    let listing = loop {
+        let listing: Value = h.client.get(format!("{}/api/v1/media/samples?model={model_id}", h.base)).bearer_auth(&h.infer).send().await.unwrap().json().await.unwrap();
+        if !listing["samples"].as_array().unwrap().is_empty() { break listing; }
+        assert!(Instant::now() < until, "the completed render was not cached");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let sample = &listing["samples"][0];
+    assert_eq!(sample["origin"], "own");
+    assert_eq!(sample["kind"], "image");
+    assert_eq!(sample["prompt"], cogitator_core::config::SamplesConfig::default().default_prompt);
+    let hash = sample["hash"].as_str().unwrap();
+    let job_file = h.dir.join("media/jobs").join(id).join(done["files"][0]["name"].as_str().unwrap());
+    std::fs::remove_file(job_file).unwrap();
+    let sample_file = h.client.get(format!("{}/api/v1/media/sample/{hash}", h.base)).bearer_auth(&h.infer).send().await.unwrap();
+    assert_eq!(sample_file.status(), 200);
+    assert!(sample_file.bytes().await.unwrap().starts_with(b"\x89PNG"));
+    h.manager.yield_all().await;
 }
 
 /// A new gateway and manager over `old`'s data folder and keys, as after a restart.

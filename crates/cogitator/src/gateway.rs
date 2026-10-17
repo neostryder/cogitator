@@ -41,6 +41,7 @@ pub struct AppState {
     media: Option<MediaQueue>,
     pub(crate) sources: Option<Arc<crate::sources::SourceClient>>,
     pub profiles: Arc<crate::profiles::ProfileService>,
+    samples: crate::samples::SampleService,
 }
 
 impl AppState {
@@ -108,13 +109,15 @@ pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, 
     let media = MediaQueue::open(manager.clone());
     let sources = crate::sources::SourceClient::for_manager(&manager).ok().map(Arc::new);
     let profiles = crate::profiles::ProfileService::open(manager.clone());
+    let samples = crate::samples::SampleService::open(&manager, media.clone());
     let installs = InstallQueue::open(manager.data_dir().to_path_buf(), installer::hf_endpoint())
         .with_registrar(Arc::new(move || registrar.register_installed()));
-    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default(), media, sources, profiles })
+    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default(), media, sources, profiles, samples })
 }
 
 pub fn router(state: AppState) -> Router {
     let infer = Router::new()
+        .merge(crate::samples::infer_routes(state.samples.clone()))
         .route("/v1/models", get(list_models))
         .route("/v1/cogitator/load", get(load_probe))
         .route("/v1/cogitator/discovery", get(discovery_doc))
@@ -136,6 +139,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/{*rest}", any(proxy))
         .route_layer(middleware::from_fn_with_state(state.clone(), |s, r, n| auth(s, r, n, Scope::Infer)));
     let manage = Router::new()
+        .merge(crate::samples::manage_routes(state.samples.clone()))
         .route("/api/v1/ledger", get(ledger))
         .route("/api/v1/hosts", get(hosts))
         .route("/api/v1/stream", get(stream))
@@ -204,7 +208,7 @@ async fn auth(State(state): State<AppState>, mut req: Request, next: Next, neede
 
 /// The name of the key that made the request.
 #[derive(Clone)]
-struct Caller(String);
+pub(crate) struct Caller(pub(crate) String);
 
 fn load_error(e: LoadError, model: &str) -> Response {
     match e {

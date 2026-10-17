@@ -40,6 +40,8 @@ pub struct MediaConfig {
     /// The store follows the owner's disk choice instead of the engine's install folder.
     #[serde(default)]
     pub store_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub samples: SamplesConfig,
     /// The ComfyUI folder (the one holding `main.py`).
     pub comfyui_dir: PathBuf,
     /// The Python that runs it. Unset, the install's own `venv` is used.
@@ -119,6 +121,57 @@ impl Default for SourceConfig {
 }
 
 pub const MEDIA_ENGINE_ID: &str = "comfyui";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SampleBlur {
+    Always,
+    #[default]
+    Ask,
+    Off,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SamplesConfig {
+    pub blur: SampleBlur,
+    pub mature_threshold: u32,
+    pub allowed_hosts: Vec<String>,
+    pub max_file_bytes: u64,
+    pub max_cache_bytes: u64,
+    pub default_prompt: String,
+}
+
+impl Default for SamplesConfig {
+    fn default() -> Self {
+        Self {
+            blur: SampleBlur::Ask,
+            mature_threshold: 4,
+            allowed_hosts: ["huggingface.co", "cdn-lfs.huggingface.co", "cdn-lfs-us-1.huggingface.co", "cdn-lfs-eu-1.huggingface.co", "cdn-lfs.hf.co", "cdn-lfs-us-1.hf.co", "cdn-lfs-eu-1.hf.co", "civitai.com", "image.civitai.com"].map(String::from).into(),
+            max_file_bytes: 100 * 1024 * 1024,
+            max_cache_bytes: 2 * 1024 * 1024 * 1024,
+            default_prompt: "A ceramic teapot on a wooden table beside a window, soft daylight, a quiet garden outside.".into(),
+        }
+    }
+}
+
+impl SamplesConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_file_bytes == 0 || self.max_file_bytes > 512 * 1024 * 1024 {
+            return Err(ConfigError::Invalid("media.samples.max_file_bytes must be from 1 to 536870912".into()));
+        }
+        if self.max_cache_bytes < self.max_file_bytes || self.max_cache_bytes > 20 * 1024 * 1024 * 1024 {
+            return Err(ConfigError::Invalid("media.samples.max_cache_bytes must cover one file and be at most 21474836480".into()));
+        }
+        if self.mature_threshold == 0 || self.mature_threshold > 32 {
+            return Err(ConfigError::Invalid("media.samples.mature_threshold must be from 1 to 32".into()));
+        }
+        if self.default_prompt.trim().is_empty() || self.default_prompt.chars().count() > 4000 {
+            return Err(ConfigError::Invalid("media.samples.default_prompt must contain from 1 to 4000 characters".into()));
+        }
+        Ok(())
+    }
+}
 
 /// How ComfyUI is started. Both keep dynamic VRAM on; they differ in how much of the card and of RAM the engine leaves to
 /// the desktop. The flags are fixed when the process starts, so a change of mode means a restart between jobs.
@@ -475,6 +528,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(media) = &self.media {
+            media.samples.validate()?;
+        }
         let mut ids = std::collections::HashSet::new();
         let mut ports = std::collections::HashSet::new();
         for e in &self.engines {

@@ -341,7 +341,7 @@ class CabApp extends HTMLElement {
     if (section === 'host') view = h('cab-host', { name: decodeURIComponent(arg) });
     else if (section === 'models') view = h('cab-models');
     else if (section === 'discover') view = h('cab-discover', arg ? { repo: decodeURIComponent(arg) } : {});
-    else if (section === 'media') view = h('cab-media');
+    else if (section === 'media') view = arg.startsWith('model/') ? h('cab-model') : h('cab-media');
     else if (section === 'roles') view = h('cab-roles');
     else if (section === 'activity') view = h('cab-activity');
     else if (section === 'approve') view = h('cab-approve', arg ? { rid: arg } : {});
@@ -364,3 +364,4 @@ customElements.define('cab-app', CabApp);
 import('/ui/views.js').catch((e) => { document.body.append('The cabinet could not load its pages: ' + e.message); });
 import('/ui/browse.js').catch((e) => { document.body.append('The model browser could not load: ' + e.message); });
 import('/ui/media.js').catch((e) => { document.body.append('The media page could not load: ' + e.message); });
+import('/ui/modelpage.js').catch((e) => { document.body.append('The model page could not load: ' + e.message); });

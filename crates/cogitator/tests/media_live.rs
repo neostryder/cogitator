@@ -35,6 +35,7 @@ async fn a_real_comfyui_makes_a_picture_through_the_queue() {
         cache_ram_gb: None,
         ram_floor_mb: 4096,
         keep_results_secs: 3600,
+        sources: Default::default(),
     };
     let mut cfg = Config {
         listen: "127.0.0.1:0".into(),

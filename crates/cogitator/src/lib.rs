@@ -27,6 +27,7 @@ pub mod recipes;
 pub mod registration;
 pub mod resolver;
 pub mod stale;
+pub mod sources;
 pub mod tray;
 pub mod tray_link;
 pub mod ui;

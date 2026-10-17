@@ -74,6 +74,45 @@ pub struct MediaConfig {
     /// Seconds a finished job's files are kept before they are deleted.
     #[serde(default = "default_media_keep")]
     pub keep_results_secs: u64,
+    #[serde(flatten)]
+    pub sources: SourceConfig,
+}
+
+/// Source request and cache limits live in `[media]` alongside the engine settings.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SourceConfig {
+    pub source_cache_ttl_secs: u64,
+    pub source_cache_ttl_ceiling_secs: u64,
+    pub source_relation_limit: usize,
+    pub source_search_limit: usize,
+    pub source_concurrency: usize,
+    pub source_retries: u32,
+    pub source_backoff_ms: u64,
+    pub source_backoff_ceiling_ms: u64,
+    pub source_timeout_secs: u64,
+    pub source_max_response_bytes: usize,
+    pub civitai_token_env: String,
+    pub civitai_env_file: Option<PathBuf>,
+}
+
+impl Default for SourceConfig {
+    fn default() -> Self {
+        Self {
+            source_cache_ttl_secs: 6 * 3600,
+            source_cache_ttl_ceiling_secs: 24 * 3600,
+            source_relation_limit: 20,
+            source_search_limit: 20,
+            source_concurrency: 2,
+            source_retries: 2,
+            source_backoff_ms: 1000,
+            source_backoff_ceiling_ms: 30000,
+            source_timeout_secs: 30,
+            source_max_response_bytes: 16 * 1024 * 1024,
+            civitai_token_env: "CIVITAI_API_TOKEN".into(),
+            civitai_env_file: None,
+        }
+    }
 }
 
 pub const MEDIA_ENGINE_ID: &str = "comfyui";
@@ -538,6 +577,18 @@ comfyui_dir = \"comfy\"
 {extra}"
         );
         toml::from_str(&text).expect("test config parses")
+    }
+
+    #[test]
+    fn source_limits_live_in_the_media_section_and_keep_defaults() {
+        let cfg = media_config("source_relation_limit = 7\nsource_cache_ttl_secs = 90000\nsource_cache_ttl_ceiling_secs = 3600\ncivitai_token_env = 'PRIVATE_CIVITAI_TOKEN'\n");
+        let sources = &cfg.media.as_ref().unwrap().sources;
+        assert_eq!(sources.source_relation_limit, 7);
+        assert_eq!(sources.source_cache_ttl_secs, 90000);
+        assert_eq!(sources.source_cache_ttl_ceiling_secs, 3600);
+        assert_eq!(sources.source_concurrency, 2);
+        assert_eq!(sources.civitai_token_env, "PRIVATE_CIVITAI_TOKEN");
+        assert_eq!(media_config("").media.unwrap().sources.source_cache_ttl_secs, 21600);
     }
 
     #[test]

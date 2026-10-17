@@ -1,15 +1,15 @@
 {
- "uncensored": "The maker describes reduced content restrictions.",
- "abliterated": "The maker describes removing refusal behavior from the weights.",
- "distilled": "The model learned from another model's outputs or behavior.",
- "few-step": "The model targets generation with a small number of steps.",
- "anime": "The model targets anime artwork.",
- "photoreal": "The model targets images that resemble photographs.",
- "text-rendering": "The model targets readable text inside images.",
- "multilingual": "The model targets use in multiple languages.",
- "roleplay": "The model targets character dialogue and roleplay.",
- "merge": "The weights combine more than one model.",
- "image-editing": "The model targets changes to an existing image.",
- "pixel-art": "The model targets artwork with visible pixel shapes.",
- "coding": "The model targets writing and understanding code."
+ "uncensored": "Its maker says it has fewer content restrictions than usual.",
+ "abliterated": "Its maker says refusals were stripped out of the weights themselves.",
+ "distilled": "It was trained to imitate another model's outputs or behavior.",
+ "few-step": "It needs only a few steps to finish a generation.",
+ "anime": "Anime-style art is its specialty.",
+ "photoreal": "It aims for pictures that could pass as photographs.",
+ "text-rendering": "It is built to put readable text inside images.",
+ "multilingual": "It works in more than one language.",
+ "roleplay": "Character dialogue and roleplay are what it is tuned for.",
+ "merge": "Its weights blend two or more models together.",
+ "image-editing": "It changes an existing image rather than starting from a blank one.",
+ "pixel-art": "Its output is pixel art, with every pixel showing as a visible block.",
+ "coding": "Writing and understanding code is its focus."
 }

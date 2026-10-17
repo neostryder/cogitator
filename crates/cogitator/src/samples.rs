@@ -313,9 +313,9 @@ impl SampleCache {
     }
 
     async fn serve(&self, hash: &str, headers: &HeaderMap) -> Response {
-        if !valid_hash(hash) { return failure(StatusCode::NOT_FOUND, "sample not found"); }
+        if !valid_hash(hash) { return failure(StatusCode::NOT_FOUND, "That sample was not found."); }
         let mut index = self.index.lock().await;
-        let Some(blob) = index.blobs.get_mut(hash) else { return failure(StatusCode::NOT_FOUND, "sample not found") };
+        let Some(blob) = index.blobs.get_mut(hash) else { return failure(StatusCode::NOT_FOUND, "That sample was not found.") };
         let size = blob.size;
         let content_type = blob.content_type.clone();
         let selection = match headers.get(header::RANGE) {
@@ -325,12 +325,12 @@ impl SampleCache {
             },
             None => None,
         };
-        let Ok(mut file) = tokio::fs::File::open(self.dir.join(hash)).await else { return failure(StatusCode::NOT_FOUND, "sample not found") };
+        let Ok(mut file) = tokio::fs::File::open(self.dir.join(hash)).await else { return failure(StatusCode::NOT_FOUND, "That sample was not found.") };
         blob.last_used = now();
-        if self.save(&index).is_err() { return failure(StatusCode::INTERNAL_SERVER_ERROR, "sample index could not be saved"); }
+        if self.save(&index).is_err() { return failure(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the sample index."); }
         drop(index);
         let (start, end) = selection.unwrap_or((0, size - 1));
-        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() { return failure(StatusCode::INTERNAL_SERVER_ERROR, "sample could not be read"); }
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() { return failure(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the sample."); }
         let length = end - start + 1;
         let stream = futures_util::stream::try_unfold((file.take(length), vec![0u8; 65536]), |(mut file, mut buffer)| async move {
             let read = file.read(&mut buffer).await?;
@@ -430,46 +430,46 @@ pub fn manage_routes(service: SampleService) -> Router<AppState> {
 }
 
 async fn cached_file(State(service): State<SampleService>, Path(hash): Path<String>, headers: HeaderMap) -> Response {
-    let Some(cache) = service.cache else { return failure(StatusCode::SERVICE_UNAVAILABLE, "sample cache unavailable") };
+    let Some(cache) = service.cache else { return failure(StatusCode::SERVICE_UNAVAILABLE, "The sample cache is not available.") };
     cache.serve(&hash, &headers).await
 }
 
 async fn list(State(service): State<SampleService>, Query(query): Query<BTreeMap<String, String>>) -> Response {
-    let Some(cache) = service.cache else { return failure(StatusCode::SERVICE_UNAVAILABLE, "sample cache unavailable") };
-    let Some(model) = query.get("model").filter(|m| !m.is_empty()) else { return failure(StatusCode::BAD_REQUEST, "model query parameter required") };
+    let Some(cache) = service.cache else { return failure(StatusCode::SERVICE_UNAVAILABLE, "The sample cache is not available.") };
+    let Some(model) = query.get("model").filter(|m| !m.is_empty()) else { return failure(StatusCode::BAD_REQUEST, "The model query parameter is missing. Add it and send the request again.") };
     match cache.listing(model).await {
         Ok(value) => Json(value).into_response(),
-        Err(_) => failure(StatusCode::INTERNAL_SERVER_ERROR, "sample index could not be saved"),
+        Err(_) => failure(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the sample index."),
     }
 }
 
 async fn fetch(State(service): State<SampleService>, Json(batch): Json<FetchRequest>) -> Response {
-    let Some(cache) = &service.cache else { return failure(StatusCode::SERVICE_UNAVAILABLE, "sample cache unavailable") };
+    let Some(cache) = &service.cache else { return failure(StatusCode::SERVICE_UNAVAILABLE, "The sample cache is not available.") };
     if batch.model_id.trim().is_empty() || batch.model_id.len() > 1024 || batch.references.len() > 64 || batch.references.iter().any(|r| cache.validate_reference(r).is_err()) {
-        return failure(StatusCode::BAD_REQUEST, "invalid model or sample references");
+        return failure(StatusCode::BAD_REQUEST, "The model or sample reference is invalid.");
     }
     let queued = batch.references.len();
     match service.sender.try_send(batch) {
         Ok(()) => (StatusCode::ACCEPTED, Json(json!({"queued": queued}))).into_response(),
-        Err(_) => failure(StatusCode::TOO_MANY_REQUESTS, "sample fetch queue is full"),
+        Err(_) => failure(StatusCode::TOO_MANY_REQUESTS, "The sample download queue is full. Try again in a moment."),
     }
 }
 
 async fn settings(State(service): State<SampleService>) -> Response {
-    let Some(cache) = service.cache else { return failure(StatusCode::SERVICE_UNAVAILABLE, "sample cache unavailable") };
+    let Some(cache) = service.cache else { return failure(StatusCode::SERVICE_UNAVAILABLE, "The sample cache is not available.") };
     let index = cache.index.lock().await;
     Json(cache.effective(&index)).into_response()
 }
 
 async fn update_settings(State(service): State<SampleService>, Json(settings): Json<Settings>) -> Response {
-    if settings.mature_threshold == 0 || settings.mature_threshold > 32 { return failure(StatusCode::BAD_REQUEST, "mature_threshold must be from 1 to 32"); }
-    let Some(cache) = service.cache else { return failure(StatusCode::SERVICE_UNAVAILABLE, "sample cache unavailable") };
+    if settings.mature_threshold == 0 || settings.mature_threshold > 32 { return failure(StatusCode::BAD_REQUEST, "mature_threshold must be a number from 1 to 32."); }
+    let Some(cache) = service.cache else { return failure(StatusCode::SERVICE_UNAVAILABLE, "The sample cache is not available.") };
     let mut index = cache.index.lock().await;
     let previous = index.settings;
     index.settings = Some(settings);
     if cache.save(&index).is_err() {
         index.settings = previous;
-        return failure(StatusCode::INTERNAL_SERVER_ERROR, "sample settings could not be saved");
+        return failure(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the sample settings.");
     }
     Json(settings).into_response()
 }
@@ -478,11 +478,11 @@ async fn update_settings(State(service): State<SampleService>, Json(settings): J
 struct RenderRequest { model_id: String }
 
 async fn render(State(service): State<SampleService>, Extension(Caller(caller)): Extension<Caller>, Json(request): Json<RenderRequest>) -> Response {
-    let (Some(cache), Some(queue)) = (service.cache, service.queue) else { return failure(StatusCode::NOT_FOUND, "media generation unavailable") };
+    let (Some(cache), Some(queue)) = (service.cache, service.queue) else { return failure(StatusCode::NOT_FOUND, "Media generation is not available.") };
     let models = tokio::task::spawn_blocking({ let queue = queue.clone(); move || queue.models() }).await.unwrap_or_default();
-    let Some(model) = models.iter().find(|m| m.id == request.model_id) else { return failure(StatusCode::NOT_FOUND, "installed model not found") };
+    let Some(model) = models.iter().find(|m| m.id == request.model_id) else { return failure(StatusCode::NOT_FOUND, "That model is not installed.") };
     if model.file != crate::recipes::CREATE_MODELS[0].file || !crate::recipes::CREATE_MODELS.iter().all(|required| models.iter().any(|m| m.file == required.file)) {
-        return failure(StatusCode::UNPROCESSABLE_ENTITY, "sample rendering requires the installed Flux.2 Klein 4B recipe and all its parts");
+        return failure(StatusCode::UNPROCESSABLE_ENTITY, "Rendering a sample needs the Flux.2 Klein 4B recipe installed with all of its parts. Install any missing parts and try again.");
     }
     let prompt = cache.config.default_prompt.clone();
     let mut index = cache.index.lock().await;
@@ -491,13 +491,13 @@ async fn render(State(service): State<SampleService>, Extension(Caller(caller)):
     }
     let job = match queue.submit(&caller, Class::Low, &json!({"task": "create", "prompt": prompt, "seed": 0})) {
         Ok(job) => job,
-        Err(_) => return failure(StatusCode::UNPROCESSABLE_ENTITY, "sample render request rejected"),
+        Err(_) => return failure(StatusCode::UNPROCESSABLE_ENTITY, "The sample render request was rejected."),
     };
     index.renders.push(Render { model: model.id.clone(), job: job.id.clone(), caller: caller.clone(), prompt, nsfw: model.nsfw });
     if cache.save(&index).is_err() {
         index.renders.retain(|r| r.job != job.id);
         queue.cancel(&caller, &job.id);
-        return failure(StatusCode::INTERNAL_SERVER_ERROR, "sample render could not be recorded");
+        return failure(StatusCode::INTERNAL_SERVER_ERROR, "Could not record the sample render.");
     }
     (StatusCode::ACCEPTED, Json(json!({"job_id": job.id}))).into_response()
 }

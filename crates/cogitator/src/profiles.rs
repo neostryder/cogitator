@@ -130,8 +130,8 @@ pub struct ProfileInput {
 }
 
 pub fn collect(input: ProfileInput) -> anyhow::Result<ProfileInput> {
-    anyhow::ensure!(!input.id.trim().is_empty(), "The variant id is required.");
-    anyhow::ensure!(!input.source_revision.trim().is_empty(), "The source revision is required.");
+    anyhow::ensure!(!input.id.trim().is_empty(), "No variant id was given. Include one and retry.");
+    anyhow::ensure!(!input.source_revision.trim().is_empty(), "This request needs a source revision.");
     Ok(input)
 }
 
@@ -230,9 +230,9 @@ fn one_sentence(value: &str) -> bool {
 
 fn missing_reason(input: &ProfileInput) -> Option<&'static str> {
     match input.card_access {
-        CardAccess::Gated => Some("The model card is gated. Only stated and computed fields are available."),
-        CardAccess::UnsupportedLanguage => Some("The reader does not support the card's language. Only stated and computed fields are available."),
-        CardAccess::Available if input.card_text.trim().is_empty() => Some("The model card is empty. Only stated and computed fields are available."),
+        CardAccess::Gated => Some("This card is gated, so the profile only has stated and computed fields."),
+        CardAccess::UnsupportedLanguage => Some("The reader can't handle the card's language. The profile holds stated and computed fields only."),
+        CardAccess::Available if input.card_text.trim().is_empty() => Some("Nothing is in the model card. You still get the stated and computed fields."),
         CardAccess::Available => None,
     }
 }
@@ -403,7 +403,7 @@ impl Reader for LocalReader {
                 body.as_object_mut().unwrap().entry(key).or_insert(value);
             }
             let response: Value = self.manager.http().post(format!("http://127.0.0.1:{}/v1/chat/completions", lease.port)).timeout(Duration::from_secs(180)).json(&body).send().await?.error_for_status()?.json().await?;
-            Ok(response["choices"][0]["message"]["content"].as_str().ok_or_else(|| anyhow::anyhow!("The reader returned no JSON content."))?.to_string())
+            Ok(response["choices"][0]["message"]["content"].as_str().ok_or_else(|| anyhow::anyhow!("The card reader's reply had no JSON in it."))?.to_string())
         })
     }
 }
@@ -552,7 +552,7 @@ pub struct ChoiceEvent {
 pub fn append_choice(store_dir: &Path, event: &ChoiceEvent) -> anyhow::Result<()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _lock = LOCK.lock().unwrap();
-    anyhow::ensure!(event.schema_version == 1 && !event.variant_id.trim().is_empty(), "The choice event has an invalid version or variant id.");
+    anyhow::ensure!(event.schema_version == 1 && !event.variant_id.trim().is_empty(), "Either the version or the variant id in this choice event is invalid. Fix it and resend.");
     std::fs::create_dir_all(store_dir)?;
     let mut bytes = serde_json::to_vec(event)?;
     bytes.push(b'\n');
@@ -637,12 +637,12 @@ impl ProfileService {
 
 pub async fn get_profile(State(state): State<AppState>, Query(query): Query<BTreeMap<String, String>>) -> Response {
     let Some(id) = query.get("id").filter(|id| !id.trim().is_empty()) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "The variant id is required."}))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "No variant id was given. Include one and retry."}))).into_response();
     };
     match state.profiles.get(id) {
         Ok(Some(profile)) => Json(profile).into_response(),
         Ok(None) => (StatusCode::ACCEPTED, Json(json!({"id": id, "state": "queued"}))).into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "The profile cache could not be read."}))).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Reading the profile cache failed."}))).into_response(),
     }
 }
 
@@ -653,7 +653,7 @@ pub async fn refresh_profile(State(state): State<AppState>, Json(input): Json<Pr
     }
     match state.profiles.submit(input) {
         Ok(()) => (StatusCode::ACCEPTED, Json(json!({"id": id, "state": "queued"}))).into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "The profile refresh could not be queued."}))).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "The profile refresh couldn't be added to the queue. Wait a moment and try again."}))).into_response(),
     }
 }
 
@@ -777,7 +777,7 @@ mod tests {
             input.card_access = access;
             if index == 0 { input.card_text.clear(); }
             let profile = pipeline.process(&input, false, 10000).await.unwrap().unwrap();
-            assert!(profile.missing_reason.unwrap().contains("Only stated and computed fields"));
+            assert!(profile.missing_reason.unwrap().contains("stated and computed fields"));
             assert_eq!(profile.identity["name"].source, Source::Stated);
             assert_eq!(profile.fit["size_on_disk_bytes"].source, Source::Computed);
             assert!(profile.difference.is_none());

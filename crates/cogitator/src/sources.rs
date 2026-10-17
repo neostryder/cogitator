@@ -93,17 +93,17 @@ pub struct VariantsResponse {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
-    #[error("the source id or query is invalid")]
+    #[error("That source id or search query can't be used. Check its spelling and format.")]
     Invalid,
-    #[error("the source limits are invalid")]
+    #[error("One of the source limit settings is invalid. Check the source_ keys under [media].")]
     Config,
-    #[error("the source request failed")]
+    #[error("The request to Hugging Face or Civitai failed.")]
     Request,
-    #[error("the source returned HTTP {0}")]
+    #[error("Hugging Face or Civitai answered with HTTP {0}.")]
     Http(u16),
-    #[error("the source response is invalid or exceeds the size limit")]
+    #[error("The source's reply was malformed or bigger than source_max_response_bytes allows.")]
     Data,
-    #[error("the source cache could not be written")]
+    #[error("The source cache couldn't be written to disk.")]
     Cache,
 }
 

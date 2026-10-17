@@ -1,15 +1,15 @@
 # Model source clients
 
-`sources::SourceClient` collects stated data through the Hugging Face and Civitai APIs. It keeps one `Variant` per Hugging Face repository or Civitai model version. `variants(base)` returns the route envelope; `merge(base)` returns its deduplicated `Vec<Variant>`, ordered by downloads descending, then by id. Missing popularity sorts last. `huggingface_model`, `huggingface_relations`, `civitai_model`, `civitai_search`, and `model_card` are also public for the profile and sample consumers.
+`sources::SourceClient` gathers stated data about models from the Hugging Face and Civitai APIs. It keeps one `Variant` for each Hugging Face repository or Civitai model version. `variants(base)` returns the route envelope, and `merge(base)` returns its deduplicated `Vec<Variant>`, sorted by downloads from most to fewest and then by id. Variants with no popularity data sort last. `huggingface_model`, `huggingface_relations`, `civitai_model`, `civitai_search`, and `model_card` are public as well, for the profile and sample consumers.
 
 ## Routes and JSON
 
-Both routes require the existing Infer scope used by media jobs. Source lookup also works on a host without a media engine, using default source settings.
+Both routes need the existing Infer scope that media jobs use. Source lookup also works on a host with no media engine, using the default source settings.
 
-- `GET /api/v1/media/variants?base=<repo-or-name>` returns `{base, variants, fetched_at, sources: {huggingface, civitai}}`. The base can also be `civitai:<modelId>` or a numeric Civitai model id; this fetches that model directly and searches Hugging Face using its first version's base name. Hugging Face status is `ok` or `error`. Civitai status is `ok`, `error`, or `no-token`. `no-token` means the anonymous lookup succeeded without a credential; its variants are included. An anonymous failure reports `error`. A failed source leaves the other source's results intact, and a failed repository detail request preserves its relation-list data while marking Hugging Face `error`.
-- `GET /api/v1/media/model-card?id=hf:<owner/repo>` or `?id=civitai:<modelId>:<versionId>` returns `{variant, text, card_status, card_data, revision, trained_words, images, fetched_at}`. `text` contains the unmodified README, or the model and version descriptions separated by two newlines. Civitai descriptions retain their source HTML. `card_status` is `ok`, `missing`, `gated`, or `error`; unavailable card text is null while stated model fields remain available. Hugging Face `card_data` is `cardData`; Civitai `card_data` contains `model` and `version`, including their stated usage permissions. Images contain `{url, nsfwLevel, type, meta}`, including image or video type and source prompt metadata. This client does not download sample media.
+- `GET /api/v1/media/variants?base=<repo-or-name>` returns `{base, variants, fetched_at, sources: {huggingface, civitai}}`. The base can also be `civitai:<modelId>` or a plain numeric Civitai model id. In that case the client fetches that model directly and searches Hugging Face for the base name of its first version. Hugging Face status is `ok` or `error`. Civitai status is `ok`, `error`, or `no-token`. `no-token` means the lookup succeeded anonymously without a credential, and its variants are included. If the anonymous lookup fails, the status is `error`. When one source fails, the other source's results stay intact. When a repository detail request fails, the client keeps the relation-list data it already has and marks Hugging Face `error`.
+- `GET /api/v1/media/model-card?id=hf:<owner/repo>` or `?id=civitai:<modelId>:<versionId>` returns `{variant, text, card_status, card_data, revision, trained_words, images, fetched_at}`. `text` holds the README as is, or the model and version descriptions joined by two newlines. Civitai descriptions keep their source HTML. `card_status` is `ok`, `missing`, `gated`, or `error`. When the card text is unavailable, `text` is null and the stated model fields are still there. For Hugging Face, `card_data` is the source's `cardData`. For Civitai, `card_data` holds `model` and `version`, including their stated usage permissions. Each image has `{url, nsfwLevel, type, meta}`, which covers whether it is an image or a video and the source's prompt metadata. This client does not download sample media.
 
-Each `Variant` contains these exact fields:
+Each `Variant` has these fields and no others:
 
 ```json
 {
@@ -38,40 +38,40 @@ Each `Variant` contains these exact fields:
 }
 ```
 
-`source` is `huggingface` or `civitai`. `relation` is `official`, `quantized`, `finetune`, `adapter`, or `merge`. `kind` is `checkpoint`, `lora`, `text-encoder`, `vae`, or `other`. Identity, classification, and collection fields are always present. Maker, base, popularity, dates, license, gating, NSFW state, pipeline tag, sizes, and family are nullable when the source does not state them. Civitai model totals never substitute for missing version stats. Civitai does not state Hugging Face gating, so its `gated` field is null.
+`source` is `huggingface` or `civitai`. `relation` is `official`, `quantized`, `finetune`, `adapter`, or `merge`. `kind` is `checkpoint`, `lora`, `text-encoder`, `vae`, or `other`. Identity, classification, and collection fields are always present. Maker, base, popularity, dates, license, gating, NSFW state, pipeline tag, sizes, and family are null when the source does not state them. Civitai model totals never stand in for missing version stats. Civitai does not report Hugging Face gating, so a Civitai variant's `gated` field is null.
 
-Relations, kinds, formats, and platform hints are classification heuristics from source tags, library names, and file names. A finetune tag on an FP8 conversion becomes `quantized`; a repository with an encoder and a VAE becomes kind `other`; LoRA evidence becomes `adapter`. A full checkpoint's included encoder and VAE files do not make it a part pack. Family ids come from `families::Catalog`, including a group id when only the group is known. Unknown families stay null. `requires` can contain `apple-silicon`, `android`, or `unity`. A platform hint describes source evidence, not a measured compatibility verdict.
+Relations, kinds, formats, and platform hints come from heuristics that read source tags, library names, and file names. An FP8 conversion tagged as a finetune becomes `quantized`. A repository that holds an encoder and a VAE becomes kind `other`. Evidence of a LoRA makes the relation `adapter`. The encoder and VAE files bundled with a full checkpoint do not turn it into a part pack. Family ids come from `families::Catalog`, and a group id is used when only the group is known. Unknown families stay null. `requires` can contain `apple-silicon`, `android`, or `unity`. A platform hint reports what the source evidence suggests. It is not a measured compatibility verdict.
 
-Quant tiers come from GGUF file names and keep their full names, including `Q4_K_M`, `IQ3_XXS`, or `UD-Q4_K_XL`. A tier's size sums all files offering that tier, including shards. A missing file size makes that tier's size null. Civitai `sizeKB` values become bytes using 1024 bytes per KB. Repository detail requests use `blobs=true` to obtain Hugging Face sibling sizes. README requests use the record's commit when available.
+Quant tiers come from GGUF file names and keep the full name, such as `Q4_K_M`, `IQ3_XXS`, or `UD-Q4_K_XL`. A tier's size is the total of every file offering that tier, shards included. If any of those files has no size, the tier's size is null. Civitai `sizeKB` values are converted to bytes at 1024 bytes per KB. Repository detail requests pass `blobs=true` to get the sizes of Hugging Face sibling files. README requests use the record's commit when one is available.
 
-Hugging Face collection includes the base record plus four relation lists, each sorted by downloads and capped separately. A base name first resolves to the highest-download Hugging Face search result. Civitai search uses the base repository's name with hyphens and underscores replaced by spaces, then includes versions with a matching known family or normalized base name. A family group can match a concrete family within that group. Results from different hosts remain distinct identities; the client does not infer that two uploads contain identical weights.
+Hugging Face collection gathers the base record and four relation lists. Each list is sorted by downloads and capped on its own. A base name first resolves to the Hugging Face search result with the most downloads. Civitai search uses the base repository's name with hyphens and underscores turned into spaces. It then keeps the versions whose known family or normalized base name matches. A family group can match a specific family inside that group. Results from different hosts stay separate identities, and the client never assumes that two uploads contain identical weights.
 
 ## Configuration and credentials
 
-These keys belong directly in `[media]`, alongside `comfyui_dir`. Every omitted key uses its default.
+These keys go directly in `[media]`, next to `comfyui_dir`. Any key left out uses its default.
 
 | Key | Default | Purpose |
 | --- | --- | --- |
 | `source_cache_ttl_secs` | `21600` | Cache lifetime in seconds. |
-| `source_cache_ttl_ceiling_secs` | `86400` | Ceiling applied to the configured TTL; zero forces revalidation. |
+| `source_cache_ttl_ceiling_secs` | `86400` | Upper limit on the configured TTL. Zero forces revalidation. |
 | `source_relation_limit` | `20` | Results per Hugging Face relation list. |
 | `source_search_limit` | `20` | Results per source search. |
-| `source_concurrency` | `2` | Maximum concurrent source HTTP requests. |
+| `source_concurrency` | `2` | Most source HTTP requests running at once. |
 | `source_retries` | `2` | Retries after HTTP 429 or 503. |
-| `source_backoff_ms` | `1000` | Initial exponential retry delay. |
-| `source_backoff_ceiling_ms` | `30000` | Maximum retry delay; a longer Retry-After stops the request. |
-| `source_timeout_secs` | `30` | Per-request timeout. |
-| `source_max_response_bytes` | `16777216` | Maximum streamed API or README response size. |
-| `profile_card_chars` | `60000` | Most characters of model card text handed to the profile reader. |
-| `civitai_token_env` | `"CIVITAI_API_TOKEN"` | Environment variable holding the optional token. |
+| `source_backoff_ms` | `1000` | First delay of the exponential retry backoff. |
+| `source_backoff_ceiling_ms` | `30000` | Longest retry delay. A longer Retry-After stops the request. |
+| `source_timeout_secs` | `30` | Timeout for each request. |
+| `source_max_response_bytes` | `16777216` | Largest streamed API or README response. |
+| `profile_card_chars` | `60000` | Most characters of model card text passed to the profile reader. |
+| `civitai_token_env` | `"CIVITAI_API_TOKEN"` | Environment variable that holds the optional token. |
 | `civitai_env_file` | unset | Existing env file to read for the configured variable or `CIVITAI_TOKEN`. |
 
-The process environment takes precedence over `civitai_env_file`; `CIVITAI_TOKEN` is also accepted. If neither supplies a token, the client checks the existing ComfyUI engine's `env` and `env_files`, with later env files taking precedence. Tokens stay in memory and are sent only as Civitai bearer headers. The client never adds a token to a URL or cache key, and errors do not include request headers or response bodies. Public endpoints work without a token.
+The process environment takes precedence over `civitai_env_file`, and `CIVITAI_TOKEN` is accepted there too. If neither one supplies a token, the client checks the existing ComfyUI engine's `env` and `env_files`, where later env files take precedence. Tokens stay in memory and are sent only as Civitai bearer headers. A token never goes into a URL or a cache key, and errors never include request headers or response bodies. Public endpoints work without a token.
 
-JSON cache entries live under `<data_dir>/media/sources`, keyed by the API URL and whether authentication was used. Each entry contains the response body, fetch time, ETag, and Last-Modified value. Expired entries send both conditional headers when available; HTTP 304 renews the entry. Cache writes use a temporary file and rename. Failed refreshes report an error instead of silently presenting expired data. Requests use user agent `cogitator`, the shared concurrency limit, and bounded backoff. Numeric Retry-After values take precedence over the exponential delay.
+JSON cache entries live under `<data_dir>/media/sources`, keyed by the API URL and by whether the request was authenticated. Each entry holds the response body, the fetch time, the ETag, and the Last-Modified value. When an entry has expired, the refresh sends both conditional headers if they are available, and an HTTP 304 renews the entry. Cache writes go to a temporary file that is then renamed into place. A failed refresh reports an error and does not quietly serve the expired data. Requests send the user agent `cogitator`, share one concurrency limit, and back off within set bounds. A numeric Retry-After value takes precedence over the exponential delay.
 
 ## Verification
 
-Normal tests use the recorded Klein relation lists, a small Civitai response fixture, and local HTTP servers. They check classification, the JSON contract, version popularity, quant sizes, anonymous access, partial failures, cache reuse across client restarts, conditional refresh, retries, response limits, concurrency, and gateway authentication. The fixture copy is stored at `tests/fixtures/klein-variants.sample.json`; the source plan file remains read only. The ignored `sources::tests::live_klein_variants` test calls the public APIs when explicitly selected.
+The normal tests run against the recorded Klein relation lists, a small Civitai response fixture, and local HTTP servers. They cover classification, the JSON contract, version popularity, quant sizes, anonymous access, partial failures, cache reuse across client restarts, conditional refresh, retries, response limits, concurrency, and gateway authentication. A copy of the fixture is stored at `tests/fixtures/klein-variants.sample.json`, and the source plan file stays read only. The ignored test `sources::tests::live_klein_variants` calls the public APIs and runs only when it is selected explicitly.
 
-The API references are [Hugging Face Hub API](https://huggingface.co/docs/hub/api) and [Civitai REST API](https://developer.civitai.com/site/reference).
+For the upstream APIs, see the [Hugging Face Hub API](https://huggingface.co/docs/hub/api) and the [Civitai REST API](https://developer.civitai.com/site/reference).

@@ -60,18 +60,34 @@ pub struct MediaConfig {
     pub idle_ttl_secs: u64,
     #[serde(default = "default_media_startup")]
     pub startup_timeout_secs: u64,
-    /// Video memory ComfyUI leaves free for the desktop, in GB (`--reserve-vram`).
-    #[serde(default)]
+    /// Gentle mode: video memory ComfyUI leaves free for the desktop, in GB (`--reserve-vram`). The default is a first guess
+    /// until the desk measurement sizes it (O-65). Full mode passes no reserve flag, so ComfyUI uses its own small default.
+    #[serde(default = "default_gentle_reserve")]
     pub reserve_vram_gb: Option<f32>,
-    /// Cap on the RAM ComfyUI keeps for models it has moved off the GPU, in GB (`--cache-ram`).
+    /// Gentle mode: cap on the RAM ComfyUI keeps for models it has moved off the GPU, in GB (`--cache-ram`).
     #[serde(default)]
     pub cache_ram_gb: Option<u32>,
+    /// RAM that must stay available, beyond the engine's own `memory_mb`, before ComfyUI is started cold, in MB. A cold load
+    /// pulls the models into RAM, and paging under the desktop is what makes it stutter (D-58).
+    #[serde(default = "default_media_ram_floor")]
+    pub ram_floor_mb: u64,
     /// Seconds a finished job's files are kept before they are deleted.
     #[serde(default = "default_media_keep")]
     pub keep_results_secs: u64,
 }
 
 pub const MEDIA_ENGINE_ID: &str = "comfyui";
+
+/// How ComfyUI is started. Both keep dynamic VRAM on; they differ in how much of the card and of RAM the engine leaves to
+/// the desktop. The flags are fixed when the process starts, so a change of mode means a restart between jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaMode {
+    /// A person is at the machine: a video memory reserve and a RAM cap.
+    Gentle,
+    /// The machine is quiet, or a person is waiting on the job: ComfyUI's own defaults, the whole card.
+    Full,
+}
 
 impl MediaConfig {
     fn python_path(&self) -> PathBuf {
@@ -111,7 +127,7 @@ impl MediaConfig {
 
     /// The engine entry the manager supervises. The memory ledger and the idle sweep treat it like any other engine; it is not
     /// gated, because the resource states (not the gate) decide how a media job shares the machine with the person at the desk.
-    pub fn engine(&self, data_dir: &Path) -> EngineConfig {
+    pub fn engine(&self, data_dir: &Path, mode: MediaMode) -> EngineConfig {
         let [output, input, temp, user] = Self::work_dirs(data_dir);
         let path = |p: &Path| p.to_string_lossy().into_owned();
         let mut args: Vec<String> = ["main.py", "--port", "${PORT}", "--listen", "127.0.0.1", "--disable-auto-launch", "--use-pytorch-cross-attention"]
@@ -123,11 +139,13 @@ impl MediaConfig {
         if let Some(yaml) = &self.model_paths {
             args.extend(["--extra-model-paths-config".to_string(), path(yaml)]);
         }
-        if let Some(gb) = self.reserve_vram_gb {
-            args.extend(["--reserve-vram".to_string(), gb.to_string()]);
-        }
-        if let Some(gb) = self.cache_ram_gb {
-            args.extend(["--cache-ram".to_string(), gb.to_string()]);
+        if mode == MediaMode::Gentle {
+            if let Some(gb) = self.reserve_vram_gb {
+                args.extend(["--reserve-vram".to_string(), gb.to_string()]);
+            }
+            if let Some(gb) = self.cache_ram_gb {
+                args.extend(["--cache-ram".to_string(), gb.to_string()]);
+            }
         }
         EngineConfig {
             id: MEDIA_ENGINE_ID.into(),
@@ -156,6 +174,12 @@ impl MediaConfig {
 
 fn default_media_port() -> u16 {
     18188
+}
+fn default_gentle_reserve() -> Option<f32> {
+    Some(2.0)
+}
+fn default_media_ram_floor() -> u64 {
+    4096
 }
 fn default_media_memory() -> u64 {
     9000
@@ -403,7 +427,8 @@ impl Config {
         if let Some(media) = &self.media
             && !self.engines.iter().any(|e| e.id == MEDIA_ENGINE_ID)
         {
-            self.engines.push(media.engine(&self.data_dir));
+            // Registered as Full; the queue swaps in the Gentle flags before a cold start when a person is at the machine.
+            self.engines.push(media.engine(&self.data_dir, MediaMode::Full));
         }
     }
 
@@ -522,7 +547,7 @@ reserve_vram_gb = 2.5
 cache_ram_gb = 8
 port = 18190
 ");
-        let engine = cfg.media.as_ref().unwrap().engine(&cfg.data_dir);
+        let engine = cfg.media.as_ref().unwrap().engine(&cfg.data_dir, MediaMode::Gentle);
         assert_eq!(engine.id, MEDIA_ENGINE_ID);
         assert_eq!(engine.port, 18190);
         assert_eq!(engine.cwd, Some(PathBuf::from("comfy")));
@@ -548,11 +573,37 @@ port = 18190
     #[test]
     fn the_media_engine_uses_the_installs_own_python_unless_told_otherwise() {
         let cfg = media_config("");
-        let own = cfg.media.as_ref().unwrap().engine(&cfg.data_dir).command;
+        let own = cfg.media.as_ref().unwrap().engine(&cfg.data_dir, MediaMode::Full).command;
         assert!(own.starts_with("comfy") && own.to_string_lossy().contains("venv"), "{own:?}");
         let cfg = media_config("python = \"py/python\"
 ");
-        assert_eq!(cfg.media.as_ref().unwrap().engine(&cfg.data_dir).command, PathBuf::from("py/python"));
+        assert_eq!(cfg.media.as_ref().unwrap().engine(&cfg.data_dir, MediaMode::Full).command, PathBuf::from("py/python"));
+    }
+
+    #[test]
+    fn gentle_leaves_room_for_the_desktop_and_full_uses_comfyuis_own_defaults() {
+        let cfg = media_config("reserve_vram_gb = 3.0\ncache_ram_gb = 6\n");
+        let media = cfg.media.as_ref().unwrap();
+        let has = |mode, flag: &str| media.engine(&cfg.data_dir, mode).args.iter().any(|a| a == flag);
+        assert!(has(MediaMode::Gentle, "--reserve-vram") && has(MediaMode::Gentle, "--cache-ram"));
+        assert!(!has(MediaMode::Full, "--reserve-vram") && !has(MediaMode::Full, "--cache-ram"), "Full passes neither flag");
+        let gentle = media.engine(&cfg.data_dir, MediaMode::Gentle).args;
+        let at = gentle.iter().position(|a| a == "--reserve-vram").unwrap();
+        assert_eq!(gentle[at + 1], "3");
+        // Everything else is the same in both modes, so a switch changes only how much of the machine ComfyUI takes.
+        let strip = |mut a: Vec<String>| {
+            a.retain(|x| !["--reserve-vram", "3", "--cache-ram", "6"].contains(&x.as_str()));
+            a
+        };
+        assert_eq!(strip(gentle), media.engine(&cfg.data_dir, MediaMode::Full).args);
+    }
+
+    #[test]
+    fn a_media_section_with_no_resource_settings_still_reserves_video_memory_while_gentle() {
+        let cfg = media_config("");
+        let media = cfg.media.as_ref().unwrap();
+        assert_eq!(media.reserve_vram_gb, Some(2.0));
+        assert_eq!(media.ram_floor_mb, 4096);
     }
 
     #[test]

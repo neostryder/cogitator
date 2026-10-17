@@ -27,6 +27,20 @@ pub struct Sample {
     /// Free and total video memory in MB; absent when the machine has no readable GPU.
     pub vram_free_mb: Option<u64>,
     pub vram_total_mb: Option<u64>,
+    /// RAM available to a new program in MB; absent where it cannot be read.
+    pub ram_free_mb: Option<u64>,
+}
+
+/// How a media job may use the machine right now (D-72). The gate decides; the queue acts on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaPlan {
+    /// Nothing starts and loaded media models are released: a game is running, the owner paused, or the machine has too
+    /// little free memory to start the engine cold.
+    Held(String),
+    /// A person is at the machine and the job is background work: run with a reserve and a RAM cap.
+    Gentle,
+    /// The machine is quiet, or a person started the job and is waiting for it.
+    Full,
 }
 
 /// Where the readings come from. The real one asks the operating system; a test supplies its own.
@@ -136,6 +150,37 @@ impl Gate {
         }
         let free = s.vram_free_mb?;
         (free < self.cfg.vram_headroom_mb).then(|| format!("only {free} MB of video memory is free"))
+    }
+
+    /// What keeps media work off the machine whatever its class: the owner's pause or a running game. A job that is already
+    /// running is interrupted for this and for nothing else; the person merely being present only makes it gentle.
+    pub fn media_hold(&self) -> Option<String> {
+        if let Some(left) = self.paused_for() {
+            return Some(format!("paused by the owner for {} more min", left.as_secs().div_ceil(60)));
+        }
+        self.sample().games.first().map(|game| format!("{game} is running"))
+    }
+
+    /// The state a media job of `class` runs in. `need_mb` is the engine's own memory and `ram_floor_mb` what must stay
+    /// available beyond it; both count only for a cold start (`loaded` false), since a loaded engine already holds its share.
+    pub fn media_plan(&self, class: Class, loaded: bool, need_mb: u64, ram_floor_mb: u64) -> MediaPlan {
+        if let Some(why) = self.media_hold() {
+            return MediaPlan::Held(why);
+        }
+        let s = self.sample();
+        if !loaded {
+            if let Some(free) = s.vram_free_mb
+                && free < self.cfg.vram_headroom_mb
+            {
+                return MediaPlan::Held(format!("only {free} MB of video memory is free and the desktop keeps {} MB", self.cfg.vram_headroom_mb));
+            }
+            if let Some(free) = s.ram_free_mb
+                && free < need_mb + ram_floor_mb
+            {
+                return MediaPlan::Held(format!("only {free} MB of memory is available and starting the engine needs {need_mb} MB plus {ram_floor_mb} MB for the desktop"));
+            }
+        }
+        if class == Class::Normal || s.idle_secs >= self.cfg.idle_secs { MediaPlan::Full } else { MediaPlan::Gentle }
     }
 
     pub fn status(&self) -> GateStatus {
@@ -335,7 +380,7 @@ mod system {
     impl super::Sensors for Sensors {
         fn sample(&self, games: &[String]) -> Sample {
             let (free, total) = vram().map_or((None, None), |(f, t)| (Some(f), Some(t)));
-            Sample { idle_secs: idle_secs(), games: running(games), vram_free_mb: free, vram_total_mb: total }
+            Sample { idle_secs: idle_secs(), games: running(games), vram_free_mb: free, vram_total_mb: total, ram_free_mb: crate::platform::available_ram_mb() }
         }
     }
 }
@@ -386,7 +431,7 @@ mod tests {
     }
 
     fn quiet() -> Sample {
-        Sample { idle_secs: 900, games: Vec::new(), vram_free_mb: Some(13000), vram_total_mb: Some(16303) }
+        Sample { idle_secs: 900, games: Vec::new(), vram_free_mb: Some(13000), vram_total_mb: Some(16303), ram_free_mb: Some(40000) }
     }
 
     #[test]
@@ -427,6 +472,47 @@ mod tests {
         let status = g.status();
         assert!(!status.open_for_background && status.open_for_interactive);
         assert_eq!(status.opens_in_secs, Some(290));
+    }
+
+    fn plan(g: &Gate, cell: &Arc<Mutex<Sample>>, edit: impl FnOnce(&mut Sample), class: Class, loaded: bool) -> MediaPlan {
+        edit(&mut cell.lock().unwrap());
+        g.last.lock().unwrap().take();
+        g.media_plan(class, loaded, 9000, 4096)
+    }
+
+    #[test]
+    fn media_work_runs_full_on_a_quiet_machine_and_gentle_beside_a_person() {
+        let (g, cell) = gate(quiet());
+        assert_eq!(plan(&g, &cell, |_| {}, Class::Low, false), MediaPlan::Full);
+        assert_eq!(plan(&g, &cell, |s| s.idle_secs = 10, Class::Low, false), MediaPlan::Gentle);
+        assert_eq!(plan(&g, &cell, |s| s.idle_secs = 299, Class::Low, true), MediaPlan::Gentle, "five minutes of quiet is the edge");
+        assert_eq!(plan(&g, &cell, |s| s.idle_secs = 300, Class::Low, true), MediaPlan::Full);
+        assert_eq!(plan(&g, &cell, |s| s.idle_secs = 10, Class::Normal, false), MediaPlan::Full, "a job a person started and waits on");
+    }
+
+    #[test]
+    fn a_game_or_a_pause_holds_media_work_whatever_its_class() {
+        let (g, cell) = gate(quiet());
+        let held = plan(&g, &cell, |s| s.games = vec!["Game.exe".into()], Class::Normal, true);
+        assert!(matches!(&held, MediaPlan::Held(why) if why.contains("Game.exe")), "{held:?}");
+        assert!(g.media_hold().is_some());
+        plan(&g, &cell, |s| s.games.clear(), Class::Normal, true);
+        assert!(g.media_hold().is_none());
+        g.pause(Duration::from_secs(600));
+        assert!(matches!(g.media_plan(Class::Normal, true, 9000, 4096), MediaPlan::Held(why) if why.contains("paused")));
+        assert!(g.media_hold().is_some());
+    }
+
+    #[test]
+    fn a_cold_start_waits_for_memory_but_a_loaded_engine_does_not() {
+        let (g, cell) = gate(quiet());
+        let few_ram = |s: &mut Sample| s.ram_free_mb = Some(12000);
+        assert!(matches!(plan(&g, &cell, few_ram, Class::Normal, false), MediaPlan::Held(why) if why.contains("12000 MB of memory")));
+        assert_eq!(plan(&g, &cell, |_| {}, Class::Normal, true), MediaPlan::Full, "it already holds its share");
+        let few_vram = |s: &mut Sample| (s.ram_free_mb, s.vram_free_mb) = (Some(40000), Some(2000));
+        assert!(matches!(plan(&g, &cell, few_vram, Class::Normal, false), MediaPlan::Held(why) if why.contains("video memory")));
+        let unreadable = |s: &mut Sample| (s.ram_free_mb, s.vram_free_mb) = (None, None);
+        assert_eq!(plan(&g, &cell, unreadable, Class::Normal, false), MediaPlan::Full, "no reading is not a reason to hold");
     }
 
     #[test]

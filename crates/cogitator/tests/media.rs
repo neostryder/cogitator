@@ -63,6 +63,7 @@ fn media_config(model_dirs: Vec<PathBuf>, keep_results_secs: u64) -> MediaConfig
         startup_timeout_secs: 20,
         reserve_vram_gb: None,
         cache_ram_gb: None,
+        ram_floor_mb: 0,
         keep_results_secs,
     }
 }
@@ -497,4 +498,227 @@ async fn old_results_are_deleted_after_the_keep_time() {
     queue.sweep_now();
     assert!(queue.view("forge", &id).is_none(), "a job past its keep time is forgotten");
     assert!(!h.dir.join("media/jobs").join(&id).exists(), "and its files are deleted");
+}
+
+// ---- Gentle and Full: the engine is started from the real `[media]` settings, with the fake binary standing in for Python. ----
+
+use cogitator::gate::{Gate, Sample, Sensors};
+use std::sync::Mutex;
+
+/// Sensors a test moves by hand.
+struct Dial(Arc<Mutex<Sample>>);
+
+impl Sensors for Dial {
+    fn sample(&self, _games: &[String]) -> Sample {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+fn dialed_gate(idle_secs: u64) -> (Arc<Gate>, Arc<Mutex<Sample>>) {
+    let cell = Arc::new(Mutex::new(Sample { idle_secs, ..Default::default() }));
+    let cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: vec!["Game.exe".into()], notify: false };
+    (Arc::new(Gate::with_sensors(cfg, Box::new(Dial(cell.clone())))), cell)
+}
+
+/// A node whose media engine is built by `MediaConfig::engine` (so it carries the real Gentle or Full flags) and whose
+/// "ComfyUI" is the fake binary, which serves its own command line back at `/argv`.
+async fn mode_node(tag: &str, gate: Option<Arc<Gate>>) -> Harness {
+    let dir = std::env::temp_dir().join(format!("cog-media-{}-{}", tag, std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    let comfy_port = free_port();
+    let mut media = media_config(vec![dir.join("models")], 3600);
+    media.comfyui_dir = dir.clone();
+    media.python = Some(PathBuf::from(env!("CARGO_BIN_EXE_fake_engine")));
+    media.port = comfy_port;
+    media.reserve_vram_gb = Some(2.5);
+    media.cache_ram_gb = Some(6);
+    let mut cfg = Config {
+        listen: "127.0.0.1:0".into(),
+        name: Some("test".into()),
+        peers: Vec::new(),
+        data_dir: dir.clone(),
+        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000 },
+        engines: Vec::new(),
+        roles: Vec::new(),
+        register: Default::default(),
+        register_port_base: free_port(),
+        gate: None,
+        media: Some(media),
+    };
+    cfg.add_media_engine();
+    cfg.validate().unwrap();
+    let keys_path = dir.join("keys.json");
+    let mut store = KeyStore::open(&keys_path).unwrap();
+    let infer = store.create("forge", Scope::Infer).unwrap();
+    let other = store.create("agent", Scope::Infer).unwrap();
+    let low = store.create_with_class("forge-low", Scope::Infer, Class::Low).unwrap();
+    let manager = Manager::with_gate(&cfg, gate);
+    let state = gateway::app_state(manager.clone(), keys_path).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });
+    Harness { base, infer, other, low, client: reqwest::Client::new(), dir, manager, comfy_port }
+}
+
+impl Harness {
+    /// Runs one job to the end as `key` and returns it.
+    async fn run_as(&self, key: &str, prompt: &str) -> Value {
+        let resp = self.submit_as(key, json!({"prompt": prompt})).await;
+        let id = resp.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string();
+        let until = Instant::now() + Duration::from_secs(40);
+        loop {
+            let job: Value = self.job_as(key, &id).await.json().await.unwrap();
+            if ["done", "failed", "cancelled"].contains(&job["state"].as_str().unwrap()) {
+                return job;
+            }
+            assert!(Instant::now() < until, "{job}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The command line the running "ComfyUI" was started with.
+    async fn engine_args(&self) -> Vec<String> {
+        let doc: Value = self.client.get(format!("http://127.0.0.1:{}/argv", self.comfy_port)).send().await.unwrap().json().await.unwrap();
+        doc["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect()
+    }
+
+    fn engine_pid(&self) -> u32 {
+        self.manager.engine_procs().iter().find(|p| p.id == MEDIA_ENGINE_ID).expect("the media engine is running").pid
+    }
+
+    async fn freed(&self) -> u64 {
+        let doc: Value = self.client.get(format!("http://127.0.0.1:{}/freed", self.comfy_port)).send().await.unwrap().json().await.unwrap();
+        doc["count"].as_u64().unwrap()
+    }
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+#[tokio::test]
+async fn a_cold_background_job_starts_gentle_and_a_cold_foreground_job_starts_full() {
+    let h = mode_node("mode-cold", None).await;
+    assert_eq!(h.run_as(&h.low, "background").await["state"], "done");
+    let args = h.engine_args().await;
+    assert!(has_flag(&args, "--reserve-vram") && has_flag(&args, "--cache-ram"), "Gentle leaves room for the desktop: {args:?}");
+    assert!(args.windows(2).any(|w| w[0] == "--reserve-vram" && w[1] == "2.5"));
+    for forbidden in ["--highvram", "--gpu-only", "--novram", "--disable-dynamic-vram"] {
+        assert!(!has_flag(&args, forbidden), "{forbidden} would turn dynamic VRAM off");
+    }
+
+    assert_eq!(h.manager.unload(MEDIA_ENGINE_ID).await, cogitator::manager::Unload::Done);
+    assert_eq!(h.run_as(&h.infer, "foreground").await["state"], "done");
+    let args = h.engine_args().await;
+    assert!(!has_flag(&args, "--reserve-vram") && !has_flag(&args, "--cache-ram"), "Full uses ComfyUI's own defaults: {args:?}");
+}
+
+#[tokio::test]
+async fn a_full_engine_is_restarted_gentle_for_a_background_job_but_never_restarted_to_go_faster() {
+    let h = mode_node("mode-switch", None).await;
+    assert_eq!(h.run_as(&h.infer, "foreground").await["state"], "done");
+    assert!(!has_flag(&h.engine_args().await, "--reserve-vram"));
+    let full_pid = h.engine_pid();
+
+    assert_eq!(h.run_as(&h.low, "background").await["state"], "done");
+    let gentle_pid = h.engine_pid();
+    assert_ne!(gentle_pid, full_pid, "a background job restarts a Full engine in Gentle");
+    assert!(has_flag(&h.engine_args().await, "--reserve-vram"));
+
+    assert_eq!(h.run_as(&h.infer, "foreground again").await["state"], "done");
+    assert_eq!(h.engine_pid(), gentle_pid, "a cold start for speed is not worth the wait; the Gentle engine serves the foreground job");
+    assert!(has_flag(&h.engine_args().await, "--reserve-vram"));
+}
+
+#[tokio::test]
+async fn with_a_gate_the_person_at_the_desk_decides_between_gentle_and_full() {
+    let (gate, dial) = dialed_gate(10);
+    let h = mode_node("mode-gate", Some(gate)).await;
+    assert_eq!(h.run_as(&h.low, "while he works").await["state"], "done");
+    assert!(has_flag(&h.engine_args().await, "--reserve-vram"), "a person is at the machine");
+    let pid = h.engine_pid();
+
+    dial.lock().unwrap().idle_secs = 900;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(h.run_as(&h.low, "after he leaves").await["state"], "done");
+    assert_eq!(h.engine_pid(), pid, "the warm Gentle engine keeps going when he leaves");
+
+    h.manager.unload(MEDIA_ENGINE_ID).await;
+    assert_eq!(h.run_as(&h.low, "cold while he is away").await["state"], "done");
+    assert!(!has_flag(&h.engine_args().await, "--reserve-vram"), "started cold with nobody there, it takes the whole card");
+
+    dial.lock().unwrap().idle_secs = 5;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let before = h.engine_pid();
+    assert_eq!(h.run_as(&h.low, "he is back").await["state"], "done");
+    assert_ne!(h.engine_pid(), before, "he came back, so the Full engine is replaced by a Gentle one for background work");
+    assert!(has_flag(&h.engine_args().await, "--reserve-vram"));
+}
+
+#[tokio::test]
+async fn a_pause_holds_every_job_and_the_engine_lets_go_of_its_models_without_stopping() {
+    let (gate, _dial) = dialed_gate(900);
+    let h = mode_node("mode-pause", Some(gate.clone())).await;
+    assert_eq!(h.run_as(&h.infer, "warm up").await["state"], "done");
+    assert_eq!(h.freed().await, 0);
+    let pid = h.engine_pid();
+
+    gate.pause(Duration::from_secs(600));
+    let id = h.submit(json!({"prompt": "during the pause"})).await["id"].as_str().unwrap().to_string();
+    let held = h.wait_for(&id, &["held", "done", "failed"], 20).await;
+    assert_eq!(held["state"], "held", "{held}");
+    assert!(held["held_reason"].as_str().unwrap().contains("paused"), "{held}");
+    assert!(h.freed().await >= 1, "the models are released so the card is free");
+    assert!(h.manager.is_loaded(MEDIA_ENGINE_ID) && h.engine_pid() == pid, "the process stays, so the next job does not pay for Python's start");
+
+    gate.resume();
+    let done = h.wait_for(&id, &["done", "failed"], 40).await;
+    assert_eq!(done["state"], "done", "the job runs by itself once the pause ends: {done}");
+}
+
+#[tokio::test]
+async fn a_game_starting_interrupts_the_running_job_and_it_starts_over_when_the_game_closes() {
+    let (gate, dial) = dialed_gate(900);
+    let h = mode_node("mode-game", Some(gate)).await;
+    let id = h.submit(json!({"prompt": "a slow one"})).await["id"].as_str().unwrap().to_string();
+    h.wait_for(&id, &["running"], 30).await;
+
+    dial.lock().unwrap().games = vec!["Game.exe".into()];
+    let held = h.wait_for(&id, &["held", "done", "failed"], 20).await;
+    assert_eq!(held["state"], "held", "{held}");
+    let reason = held["held_reason"].as_str().unwrap();
+    assert!(reason.contains("interrupted") && reason.contains("Game.exe"), "{held}");
+    assert!(held["files"].as_array().unwrap().is_empty());
+    assert!(h.freed().await >= 1, "the game gets the card back");
+
+    dial.lock().unwrap().games.clear();
+    let done = h.wait_for(&id, &["done", "failed"], 40).await;
+    assert_eq!(done["state"], "done", "{done}");
+}
+
+#[tokio::test]
+async fn a_person_arriving_does_not_interrupt_a_running_job() {
+    let (gate, dial) = dialed_gate(900);
+    let h = mode_node("mode-arrive", Some(gate)).await;
+    let id = h.submit(json!({"prompt": "a slow one"})).await["id"].as_str().unwrap().to_string();
+    h.wait_for(&id, &["running"], 30).await;
+    dial.lock().unwrap().idle_secs = 0;
+    let done = h.wait_for(&id, &["done", "held", "failed"], 30).await;
+    assert_eq!(done["state"], "done", "Gentle is for the next start; a running job finishes undisturbed: {done}");
+}
+
+#[tokio::test]
+async fn a_cold_start_waits_while_memory_is_short() {
+    let (gate, dial) = dialed_gate(900);
+    dial.lock().unwrap().ram_free_mb = Some(3000);
+    let h = mode_node("mode-ram", Some(gate)).await;
+    let id = h.submit(json!({"prompt": "x"})).await["id"].as_str().unwrap().to_string();
+    let held = h.wait_for(&id, &["held", "done", "failed"], 20).await;
+    assert_eq!(held["state"], "held", "{held}");
+    assert!(held["held_reason"].as_str().unwrap().contains("memory"), "{held}");
+    assert!(!h.manager.is_loaded(MEDIA_ENGINE_ID), "nothing was started");
+    dial.lock().unwrap().ram_free_mb = Some(40000);
+    let done = h.wait_for(&id, &["done", "failed"], 40).await;
+    assert_eq!(done["state"], "done", "{done}");
 }

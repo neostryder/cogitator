@@ -436,6 +436,22 @@ impl Manager {
         self.engines.read().unwrap().values().any(|e| e.cfg.args.contains(&model))
     }
 
+    /// Gives an engine that is not running new settings (the media engine's flags change with how much of the machine it may
+    /// take), so the next start uses them. Refused (false) while the engine runs or when its id, port or memory differ.
+    pub async fn reconfigure(self: &Arc<Self>, cfg: EngineConfig) -> bool {
+        let _admit = self.admit.lock().await;
+        if self.is_loaded(&cfg.id) {
+            return false;
+        }
+        let mut engines = self.engines.write().unwrap();
+        let Some(old) = engines.get(&cfg.id) else { return false };
+        if old.cfg.port != cfg.port || old.cfg.memory_mb != cfg.memory_mb || old.child.lock().unwrap().is_some() {
+            return false;
+        }
+        engines.insert(cfg.id.clone(), Arc::new(Engine { cfg: always_on(cfg), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None) }));
+        true
+    }
+
     /// Makes a new engine servable without a restart. Returns false when the id or port is already taken.
     pub fn register(&self, cfg: EngineConfig) -> bool {
         let mut engines = self.engines.write().unwrap();

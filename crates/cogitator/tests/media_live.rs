@@ -33,6 +33,7 @@ async fn a_real_comfyui_makes_a_picture_through_the_queue() {
         startup_timeout_secs: 240,
         reserve_vram_gb: None,
         cache_ram_gb: None,
+        ram_floor_mb: 4096,
         keep_results_secs: 3600,
     };
     let mut cfg = Config {

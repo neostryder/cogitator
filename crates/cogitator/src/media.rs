@@ -6,9 +6,10 @@
 //! `done`, `failed` or `cancelled`. Held is not an error: the job retries by itself and says why it waits.
 
 use crate::comfy::{ComfyClient, ComfyError, OutputFile};
-use crate::manager::{LoadError, Manager};
+use crate::gate::MediaPlan;
+use crate::manager::{LoadError, Manager, Unload};
 use crate::recipes::{self, CREATE_MODELS, CREATE_RECIPE, CREATE_VERSION, CreateParams};
-use cogitator_core::config::MEDIA_ENGINE_ID;
+use cogitator_core::config::{MEDIA_ENGINE_ID, MediaConfig, MediaMode};
 use cogitator_core::keys::Class;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -113,6 +114,9 @@ pub struct MediaQueue {
 
 struct Inner {
     manager: Arc<Manager>,
+    media: MediaConfig,
+    /// The mode the running ComfyUI was started in; meaningful only while it is loaded.
+    mode: Mutex<Option<MediaMode>>,
     dir: PathBuf,
     comfy_output: PathBuf,
     model_dirs: Vec<PathBuf>,
@@ -164,6 +168,8 @@ impl MediaQueue {
                 comfy_output: root.join("comfyui").join("output"),
                 model_dirs: media.model_search_dirs(),
                 keep: Duration::from_secs(media.keep_results_secs),
+                media,
+                mode: Mutex::new(None),
                 manager,
                 jobs: Mutex::new(HashMap::new()),
                 seq: AtomicU64::new(0),
@@ -377,6 +383,16 @@ impl Inner {
             self.update(id, |j| j.state = JobState::Cancelled);
             return;
         }
+        let mode = match self.plan(class) {
+            MediaPlan::Held(why) => {
+                self.hold(id, format!("the machine is kept free right now: {why}"));
+                self.release_models().await;
+                return;
+            }
+            MediaPlan::Gentle => MediaMode::Gentle,
+            MediaPlan::Full => MediaMode::Full,
+        };
+        self.settle_mode(mode).await;
         let lease = match self.manager.ensure_loaded(MEDIA_ENGINE_ID, class).await {
             Ok(lease) => lease,
             Err(e @ (LoadError::Deferred | LoadError::NoCapacity | LoadError::GateClosed(_))) => {
@@ -386,12 +402,7 @@ impl Inner {
                     LoadError::GateClosed(why) => format!("the GPU is kept free right now: {why}"),
                     _ => e.to_string(),
                 };
-                self.update(id, |j| {
-                    j.attempts += 1;
-                    j.retry_at = Instant::now() + hold_backoff(j.attempts);
-                    j.state = JobState::Held;
-                    j.held = Some(reason);
-                });
+                self.hold(id, reason);
                 return;
             }
             Err(e) => {
@@ -414,8 +425,17 @@ impl Inner {
             j.held = None;
         });
         let client = ComfyClient::local(lease.port);
-        let outcome = self.generate(&client, id, &params, &cancel).await;
+        let preempted = Arc::new(AtomicBool::new(false));
+        let outcome = self.generate(&client, id, &params, &cancel, &preempted).await;
         drop(lease);
+        // A game or the owner's pause interrupts a running job; the person merely arriving does not (that is what Gentle is for).
+        // The job goes back to waiting and starts over when the machine is free again.
+        if matches!(outcome, Err(ComfyError::Cancelled)) && !cancel.load(Ordering::SeqCst) && preempted.load(Ordering::SeqCst) {
+            let why = self.preempting().unwrap_or_else(|| "a game or the owner's pause".to_string());
+            self.hold(id, format!("interrupted: {why}"));
+            self.release_models().await;
+            return;
+        }
         match outcome {
             Ok((files, provenance)) => {
                 self.update(id, |j| {
@@ -434,11 +454,76 @@ impl Inner {
         }
     }
 
-    async fn generate(&self, client: &ComfyClient, id: &str, params: &CreateParams, cancel: &Arc<AtomicBool>) -> Result<(Vec<StoredFile>, Value), ComfyError> {
+    /// Why media work must stop now: the owner's pause or a running game. Without a gate nothing does.
+    fn preempting(&self) -> Option<String> {
+        self.manager.gate()?.media_hold()
+    }
+
+    /// The state this job runs in. Without a gate nothing senses the person, so a background job runs Gentle and a job someone
+    /// started and waits on runs Full.
+    fn plan(&self, class: Class) -> MediaPlan {
+        match self.manager.gate() {
+            Some(gate) => gate.media_plan(class, self.manager.is_loaded(MEDIA_ENGINE_ID), self.media.memory_mb, self.media.ram_floor_mb),
+            None if class == Class::Low => MediaPlan::Gentle,
+            None => MediaPlan::Full,
+        }
+    }
+
+    /// Puts ComfyUI into `wanted` before the job starts. The flags are fixed at launch, so a stopped engine is given the right
+    /// ones and a running one is restarted only to become gentler: a Full engine that a background job meets with the person at
+    /// the desk. Going the other way would cost a cold start (the models come off a hard disk) for speed nobody is waiting on.
+    async fn settle_mode(&self, wanted: MediaMode) {
+        let current = if self.manager.is_loaded(MEDIA_ENGINE_ID) { *self.mode.lock().unwrap() } else { None };
+        if current == Some(MediaMode::Full) && wanted == MediaMode::Gentle {
+            tracing::info!("restarting the media engine in Gentle mode because a person is at the machine");
+            if self.manager.unload(MEDIA_ENGINE_ID).await != Unload::Done {
+                return;
+            }
+        }
+        if self.manager.is_loaded(MEDIA_ENGINE_ID) {
+            return;
+        }
+        let configured = self.manager.reconfigure(self.media.engine(self.manager.data_dir(), wanted)).await;
+        *self.mode.lock().unwrap() = configured.then_some(wanted);
+    }
+
+    /// Asks ComfyUI to let go of its models and video memory without stopping the process, so a game gets the card back at once
+    /// and the next job reloads (from the disk cache) instead of paying for Python's start as well.
+    async fn release_models(&self) {
+        if self.manager.is_loaded(MEDIA_ENGINE_ID)
+            && let Some(engine) = self.manager.engine_config(MEDIA_ENGINE_ID)
+        {
+            let _ = ComfyClient::local(engine.port).free().await;
+        }
+    }
+
+    /// Sends a job back to waiting with the reason, retrying after a backoff that grows with each hold.
+    fn hold(&self, id: &str, reason: String) {
+        self.update(id, |j| {
+            j.attempts += 1;
+            j.retry_at = Instant::now() + hold_backoff(j.attempts);
+            j.state = JobState::Held;
+            j.held = Some(reason);
+        });
+    }
+
+    async fn generate(&self, client: &ComfyClient, id: &str, params: &CreateParams, cancel: &Arc<AtomicBool>, preempted: &Arc<AtomicBool>) -> Result<(Vec<StoredFile>, Value), ComfyError> {
         let graph = recipes::create_graph(params, &format!("cogitator/{id}"));
         let prompt_id = client.submit(&graph).await?;
         let flag = cancel.clone();
-        let outputs = client.wait(&prompt_id, JOB_DEADLINE, move || flag.load(Ordering::SeqCst)).await?;
+        let manager = self.manager.clone();
+        let preempted = preempted.clone();
+        let stop = move || {
+            if flag.load(Ordering::SeqCst) {
+                return true;
+            }
+            let hold = manager.gate().is_some_and(|g| g.media_hold().is_some());
+            if hold {
+                preempted.store(true, Ordering::SeqCst);
+            }
+            hold
+        };
+        let outputs = client.wait(&prompt_id, JOB_DEADLINE, stop).await?;
         if outputs.is_empty() {
             return Err(ComfyError::Failed("the job finished without saving anything".into()));
         }

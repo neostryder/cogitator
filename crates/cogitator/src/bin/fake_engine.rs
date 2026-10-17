@@ -38,7 +38,10 @@ struct Fake {
 
 #[tokio::main]
 async fn main() {
-    let args = Args::parse();
+    // The real ComfyUI's command line (`main.py --listen ...`) is also handed to this binary in the media tests, so only the
+    // flags this binary knows are parsed; the rest is served back from /argv for a test to read.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let args = Args::parse_from(std::iter::once("fake_engine".to_string()).chain(known_flags(&argv)));
     tokio::time::sleep(Duration::from_millis(args.startup_delay_ms)).await;
     let app = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
@@ -49,9 +52,27 @@ async fn main() {
         .route("/load", get(load))
         .route("/classify", post(classify))
         .with_state(Fake { name: args.name, crash: args.crash_on_chat, busy: args.busy })
-        .merge(comfy_routes());
+        .merge(comfy_routes(argv));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await.expect("bind");
     axum::serve(listener, app).await.expect("serve");
+}
+
+/// The arguments this binary parses, with everything else dropped: `--port N`, `--startup-delay-ms N`, `--name S`, and the two switches.
+fn known_flags(argv: &[String]) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--port" | "--startup-delay-ms" | "--name" if i + 1 < argv.len() => {
+                kept.extend([argv[i].clone(), argv[i + 1].clone()]);
+                i += 1;
+            }
+            "--crash-on-chat" | "--busy" => kept.push(argv[i].clone()),
+            _ => {}
+        }
+        i += 1;
+    }
+    kept
 }
 
 async fn chat(State(Fake { name, crash, busy }): State<Fake>, Json(body): Json<Value>) -> Response {
@@ -137,8 +158,9 @@ struct Comfy {
     freed: Arc<AtomicU64>,
 }
 
-fn comfy_routes() -> Router {
+fn comfy_routes(argv: Vec<String>) -> Router {
     Router::new()
+        .route("/argv", get(move || async move { Json(json!({"args": argv})) }))
         .route("/system_stats", get(|| async { Json(json!({"system": {"comfyui_version": "fake-0.0"}, "devices": []})) }))
         .route("/prompt", post(comfy_prompt))
         .route("/history/{id}", get(comfy_history))

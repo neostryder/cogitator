@@ -71,6 +71,29 @@ fn system_ram_mb() -> u64 {
     }
 }
 
+/// RAM that can be handed to a program now, in MB (Windows' "available": free plus the cache it will give back).
+#[cfg(windows)]
+pub fn available_ram_mb() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: the struct is zeroed, its length field is set as the API requires, and the call only fills it in.
+    unsafe {
+        let mut s: MEMORYSTATUSEX = std::mem::zeroed();
+        s.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut s) != 0).then_some(s.ullAvailPhys / (1 << 20))
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn available_ram_mb() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    text.lines().find_map(|l| l.strip_prefix("MemAvailable:")).and_then(|r| r.trim().trim_end_matches("kB").trim().parse::<u64>().ok()).map(|kb| kb / 1024)
+}
+
+#[cfg(target_os = "macos")]
+pub fn available_ram_mb() -> Option<u64> {
+    None
+}
+
 #[cfg(target_os = "macos")]
 fn system_ram_mb() -> u64 {
     command_text("sysctl", &["-n", "hw.memsize"]).and_then(|s| s.parse::<u64>().ok()).map_or(0, |b| b / (1 << 20))
@@ -93,5 +116,14 @@ mod tests {
         assert!(p.ram_mb > 0, "system memory should be readable here");
         assert_eq!(p.unified, p.is_apple_silicon());
         assert_eq!(p, detect(), "the answer is read once");
+    }
+
+    #[test]
+    fn available_memory_is_readable_and_within_the_total() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let free = available_ram_mb().expect("available memory should be readable here");
+        assert!(free > 0 && free <= detect().ram_mb, "{free} MB available of {} MB", detect().ram_mb);
     }
 }

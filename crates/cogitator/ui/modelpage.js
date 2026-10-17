@@ -120,7 +120,8 @@ const route = {
   models: () => api('/api/v1/media/models').then((r) => r.models),
   bundles: () => api('/api/v1/media/bundles').then((r) => r.bundles),
   variants: (base) => api('/api/v1/media/variants?base=' + encodeURIComponent(base)),
-  profile: (id) => api('/api/v1/media/profile?id=' + encodeURIComponent(id)),
+  // Profiles are keyed by the plain repo id; the variants service prefixes Hugging Face ids with "hf:".
+  profile: (id) => api('/api/v1/media/profile?id=' + encodeURIComponent(id.replace(/^hf:/, ''))),
   samples: (model) => api('/api/v1/media/samples?model=' + encodeURIComponent(model)),
   render: (modelId) => api('/api/v1/media/samples/render', { method: 'POST', body: { model_id: modelId } }),
 };
@@ -144,7 +145,20 @@ const days = (iso) => (iso ? Date.parse(iso) : 0);
 // A profile list entry may be plain text or {text, source, confidence, quote}.
 function entry(x) {
   if (typeof x === 'string') return { text: x, source: 'stated' };
-  return { text: x.text || x.value || '', source: x.source || 'stated', quote: x.quote, confidence: x.confidence };
+  const raw = x.text ?? x.value;
+  return { text: typeof raw === 'string' ? raw : '', source: x.source || 'stated', quote: x.quote, confidence: x.confidence };
+}
+
+// The profile's quality signals are field objects whose value is {kind, name, value, inherited_from, attribution}.
+function qualityOf(p) {
+  const sigs = Array.isArray(p?.quality_signals) ? p.quality_signals : [];
+  const order = { leaderboard: 0, comparison_render: 1, maker_claim: 2 };
+  const rows = sigs.map((f) => ({ f, s: f.value || f })).filter(({ s }) => s && s.name)
+    .sort((a, b) => (order[a.s.kind] ?? 3) - (order[b.s.kind] ?? 3));
+  if (!rows.length) return null;
+  const { f, s } = rows[0];
+  const val = s.value == null ? '' : typeof s.value === 'object' ? JSON.stringify(s.value) : String(s.value);
+  return { text: val ? `${s.name}: ${val}` : s.name, source: f.source || 'stated', quote: f.quote };
 }
 
 // The mark beside a value: stated values carry none, computed ones say so, and a guess carries the sentence that supports it.
@@ -184,7 +198,7 @@ const requirement = (r) => (T.needs[r] ? r : 'other');
 const KNOWN_SPECS = ['uncensored', 'abliterated', 'distilled', 'few-step', 'anime', 'photoreal', 'text-rendering', 'multilingual', 'roleplay'];
 function specialties(v, profiles) {
   const p = profiles.get(v.id);
-  if (p && Array.isArray(p.specializations)) return p.specializations.map((s) => (typeof s === 'string' ? s : s.tag || s.label)).filter(Boolean);
+  if (p && Array.isArray(p.specializations)) return p.specializations.map((s) => (typeof s === 'string' ? s : s.tag || s.value?.tag || s.label)).filter(Boolean);
   return (v.tags || []).map((t) => t.toLowerCase()).filter((t) => KNOWN_SPECS.includes(t));
 }
 
@@ -268,7 +282,7 @@ class CabModel extends HTMLElement {
     if (this.fixture) return;
     try {
       const p = await route.profile(id);
-      if (p && (p.status === 'queued' || p.queued)) throw Object.assign(new Error('queued'), { queued: true });
+      if (p && (p.state === 'queued' || p.status === 'queued' || p.queued)) throw Object.assign(new Error('queued'), { queued: true });
       this.profiles.set(id, p);
       if (main) this.profileState = 'ok';
     } catch (e) {
@@ -532,9 +546,8 @@ class CabModel extends HTMLElement {
       ['size', ({ tier }) => (tier ? cell(gb(tier.size_bytes), { n: -tier.size_bytes, mark: T.marks.est, tip: T.tipEstSize }) : cell(T.missingValue))],
       ['memory', ({ tier }) => (tier ? cell(gb(tier.size_bytes + 1.6e9), { n: -(tier.size_bytes + 1.6e9), mark: T.marks.est, tip: T.tipEstMemory }) : cell(T.missingValue))],
       ['quality', ({ p }) => {
-        if (!p?.quality) return cell(T.missingValue);
-        const q = entry(p.quality);
-        if (!q.text || (q.source === 'inferred' && !q.quote)) return cell(T.missingValue);
+        const q = qualityOf(p);
+        if (!q || !q.text || (q.source === 'inferred' && !q.quote)) return cell(T.missingValue);
         return cell(q.text, { source: q.source, quote: q.quote });
       }],
       ['specialty', ({ v }) => cell(specialties(v, this.profiles).join(', ') || T.missingValue)],

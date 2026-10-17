@@ -1,4 +1,4 @@
-//! A stand-in engine for tests: health, chat (plain and streamed) and embeddings on one port.
+//! A stand-in engine for tests: health, chat (plain and streamed), embeddings, and enough of ComfyUI's API to run a job, on one port.
 
 use axum::extract::State;
 use axum::response::sse::{Event, Sse};
@@ -8,7 +8,10 @@ use axum::{Json, Router};
 use clap::Parser;
 use futures_util::stream;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 struct Args {
@@ -45,7 +48,8 @@ async fn main() {
         .route("/whoami", get(whoami))
         .route("/load", get(load))
         .route("/classify", post(classify))
-        .with_state(Fake { name: args.name, crash: args.crash_on_chat, busy: args.busy });
+        .with_state(Fake { name: args.name, crash: args.crash_on_chat, busy: args.busy })
+        .merge(comfy_routes());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await.expect("bind");
     axum::serve(listener, app).await.expect("serve");
 }
@@ -107,4 +111,112 @@ async fn transcribe(State(Fake { name, .. }): State<Fake>, body: axum::body::Byt
 
 async fn embeddings(State(Fake { name, .. }): State<Fake>, Json(body): Json<Value>) -> Json<Value> {
     Json(json!({"model": body.get("model"), "served_by": name, "data": [{"embedding": [0.1, 0.2, 0.3]}]}))
+}
+
+/// One job in the pretend ComfyUI. A prompt containing "slow" takes three seconds (long enough to cancel), one containing
+/// "boom" fails, and a graph naming any model but the Klein file is refused, like the real thing.
+struct ComfyJob {
+    started: Instant,
+    run_for: Duration,
+    fail: bool,
+    interrupted: bool,
+    deleted: bool,
+    prefix: String,
+}
+
+impl ComfyJob {
+    fn finished(&self) -> bool {
+        !self.deleted && (self.interrupted || self.started.elapsed() >= self.run_for)
+    }
+}
+
+#[derive(Clone, Default)]
+struct Comfy {
+    jobs: Arc<Mutex<HashMap<String, ComfyJob>>>,
+    next: Arc<AtomicU64>,
+    freed: Arc<AtomicU64>,
+}
+
+fn comfy_routes() -> Router {
+    Router::new()
+        .route("/system_stats", get(|| async { Json(json!({"system": {"comfyui_version": "fake-0.0"}, "devices": []})) }))
+        .route("/prompt", post(comfy_prompt))
+        .route("/history/{id}", get(comfy_history))
+        .route("/view", get(comfy_view))
+        .route("/queue", get(comfy_queue).post(comfy_queue_delete))
+        .route("/interrupt", post(comfy_interrupt))
+        .route("/free", post(comfy_free))
+        .route("/freed", get(comfy_freed))
+        .with_state(Comfy::default())
+}
+
+async fn comfy_prompt(State(c): State<Comfy>, Json(body): Json<Value>) -> Response {
+    let graph = &body["prompt"];
+    let unet = graph["unet"]["inputs"]["unet_name"].as_str().unwrap_or("");
+    if unet != "flux-2-klein-4b.safetensors" {
+        let refusal = json!({
+            "error": {"message": "Prompt outputs failed validation", "details": ""},
+            "node_errors": {"unet": {"errors": [{"message": "Value not in list", "details": format!("unet_name: '{unet}' not in the model list")}]}},
+        });
+        return (axum::http::StatusCode::BAD_REQUEST, Json(refusal)).into_response();
+    }
+    let text = graph["pos"]["inputs"]["text"].as_str().unwrap_or("");
+    let id = format!("p{}", c.next.fetch_add(1, Ordering::SeqCst));
+    let job = ComfyJob {
+        started: Instant::now(),
+        run_for: Duration::from_millis(if text.contains("slow") { 3000 } else { 100 }),
+        fail: text.contains("boom"),
+        interrupted: false,
+        deleted: false,
+        prefix: graph["save"]["inputs"]["filename_prefix"].as_str().unwrap_or("fake").to_string(),
+    };
+    c.jobs.lock().unwrap().insert(id.clone(), job);
+    Json(json!({"prompt_id": id, "number": 0, "node_errors": {}})).into_response()
+}
+
+async fn comfy_history(State(c): State<Comfy>, axum::extract::Path(id): axum::extract::Path<String>) -> Json<Value> {
+    let jobs = c.jobs.lock().unwrap();
+    let Some(job) = jobs.get(&id).filter(|j| j.finished()) else { return Json(json!({})) };
+    if job.interrupted || job.fail {
+        let (kind, text) = if job.interrupted { ("InterruptProcessingException", "Processing interrupted") } else { ("OutOfMemoryError", "CUDA out of memory") };
+        return Json(json!({id: {"status": {"completed": false, "status_str": "error", "messages": [["execution_error", {"exception_type": kind, "exception_message": text}]]}, "outputs": {}}}));
+    }
+    let (subfolder, stem) = job.prefix.rsplit_once('/').unwrap_or(("", job.prefix.as_str()));
+    let image = json!({"filename": format!("{stem}_00001_.png"), "subfolder": subfolder, "type": "output"});
+    Json(json!({id: {"status": {"completed": true, "status_str": "success", "messages": []}, "outputs": {"save": {"images": [image]}}}}))
+}
+
+async fn comfy_view(axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Response {
+    let mut bytes = b"\x89PNG\r\n\x1a\nfake image ".to_vec();
+    bytes.extend_from_slice(q.get("filename").map(String::as_bytes).unwrap_or(b""));
+    bytes.into_response()
+}
+
+async fn comfy_queue(State(c): State<Comfy>) -> Json<Value> {
+    let jobs = c.jobs.lock().unwrap();
+    let running: Vec<Value> = jobs.iter().filter(|(_, j)| !j.deleted && !j.finished()).map(|(id, _)| json!([0, id, {}, {}, []])).collect();
+    Json(json!({"queue_running": running, "queue_pending": []}))
+}
+
+async fn comfy_queue_delete(State(c): State<Comfy>, Json(body): Json<Value>) {
+    let mut jobs = c.jobs.lock().unwrap();
+    for id in body["delete"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if let Some(job) = jobs.get_mut(id).filter(|j| !j.finished()) {
+            job.deleted = true;
+        }
+    }
+}
+
+async fn comfy_interrupt(State(c): State<Comfy>) {
+    for job in c.jobs.lock().unwrap().values_mut().filter(|j| !j.deleted && !j.finished()) {
+        job.interrupted = true;
+    }
+}
+
+async fn comfy_free(State(c): State<Comfy>) {
+    c.freed.fetch_add(1, Ordering::SeqCst);
+}
+
+async fn comfy_freed(State(c): State<Comfy>) -> Json<Value> {
+    Json(json!({"count": c.freed.load(Ordering::SeqCst)}))
 }

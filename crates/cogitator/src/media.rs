@@ -1,0 +1,635 @@
+//! The media job queue: accepts a request, holds it until the machine can run it, runs it on the ComfyUI engine the
+//! manager supervises, keeps the result, and records where it came from.
+//!
+//! ComfyUI runs one graph at a time, so one worker drains the queue. A job is `queued` until the engine is up, `held` while the
+//! manager says it must wait (a low-class job that would evict a language model, a closed gate, no room), `running`, and then
+//! `done`, `failed` or `cancelled`. Held is not an error: the job retries by itself and says why it waits.
+
+use crate::comfy::{ComfyClient, ComfyError, OutputFile};
+use crate::manager::{LoadError, Manager};
+use crate::recipes::{self, CREATE_MODELS, CREATE_RECIPE, CREATE_VERSION, CreateParams};
+use cogitator_core::config::MEDIA_ENGINE_ID;
+use cogitator_core::keys::Class;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How long one job may run before it is stopped.
+const JOB_DEADLINE: Duration = Duration::from_secs(30 * 60);
+/// The wait before a held job asks again, by how many times it has been held: 5 s, then 10, 20, 40 and 60.
+fn hold_backoff(attempts: u32) -> Duration {
+    Duration::from_secs((5u64 << attempts.saturating_sub(1).min(4)).min(60))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobState {
+    Queued,
+    Held,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl JobState {
+    pub fn finished(self) -> bool {
+        matches!(self, JobState::Done | JobState::Failed | JobState::Cancelled)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredFile {
+    name: String,
+    bytes: u64,
+    content_type: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Job {
+    id: String,
+    caller: String,
+    class: Class,
+    seq: u64,
+    task: String,
+    params: CreateParams,
+    state: JobState,
+    held: Option<String>,
+    error: Option<String>,
+    created: u64,
+    updated: u64,
+    files: Vec<StoredFile>,
+    provenance: Option<Value>,
+    #[serde(default)]
+    attempts: u32,
+    #[serde(skip)]
+    cancel: Arc<AtomicBool>,
+    #[serde(skip, default = "Instant::now")]
+    retry_at: Instant,
+}
+
+/// What a client sees of a job.
+#[derive(Debug, Clone, Serialize)]
+pub struct JobView {
+    pub id: String,
+    pub task: String,
+    pub state: JobState,
+    /// Why the job is waiting, while it is `held`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub created: u64,
+    pub updated: u64,
+    pub files: Vec<FileView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileView {
+    pub index: usize,
+    pub name: String,
+    pub bytes: u64,
+    pub content_type: String,
+    pub url: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SubmitError {
+    #[error("{0}")]
+    Invalid(String),
+}
+
+#[derive(Clone)]
+pub struct MediaQueue {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    manager: Arc<Manager>,
+    dir: PathBuf,
+    comfy_output: PathBuf,
+    model_dirs: Vec<PathBuf>,
+    keep: Duration,
+    jobs: Mutex<HashMap<String, Job>>,
+    seq: AtomicU64,
+    wake: tokio::sync::Notify,
+    worker_started: AtomicBool,
+    hashing: Mutex<HashSet<PathBuf>>,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn new_id() -> String {
+    let mut raw = [0u8; 6];
+    getrandom::fill(&mut raw).expect("the system random source");
+    format!("mj_{}", hex::encode(raw))
+}
+
+fn content_type(name: &str) -> &'static str {
+    match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        _ => "application/octet-stream",
+    }
+}
+
+impl MediaQueue {
+    /// Opens the queue under the manager's data folder, reloading jobs a restart interrupted or finished. `None` when the
+    /// host has no `[media]` engine.
+    pub fn open(manager: Arc<Manager>) -> Option<Self> {
+        let media = manager.media_config()?.clone();
+        let root = manager.data_dir().join("media");
+        for dir in cogitator_core::config::MediaConfig::work_dirs(manager.data_dir()) {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let queue = Self {
+            inner: Arc::new(Inner {
+                dir: root.join("jobs"),
+                comfy_output: root.join("comfyui").join("output"),
+                model_dirs: media.model_search_dirs(),
+                keep: Duration::from_secs(media.keep_results_secs),
+                manager,
+                jobs: Mutex::new(HashMap::new()),
+                seq: AtomicU64::new(0),
+                wake: tokio::sync::Notify::new(),
+                worker_started: AtomicBool::new(false),
+                hashing: Mutex::new(HashSet::new()),
+            }),
+        };
+        queue.inner.reload();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            queue.ensure_worker();
+        }
+        Some(queue)
+    }
+
+    fn ensure_worker(&self) {
+        if !self.inner.worker_started.swap(true, Ordering::SeqCst) {
+            tokio::spawn(run_worker(self.inner.clone()));
+        }
+    }
+
+    /// Accepts a request. The job starts as soon as the engine can take it.
+    pub fn submit(&self, caller: &str, class: Class, request: &Value) -> Result<JobView, SubmitError> {
+        let task = request["task"].as_str().unwrap_or("create");
+        if task != "create" {
+            return Err(SubmitError::Invalid(format!("unknown task {task:?}; this build offers: create")));
+        }
+        let params = CreateParams::from_request(request).map_err(SubmitError::Invalid)?;
+        let now = unix_now();
+        let job = Job {
+            id: new_id(),
+            caller: caller.to_string(),
+            class,
+            seq: self.inner.seq.fetch_add(1, Ordering::SeqCst),
+            task: task.to_string(),
+            params,
+            state: JobState::Queued,
+            held: None,
+            error: None,
+            created: now,
+            updated: now,
+            files: Vec::new(),
+            provenance: None,
+            attempts: 0,
+            cancel: Arc::default(),
+            retry_at: Instant::now(),
+        };
+        let view = self.inner.view_of(&job);
+        self.inner.save(&job);
+        self.inner.jobs.lock().unwrap().insert(job.id.clone(), job);
+        self.ensure_worker();
+        self.inner.wake.notify_one();
+        Ok(view)
+    }
+
+    /// A job, if `caller` owns it.
+    pub fn view(&self, caller: &str, id: &str) -> Option<JobView> {
+        let jobs = self.inner.jobs.lock().unwrap();
+        jobs.get(id).filter(|j| j.caller == caller).map(|j| self.inner.view_of(j))
+    }
+
+    /// The caller's jobs, newest first.
+    pub fn list(&self, caller: &str) -> Vec<JobView> {
+        let jobs = self.inner.jobs.lock().unwrap();
+        let mut mine: Vec<&Job> = jobs.values().filter(|j| j.caller == caller).collect();
+        mine.sort_by_key(|j| std::cmp::Reverse(j.seq));
+        mine.into_iter().map(|j| self.inner.view_of(j)).collect()
+    }
+
+    /// The bytes and type of one result file.
+    pub fn file(&self, caller: &str, id: &str, index: usize) -> Option<(Vec<u8>, String)> {
+        let stored = {
+            let jobs = self.inner.jobs.lock().unwrap();
+            let job = jobs.get(id).filter(|j| j.caller == caller)?;
+            job.files.get(index)?.clone()
+        };
+        let bytes = std::fs::read(self.inner.dir.join(id).join(&stored.name)).ok()?;
+        Some((bytes, stored.content_type))
+    }
+
+    /// Deletes finished jobs past their keep time now, instead of waiting for the worker's timer.
+    pub fn sweep_now(&self) {
+        self.inner.sweep();
+    }
+
+    /// Cancels a job. One that has not started is cancelled at once; a running one is interrupted and ends as `cancelled`.
+    pub fn cancel(&self, caller: &str, id: &str) -> Option<JobView> {
+        {
+            let jobs = self.inner.jobs.lock().unwrap();
+            let job = jobs.get(id).filter(|j| j.caller == caller)?;
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+        self.inner.update(id, |j| {
+            if matches!(j.state, JobState::Queued | JobState::Held) {
+                j.state = JobState::Cancelled;
+                j.held = None;
+            }
+        });
+        self.inner.wake.notify_one();
+        self.view(caller, id)
+    }
+}
+
+impl Inner {
+    fn view_of(&self, j: &Job) -> JobView {
+        JobView {
+            id: j.id.clone(),
+            task: j.task.clone(),
+            state: j.state,
+            held_reason: if j.state == JobState::Held { j.held.clone() } else { None },
+            error: j.error.clone(),
+            created: j.created,
+            updated: j.updated,
+            files: j
+                .files
+                .iter()
+                .enumerate()
+                .map(|(i, f)| FileView { index: i, name: f.name.clone(), bytes: f.bytes, content_type: f.content_type.clone(), url: format!("/api/v1/media/jobs/{}/files/{i}", j.id) })
+                .collect(),
+            provenance: j.provenance.clone(),
+        }
+    }
+
+    fn save(&self, job: &Job) {
+        let dir = self.dir.join(&job.id);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        if let Ok(text) = serde_json::to_vec_pretty(job) {
+            let tmp = dir.join("job.json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, dir.join("job.json"));
+            }
+        }
+    }
+
+    /// Changes a job under the lock, then writes it to disk. A change that would move a finished job to another state is
+    /// dropped whole, so a late result never overwrites a cancel.
+    fn update(&self, id: &str, change: impl FnOnce(&mut Job)) {
+        let snapshot = {
+            let mut jobs = self.jobs.lock().unwrap();
+            let Some(job) = jobs.get_mut(id) else { return };
+            let mut next = job.clone();
+            change(&mut next);
+            if job.state.finished() && next.state != job.state {
+                return;
+            }
+            next.updated = unix_now();
+            *job = next.clone();
+            next
+        };
+        self.save(&snapshot);
+    }
+
+    fn state_of(&self, id: &str) -> Option<JobState> {
+        self.jobs.lock().unwrap().get(id).map(|j| j.state)
+    }
+
+    /// Loads the jobs a previous run left on disk. Work that had not finished is queued again.
+    fn reload(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return };
+        let mut jobs = self.jobs.lock().unwrap();
+        for entry in entries.flatten() {
+            let Ok(text) = std::fs::read(entry.path().join("job.json")) else { continue };
+            let Ok(mut job) = serde_json::from_slice::<Job>(&text) else { continue };
+            if !job.state.finished() {
+                job.state = JobState::Queued;
+                job.held = None;
+            }
+            job.retry_at = Instant::now();
+            self.seq.fetch_max(job.seq + 1, Ordering::SeqCst);
+            jobs.insert(job.id.clone(), job);
+        }
+    }
+
+    /// The next job that may run now: normal-class before low-class, then oldest first. A held job waits out its backoff.
+    fn next_ready(&self) -> Option<String> {
+        let now = Instant::now();
+        let jobs = self.jobs.lock().unwrap();
+        jobs.values()
+            .filter(|j| match j.state {
+                JobState::Queued => true,
+                JobState::Held => j.retry_at <= now,
+                _ => false,
+            })
+            .min_by_key(|j| (j.class == Class::Low, j.seq))
+            .map(|j| j.id.clone())
+    }
+
+    /// Deletes finished jobs older than the keep time.
+    fn sweep(&self) {
+        let cutoff = unix_now().saturating_sub(self.keep.as_secs());
+        let stale: Vec<String> = {
+            let jobs = self.jobs.lock().unwrap();
+            jobs.values().filter(|j| j.state.finished() && j.updated < cutoff).map(|j| j.id.clone()).collect()
+        };
+        for id in stale {
+            self.jobs.lock().unwrap().remove(&id);
+            let _ = std::fs::remove_dir_all(self.dir.join(&id));
+        }
+    }
+
+    async fn process(self: &Arc<Self>, id: &str) {
+        let Some((class, params, cancel)) = ({
+            let jobs = self.jobs.lock().unwrap();
+            jobs.get(id).map(|j| (j.class, j.params.clone(), j.cancel.clone()))
+        }) else {
+            return;
+        };
+        if cancel.load(Ordering::SeqCst) {
+            self.update(id, |j| j.state = JobState::Cancelled);
+            return;
+        }
+        let lease = match self.manager.ensure_loaded(MEDIA_ENGINE_ID, class).await {
+            Ok(lease) => lease,
+            Err(e @ (LoadError::Deferred | LoadError::NoCapacity | LoadError::GateClosed(_))) => {
+                let reason = match &e {
+                    LoadError::Deferred => "waiting for a language model to finish, since this job would have to unload it".to_string(),
+                    LoadError::NoCapacity => "not enough memory is free right now".to_string(),
+                    LoadError::GateClosed(why) => format!("the GPU is kept free right now: {why}"),
+                    _ => e.to_string(),
+                };
+                self.update(id, |j| {
+                    j.attempts += 1;
+                    j.retry_at = Instant::now() + hold_backoff(j.attempts);
+                    j.state = JobState::Held;
+                    j.held = Some(reason);
+                });
+                return;
+            }
+            Err(e) => {
+                let why = match e {
+                    LoadError::NotFound => "the media engine is not configured on this host".to_string(),
+                    other => other.to_string(),
+                };
+                self.update(id, |j| {
+                    j.state = JobState::Failed;
+                    j.error = Some(why);
+                });
+                return;
+            }
+        };
+        if self.state_of(id).is_none_or(JobState::finished) {
+            return;
+        }
+        self.update(id, |j| {
+            j.state = JobState::Running;
+            j.held = None;
+        });
+        let client = ComfyClient::local(lease.port);
+        let outcome = self.generate(&client, id, &params, &cancel).await;
+        drop(lease);
+        match outcome {
+            Ok((files, provenance)) => {
+                self.update(id, |j| {
+                    j.state = JobState::Done;
+                    j.files = files;
+                    j.provenance = Some(provenance);
+                    j.error = None;
+                });
+                self.hash_models_in_background(id);
+            }
+            Err(ComfyError::Cancelled) => self.update(id, |j| j.state = JobState::Cancelled),
+            Err(e) => self.update(id, |j| {
+                j.state = JobState::Failed;
+                j.error = Some(e.to_string());
+            }),
+        }
+    }
+
+    async fn generate(&self, client: &ComfyClient, id: &str, params: &CreateParams, cancel: &Arc<AtomicBool>) -> Result<(Vec<StoredFile>, Value), ComfyError> {
+        let graph = recipes::create_graph(params, &format!("cogitator/{id}"));
+        let prompt_id = client.submit(&graph).await?;
+        let flag = cancel.clone();
+        let outputs = client.wait(&prompt_id, JOB_DEADLINE, move || flag.load(Ordering::SeqCst)).await?;
+        if outputs.is_empty() {
+            return Err(ComfyError::Failed("the job finished without saving anything".into()));
+        }
+        let job_dir = self.dir.join(id);
+        std::fs::create_dir_all(&job_dir).map_err(|e| ComfyError::Failed(format!("cannot keep the result: {e}")))?;
+        let mut stored = Vec::new();
+        for (i, file) in outputs.iter().enumerate() {
+            let bytes = client.fetch(file).await?;
+            let ext = Path::new(&file.filename).extension().and_then(|e| e.to_str()).unwrap_or("bin");
+            let name = format!("{i}.{ext}");
+            std::fs::write(job_dir.join(&name), &bytes).map_err(|e| ComfyError::Failed(format!("cannot keep the result: {e}")))?;
+            stored.push(StoredFile { content_type: content_type(&name).to_string(), bytes: bytes.len() as u64, name });
+            self.remove_engine_copy(file);
+        }
+        let engine_version = client.system_stats().await.ok().and_then(|s| s["system"]["comfyui_version"].as_str().map(str::to_string));
+        Ok((stored, self.provenance(params, engine_version)))
+    }
+
+    /// ComfyUI keeps the file it saved; the job folder holds the copy that matters, so the engine's is removed.
+    fn remove_engine_copy(&self, file: &OutputFile) {
+        let escapes = file.subfolder.contains("..") || file.subfolder.starts_with(['/', '\\']) || file.subfolder.contains(':');
+        if file.kind != "output" || file.filename.contains(['/', '\\']) || escapes {
+            return;
+        }
+        let _ = std::fs::remove_file(self.comfy_output.join(&file.subfolder).join(&file.filename));
+    }
+
+    fn provenance(&self, params: &CreateParams, engine_version: Option<String>) -> Value {
+        let models: Vec<Value> = CREATE_MODELS
+            .iter()
+            .map(|m| {
+                let found = find_model(&self.model_dirs, m.file);
+                let (size, modified) = found.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|md| (Some(md.len()), md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()))).unwrap_or((None, None));
+                let sha256 = found.as_ref().and_then(|p| self.cached_hash(p));
+                json!({"role": m.role, "file": m.file, "size": size, "modified": modified, "sha256": sha256})
+            })
+            .collect();
+        json!({
+            "recipe": CREATE_RECIPE,
+            "recipe_version": CREATE_VERSION,
+            "engine": {"name": "comfyui", "version": engine_version},
+            "models": models,
+            "loras": [],
+            "seed": params.seed,
+            "parameters": params.as_json(),
+        })
+    }
+
+    fn hash_cache_path(&self) -> PathBuf {
+        self.dir.join("model-hashes.json")
+    }
+
+    /// A model's hash if it was computed before for the same file (same path, size and modified time).
+    fn cached_hash(&self, path: &Path) -> Option<String> {
+        let cache: Value = serde_json::from_slice(&std::fs::read(self.hash_cache_path()).ok()?).ok()?;
+        let entry = cache.get(path.to_string_lossy().as_ref())?;
+        let md = std::fs::metadata(path).ok()?;
+        (entry["size"].as_u64() == Some(md.len()) && entry["modified"].as_u64() == mtime_secs(&md)).then(|| entry["sha256"].as_str().map(str::to_string))?
+    }
+
+    /// Hashes any model file the job used that has no cached hash yet, then fills the hashes into the job's provenance. A
+    /// model is several gigabytes, so this runs in the background; a job is already `done` while it works.
+    fn hash_models_in_background(self: &Arc<Self>, id: &str) {
+        let missing: Vec<PathBuf> = CREATE_MODELS
+            .iter()
+            .filter_map(|m| find_model(&self.model_dirs, m.file))
+            .filter(|p| self.cached_hash(p).is_none())
+            .filter(|p| self.hashing.lock().unwrap().insert(p.clone()))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let me = self.clone();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            for path in missing {
+                if let Some(sum) = sha256_file(&path) {
+                    me.remember_hash(&path, &sum);
+                }
+                me.hashing.lock().unwrap().remove(&path);
+            }
+            me.fill_hashes(&id);
+        });
+    }
+
+    fn remember_hash(&self, path: &Path, sum: &str) {
+        let Ok(md) = std::fs::metadata(path) else { return };
+        let mut cache: Value = std::fs::read(self.hash_cache_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
+        cache[path.to_string_lossy().as_ref()] = json!({"size": md.len(), "modified": mtime_secs(&md), "sha256": sum});
+        let _ = std::fs::create_dir_all(&self.dir);
+        let _ = std::fs::write(self.hash_cache_path(), serde_json::to_vec_pretty(&cache).unwrap_or_default());
+    }
+
+    fn fill_hashes(&self, id: &str) {
+        let hashes: Vec<Option<String>> = CREATE_MODELS.iter().map(|m| find_model(&self.model_dirs, m.file).and_then(|p| self.cached_hash(&p))).collect();
+        self.update(id, |j| {
+            if let Some(models) = j.provenance.as_mut().and_then(|p| p["models"].as_array_mut()) {
+                for (entry, hash) in models.iter_mut().zip(&hashes) {
+                    if entry["sha256"].is_null()
+                        && let Some(h) = hash
+                    {
+                        entry["sha256"] = json!(h);
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn mtime_secs(md: &std::fs::Metadata) -> Option<u64> {
+    md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs())
+}
+
+/// Looks for a model file by name under the configured folders, a few levels deep.
+fn find_model(dirs: &[PathBuf], file: &str) -> Option<PathBuf> {
+    fn walk(dir: &Path, file: &str, depth: u32) -> Option<PathBuf> {
+        let direct = dir.join(file);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if depth == 0 {
+            return None;
+        }
+        std::fs::read_dir(dir).ok()?.flatten().filter(|e| e.path().is_dir()).find_map(|e| walk(&e.path(), file, depth - 1))
+    }
+    dirs.iter().find_map(|d| walk(d, file, 4))
+}
+
+fn sha256_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+async fn run_worker(inner: Arc<Inner>) {
+    let mut last_sweep = Instant::now();
+    loop {
+        if let Some(id) = inner.next_ready() {
+            inner.process(&id).await;
+            // A held job should not spin: if everything left is held, the loop below sleeps until the next wake or tick.
+            if inner.state_of(&id) == Some(JobState::Held) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        } else {
+            tokio::select! {
+                _ = inner.wake.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+        if last_sweep.elapsed() > Duration::from_secs(600) {
+            inner.sweep();
+            last_sweep = Instant::now();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_held_job_waits_longer_each_time_up_to_a_minute() {
+        let waits: Vec<u64> = (1..=7).map(|n| hold_backoff(n).as_secs()).collect();
+        assert_eq!(waits, [5, 10, 20, 40, 60, 60, 60]);
+    }
+
+    #[test]
+    fn result_files_get_their_media_type() {
+        assert_eq!(content_type("0.png"), "image/png");
+        assert_eq!(content_type("0.JPG"), "image/jpeg");
+        assert_eq!(content_type("clip.mp4"), "video/mp4");
+        assert_eq!(content_type("x.bin"), "application/octet-stream");
+    }
+
+    #[test]
+    fn a_model_is_found_a_few_folders_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("a").join("b");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("m.safetensors"), b"abc").unwrap();
+        assert_eq!(find_model(&[dir.path().to_path_buf()], "m.safetensors"), Some(deep.join("m.safetensors")));
+        assert_eq!(find_model(&[dir.path().to_path_buf()], "other.safetensors"), None);
+        assert_eq!(sha256_file(&deep.join("m.safetensors")).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+}

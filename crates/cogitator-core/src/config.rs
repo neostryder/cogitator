@@ -28,6 +28,146 @@ pub struct Config {
     /// When the GPU may be used by engines marked `gated`. Unset, nothing is gated.
     #[serde(default)]
     pub gate: Option<GateConfig>,
+    /// Image, video and voice generation through a ComfyUI install Cogitator supervises. Unset, there is no media engine.
+    #[serde(default)]
+    pub media: Option<MediaConfig>,
+}
+
+/// The ComfyUI engine behind media generation. Cogitator starts it on demand on 127.0.0.1, keeps it for `idle_ttl_secs`
+/// after the last job, and never passes the flags that turn dynamic VRAM off, so the desktop keeps its share of the card.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MediaConfig {
+    /// The ComfyUI folder (the one holding `main.py`).
+    pub comfyui_dir: PathBuf,
+    /// The Python that runs it. Unset, the install's own `venv` is used.
+    #[serde(default)]
+    pub python: Option<PathBuf>,
+    /// An `extra_model_paths.yaml` pointing ComfyUI at the shared model folders.
+    #[serde(default)]
+    pub model_paths: Option<PathBuf>,
+    /// Folders searched (a few levels deep) for the model files a job names, so provenance can record each one's size and hash.
+    #[serde(default)]
+    pub model_dirs: Vec<PathBuf>,
+    #[serde(default = "default_media_port")]
+    pub port: u16,
+    /// What the engine counts for on the memory ledger while loaded, in MB.
+    #[serde(default = "default_media_memory")]
+    pub memory_mb: u64,
+    #[serde(default = "default_priority")]
+    pub priority: u8,
+    /// Seconds ComfyUI stays loaded after its last job. Long by default: a cold start reads the models from disk.
+    #[serde(default = "default_media_idle")]
+    pub idle_ttl_secs: u64,
+    #[serde(default = "default_media_startup")]
+    pub startup_timeout_secs: u64,
+    /// Video memory ComfyUI leaves free for the desktop, in GB (`--reserve-vram`).
+    #[serde(default)]
+    pub reserve_vram_gb: Option<f32>,
+    /// Cap on the RAM ComfyUI keeps for models it has moved off the GPU, in GB (`--cache-ram`).
+    #[serde(default)]
+    pub cache_ram_gb: Option<u32>,
+    /// Seconds a finished job's files are kept before they are deleted.
+    #[serde(default = "default_media_keep")]
+    pub keep_results_secs: u64,
+}
+
+pub const MEDIA_ENGINE_ID: &str = "comfyui";
+
+impl MediaConfig {
+    fn python_path(&self) -> PathBuf {
+        match &self.python {
+            Some(p) => p.clone(),
+            None if cfg!(windows) => self.comfyui_dir.join("venv").join("Scripts").join("python.exe"),
+            None => self.comfyui_dir.join("venv").join("bin").join("python"),
+        }
+    }
+
+    /// Where to look for the model files a job names: `model_dirs`, then every `base_path` in the model-paths file (the one
+    /// configured, or the `extra_model_paths.yaml` ComfyUI reads from its own folder), so provenance works without listing
+    /// folders twice. A relative `base_path` is taken from the file's own folder, as ComfyUI does.
+    pub fn model_search_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = self.model_dirs.clone();
+        let yaml = self.model_paths.clone().unwrap_or_else(|| self.comfyui_dir.join("extra_model_paths.yaml"));
+        if let Ok(text) = std::fs::read_to_string(&yaml) {
+            let home = yaml.parent().unwrap_or(Path::new("."));
+            for line in text.lines() {
+                let Some(value) = line.trim().strip_prefix("base_path:") else { continue };
+                let value = value.trim().trim_matches(['"', '\'']);
+                if !value.is_empty() {
+                    let path = PathBuf::from(value);
+                    dirs.push(if path.is_absolute() { path } else { home.join(path) });
+                }
+            }
+        }
+        dirs
+    }
+
+    /// The folders ComfyUI is pointed at for its own files, under Cogitator's data folder. ComfyUI refuses to start when
+    /// `--user-directory` does not exist, so whoever starts the engine creates these first.
+    pub fn work_dirs(data_dir: &Path) -> [PathBuf; 4] {
+        let work = data_dir.join("media").join("comfyui");
+        ["output", "input", "temp", "user"].map(|d| work.join(d))
+    }
+
+    /// The engine entry the manager supervises. The memory ledger and the idle sweep treat it like any other engine; it is not
+    /// gated, because the resource states (not the gate) decide how a media job shares the machine with the person at the desk.
+    pub fn engine(&self, data_dir: &Path) -> EngineConfig {
+        let [output, input, temp, user] = Self::work_dirs(data_dir);
+        let path = |p: &Path| p.to_string_lossy().into_owned();
+        let mut args: Vec<String> = ["main.py", "--port", "${PORT}", "--listen", "127.0.0.1", "--disable-auto-launch", "--use-pytorch-cross-attention"]
+            .map(String::from)
+            .into();
+        for (flag, dir) in [("--output-directory", &output), ("--input-directory", &input), ("--temp-directory", &temp), ("--user-directory", &user)] {
+            args.extend([flag.to_string(), path(dir)]);
+        }
+        if let Some(yaml) = &self.model_paths {
+            args.extend(["--extra-model-paths-config".to_string(), path(yaml)]);
+        }
+        if let Some(gb) = self.reserve_vram_gb {
+            args.extend(["--reserve-vram".to_string(), gb.to_string()]);
+        }
+        if let Some(gb) = self.cache_ram_gb {
+            args.extend(["--cache-ram".to_string(), gb.to_string()]);
+        }
+        EngineConfig {
+            id: MEDIA_ENGINE_ID.into(),
+            command: self.python_path(),
+            args,
+            port: self.port,
+            memory_mb: self.memory_mb,
+            priority: self.priority,
+            idle_ttl_secs: self.idle_ttl_secs,
+            health_path: "/system_stats".into(),
+            startup_timeout_secs: self.startup_timeout_secs,
+            cwd: Some(self.comfyui_dir.clone()),
+            env: [("PYTHONIOENCODING".to_string(), "utf-8".to_string())].into(),
+            env_files: Vec::new(),
+            resident: false,
+            serves: Vec::new(),
+            upstream_model: None,
+            passthrough: false,
+            elastic: false,
+            status_path: None,
+            body_defaults: Default::default(),
+            gated: false,
+        }
+    }
+}
+
+fn default_media_port() -> u16 {
+    18188
+}
+fn default_media_memory() -> u64 {
+    9000
+}
+fn default_media_idle() -> u64 {
+    1800
+}
+fn default_media_startup() -> u64 {
+    180
+}
+fn default_media_keep() -> u64 {
+    7 * 24 * 3600
 }
 
 /// The load gate for a desktop GPU: a gated engine loads only while the person is away, no game is running, and enough
@@ -252,9 +392,19 @@ pub enum ConfigError {
 impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path)?;
-        let cfg: Config = toml::from_str(&text)?;
+        let mut cfg: Config = toml::from_str(&text)?;
+        cfg.add_media_engine();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Puts the `[media]` ComfyUI engine among the engines, unless the file already declares one by that id.
+    pub fn add_media_engine(&mut self) {
+        if let Some(media) = &self.media
+            && !self.engines.iter().any(|e| e.id == MEDIA_ENGINE_ID)
+        {
+            self.engines.push(media.engine(&self.data_dir));
+        }
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -349,6 +499,97 @@ mod tests {
     fn a_role_naming_a_catalog_model_with_no_template_or_a_stranger_is_refused() {
         assert!(config("\"moss-transcribe-diarize\"", false).validate().is_err());
         assert!(config("\"no-such-model\"", true).validate().is_err());
+    }
+
+    fn media_config(extra: &str) -> Config {
+        let text = format!(
+            "listen = \"127.0.0.1:1\"
+data_dir = \"data\"
+[ledger]
+total_mb = 20000
+floor_mb = 0
+[media]
+comfyui_dir = \"comfy\"
+{extra}"
+        );
+        toml::from_str(&text).expect("test config parses")
+    }
+
+    #[test]
+    fn the_media_engine_runs_comfyui_on_localhost_with_dynamic_vram_left_on() {
+        let cfg = media_config("model_paths = \"models.yaml\"
+reserve_vram_gb = 2.5
+cache_ram_gb = 8
+port = 18190
+");
+        let engine = cfg.media.as_ref().unwrap().engine(&cfg.data_dir);
+        assert_eq!(engine.id, MEDIA_ENGINE_ID);
+        assert_eq!(engine.port, 18190);
+        assert_eq!(engine.cwd, Some(PathBuf::from("comfy")));
+        assert_eq!(engine.health_path, "/system_stats");
+        assert!(!engine.gated && !engine.resident, "the resource states decide how it shares the machine, not the gate");
+        assert_eq!(engine.args[0], "main.py");
+        let at = |flag: &str| engine.args.iter().position(|a| a == flag).unwrap_or_else(|| panic!("missing {flag}"));
+        assert_eq!(engine.args[at("--port") + 1], "${PORT}");
+        assert_eq!(engine.args[at("--listen") + 1], "127.0.0.1", "never reachable from the network");
+        assert_eq!(engine.args[at("--reserve-vram") + 1], "2.5");
+        assert_eq!(engine.args[at("--cache-ram") + 1], "8");
+        assert_eq!(engine.args[at("--extra-model-paths-config") + 1], "models.yaml");
+        assert!(engine.args.contains(&"--disable-auto-launch".to_string()));
+        for forbidden in ["--highvram", "--gpu-only", "--novram", "--disable-dynamic-vram"] {
+            assert!(!engine.args.contains(&forbidden.to_string()), "{forbidden} would turn dynamic VRAM off");
+        }
+        for dir in ["--output-directory", "--input-directory", "--temp-directory", "--user-directory"] {
+            let path = &engine.args[at(dir) + 1];
+            assert!(path.starts_with("data"), "{dir} belongs under Cogitator's data folder, not the install: {path}");
+        }
+    }
+
+    #[test]
+    fn the_media_engine_uses_the_installs_own_python_unless_told_otherwise() {
+        let cfg = media_config("");
+        let own = cfg.media.as_ref().unwrap().engine(&cfg.data_dir).command;
+        assert!(own.starts_with("comfy") && own.to_string_lossy().contains("venv"), "{own:?}");
+        let cfg = media_config("python = \"py/python\"
+");
+        assert_eq!(cfg.media.as_ref().unwrap().engine(&cfg.data_dir).command, PathBuf::from("py/python"));
+    }
+
+    #[test]
+    fn model_folders_come_from_the_config_and_the_model_paths_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = dir.path().join("extra_model_paths.yaml");
+        std::fs::write(&yaml, "stability_matrix:\n    base_path: 'D:/Models'\n    checkpoints: Stable-diffusion\nother:\n    base_path: rel/models\n").unwrap();
+        let mut cfg = media_config("model_dirs = [\"E:/direct\"]\n");
+        cfg.media.as_mut().unwrap().comfyui_dir = dir.path().to_path_buf();
+        let dirs = cfg.media.as_ref().unwrap().model_search_dirs();
+        assert_eq!(dirs, vec![PathBuf::from("E:/direct"), PathBuf::from("D:/Models"), dir.path().join("rel/models")]);
+        cfg.media.as_mut().unwrap().comfyui_dir = dir.path().join("nowhere");
+        assert_eq!(cfg.media.as_ref().unwrap().model_search_dirs(), vec![PathBuf::from("E:/direct")], "no file, no extra folders");
+    }
+
+    #[test]
+    fn a_media_section_adds_the_engine_once() {
+        let mut cfg = media_config("");
+        assert!(cfg.engines.is_empty(), "parsing alone adds nothing");
+        cfg.add_media_engine();
+        cfg.add_media_engine();
+        assert_eq!(cfg.engines.iter().filter(|e| e.id == MEDIA_ENGINE_ID).count(), 1);
+        assert!(cfg.validate().is_ok());
+        let none: Config = toml::from_str("listen = \"127.0.0.1:1\"
+data_dir = \"d\"
+").unwrap();
+        let mut none = none;
+        none.add_media_engine();
+        assert!(none.engines.is_empty());
+    }
+
+    #[test]
+    fn a_media_engine_too_big_for_the_ledger_is_refused() {
+        let mut cfg = media_config("memory_mb = 30000
+");
+        cfg.add_media_engine();
+        assert!(cfg.validate().is_err());
     }
 
     fn fleet(chain: &str, peers: &str) -> Result<(), ConfigError> {

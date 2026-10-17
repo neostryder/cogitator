@@ -131,6 +131,7 @@ pub fn build_config(opts: &InitOptions) -> Result<Config, String> {
         register,
         register_port_base: 18200,
         gate: None,
+        media: None,
     };
     cfg.validate().map_err(|e| e.to_string())?;
     Ok(cfg)

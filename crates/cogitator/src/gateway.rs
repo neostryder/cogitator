@@ -7,6 +7,7 @@ use crate::installer;
 use crate::installs::{InstallQueue, RequestError};
 use crate::resolver::{self, HostBudget, PinRequest, ResolveError};
 use crate::manager::{Lease, LoadError, Manager, Probe};
+use crate::media::{MediaQueue, SubmitError};
 use axum::body::Body;
 use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -37,6 +38,7 @@ pub struct AppState {
     hf: String,
     activity: Arc<Activity>,
     browse: Arc<crate::browse::Browser>,
+    media: Option<MediaQueue>,
 }
 
 impl AppState {
@@ -101,9 +103,10 @@ impl KeyCache {
 
 pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, cogitator_core::keys::KeyError> {
     let registrar = manager.clone();
+    let media = MediaQueue::open(manager.clone());
     let installs = InstallQueue::open(manager.data_dir().to_path_buf(), installer::hf_endpoint())
         .with_registrar(Arc::new(move || registrar.register_installed()));
-    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default() })
+    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default(), media })
 }
 
 pub fn router(state: AppState) -> Router {
@@ -115,6 +118,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/cogitator/catalog", get(catalog))
         .route("/v1/cogitator/installs", get(list_installs).post(request_install))
         .route("/v1/cogitator/app/{id}/{*path}", any(app_proxy))
+        .route("/api/v1/media/jobs", get(media_list).post(media_submit))
+        .route("/api/v1/media/jobs/{id}", get(media_job))
+        .route("/api/v1/media/jobs/{id}/cancel", post(media_cancel))
+        .route("/api/v1/media/jobs/{id}/files/{index}", get(media_file))
         .route("/v1/{*rest}", any(proxy))
         .route_layer(middleware::from_fn_with_state(state.clone(), |s, r, n| auth(s, r, n, Scope::Infer)));
     let manage = Router::new()
@@ -227,6 +234,72 @@ async fn ensure_run(state: &AppState, class: Class, body: &serde_json::Value, no
             Json(json!({"state": "ready", "serving": served_by})).into_response()
         }
         Err(e) => load_error(e, model),
+    }
+}
+
+fn media_unavailable() -> Response {
+    error(StatusCode::NOT_FOUND, "media_unavailable", "this host does not generate media")
+}
+
+fn no_such_job() -> Response {
+    error(StatusCode::NOT_FOUND, "job_not_found", "no such job")
+}
+
+async fn media_submit(State(state): State<AppState>, Extension(class): Extension<Class>, Extension(Caller(caller)): Extension<Caller>, Json(body): Json<serde_json::Value>) -> Response {
+    let began = Instant::now();
+    let note = Note { asked: format!("media {}", body["task"].as_str().unwrap_or("create")), ..Note::default() };
+    let resp = match state.media.as_ref() {
+        None => media_unavailable(),
+        Some(queue) => match queue.submit(&caller, class, &body) {
+            Ok(view) => {
+                let location = format!("/api/v1/media/jobs/{}", view.id);
+                let mut resp = (StatusCode::ACCEPTED, Json(view)).into_response();
+                if let Ok(v) = HeaderValue::from_str(&location) {
+                    resp.headers_mut().insert(header::LOCATION, v);
+                }
+                resp
+            }
+            Err(SubmitError::Invalid(why)) => error(StatusCode::BAD_REQUEST, "invalid_request", &why),
+        },
+    };
+    state.log(&caller, class, "media", note, &resp, began);
+    resp
+}
+
+async fn media_list(State(state): State<AppState>, Extension(Caller(caller)): Extension<Caller>) -> Response {
+    match state.media.as_ref() {
+        None => media_unavailable(),
+        Some(queue) => Json(json!({"jobs": queue.list(&caller)})).into_response(),
+    }
+}
+
+async fn media_job(State(state): State<AppState>, Extension(Caller(caller)): Extension<Caller>, Path(id): Path<String>) -> Response {
+    match state.media.as_ref() {
+        None => media_unavailable(),
+        Some(queue) => queue.view(&caller, &id).map_or_else(no_such_job, |v| Json(v).into_response()),
+    }
+}
+
+async fn media_cancel(State(state): State<AppState>, Extension(Caller(caller)): Extension<Caller>, Path(id): Path<String>) -> Response {
+    match state.media.as_ref() {
+        None => media_unavailable(),
+        Some(queue) => queue.cancel(&caller, &id).map_or_else(no_such_job, |v| Json(v).into_response()),
+    }
+}
+
+async fn media_file(State(state): State<AppState>, Extension(Caller(caller)): Extension<Caller>, Path((id, index)): Path<(String, usize)>) -> Response {
+    match state.media.as_ref() {
+        None => media_unavailable(),
+        Some(queue) => match queue.file(&caller, &id, index) {
+            Some((bytes, content_type)) => {
+                let mut resp = bytes.into_response();
+                if let Ok(v) = HeaderValue::from_str(&content_type) {
+                    resp.headers_mut().insert(header::CONTENT_TYPE, v);
+                }
+                resp
+            }
+            None => error(StatusCode::NOT_FOUND, "file_not_found", "no such result file"),
+        },
     }
 }
 

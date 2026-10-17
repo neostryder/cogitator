@@ -37,6 +37,9 @@ pub struct Config {
 /// after the last job, and never passes the flags that turn dynamic VRAM off, so the desktop keeps its share of the card.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MediaConfig {
+    /// The store follows the owner's disk choice instead of the engine's install folder.
+    #[serde(default)]
+    pub store_dir: Option<PathBuf>,
     /// The ComfyUI folder (the one holding `main.py`).
     pub comfyui_dir: PathBuf,
     /// The Python that runs it. Unset, the install's own `venv` is used.

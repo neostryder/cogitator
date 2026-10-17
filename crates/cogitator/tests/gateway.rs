@@ -180,6 +180,38 @@ impl Harness {
 }
 
 #[tokio::test]
+async fn profile_routes_require_auth_and_return_queued_or_cached_profiles() {
+    let h = start("profiles", Vec::new()).await;
+    let url = format!("{}/api/v1/media/profile", h.base);
+    let refresh = format!("{}/api/v1/media/profile/refresh", h.base);
+    assert_eq!(h.client.get(format!("{url}?id=variant-1")).send().await.unwrap().status(), 401);
+    assert_eq!(h.client.post(&refresh).json(&json!({})).send().await.unwrap().status(), 401);
+    assert_eq!(h.client.get(&url).bearer_auth(&h.infer).send().await.unwrap().status(), 400);
+    let queued = h.client.get(format!("{url}?id=variant-1")).bearer_auth(&h.infer).send().await.unwrap();
+    assert_eq!(queued.status(), 202);
+    assert_eq!(queued.json::<Value>().await.unwrap()["state"], "queued");
+    let input = json!({
+        "id": "variant-1", "source_revision": "revision-1", "card_text": "", "card_access": "gated",
+        "stated": {"identity": {"name": "Example variant"}, "popularity": {"downloads": 12}},
+        "computed": {"fit": {"size_on_disk_bytes": 2048}}
+    });
+    let submitted = h.client.post(&refresh).bearer_auth(&h.infer).json(&input).send().await.unwrap();
+    assert_eq!(submitted.status(), 202);
+    let profile = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = h.client.get(format!("{url}?id=variant-1")).bearer_auth(&h.infer).send().await.unwrap();
+            if response.status() == 200 { break response.json::<Value>().await.unwrap(); }
+            assert_eq!(response.status(), 202);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(profile["identity"]["name"], json!({"value": "Example variant", "source": "stated"}));
+    assert_eq!(profile["fit"]["size_on_disk_bytes"], json!({"value": 2048, "source": "computed"}));
+    assert!(profile["missing_reason"].as_str().unwrap().contains("gated"));
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn auth_and_scopes() {
     let h = start("auth", vec![engine("a", 2000, 1, 600)]).await;
     let open = h.client.get(format!("{}/health", h.base)).send().await.unwrap();

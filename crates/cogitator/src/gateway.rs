@@ -39,6 +39,7 @@ pub struct AppState {
     activity: Arc<Activity>,
     browse: Arc<crate::browse::Browser>,
     media: Option<MediaQueue>,
+    pub profiles: Arc<crate::profiles::ProfileService>,
 }
 
 impl AppState {
@@ -104,9 +105,10 @@ impl KeyCache {
 pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, cogitator_core::keys::KeyError> {
     let registrar = manager.clone();
     let media = MediaQueue::open(manager.clone());
+    let profiles = crate::profiles::ProfileService::open(manager.clone());
     let installs = InstallQueue::open(manager.data_dir().to_path_buf(), installer::hf_endpoint())
         .with_registrar(Arc::new(move || registrar.register_installed()));
-    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default(), media })
+    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default(), media, profiles })
 }
 
 pub fn router(state: AppState) -> Router {
@@ -124,6 +126,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/media/jobs/{id}/files/{index}", get(media_file))
         .route("/api/v1/media/models", get(media_models))
         .route("/api/v1/media/bundles", get(media_bundles))
+        .route("/api/v1/media/profile", get(crate::profiles::get_profile))
+        .route("/api/v1/media/profile/refresh", post(crate::profiles::refresh_profile))
         .route("/api/v1/media/models/preview", get(media_model_preview))
         .route("/v1/{*rest}", any(proxy))
         .route_layer(middleware::from_fn_with_state(state.clone(), |s, r, n| auth(s, r, n, Scope::Infer)));

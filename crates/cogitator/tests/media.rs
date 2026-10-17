@@ -52,6 +52,7 @@ fn fake(id: &str, port: u16, memory_mb: u64, health: &str, idle_ttl_secs: u64) -
 
 fn media_config(model_dirs: Vec<PathBuf>, keep_results_secs: u64) -> MediaConfig {
     MediaConfig {
+        store_dir: None,
         comfyui_dir: PathBuf::from("unused"),
         python: None,
         model_paths: None,

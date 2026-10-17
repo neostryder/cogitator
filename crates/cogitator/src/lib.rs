@@ -19,6 +19,7 @@ pub mod jobobject;
 pub mod manager;
 pub mod media;
 pub mod mcp;
+pub mod modelstore;
 pub mod notify;
 pub mod platform;
 pub mod recipes;

@@ -3,7 +3,7 @@
 const BUILD = '__BUILD__';
 const SHELL = 'cogitator-shell-' + BUILD;
 const DATA = 'cogitator-data';
-const SHELL_FILES = ['/', '/ui/cabinet.css', '/ui/cabinet.js', '/ui/views.js', '/ui/browse.js', '/ui/manifest.webmanifest', '/ui/icon-192.png', '/ui/fonts/fonts.css', '/ui/fonts/ibm-plex-sans.woff2', '/ui/fonts/ibm-plex-mono-400.woff2', '/ui/fonts/ibm-plex-mono-500.woff2', '/ui/fonts/marcellus-sc-400.woff2'];
+const SHELL_FILES = ['/', '/ui/cabinet.css', '/ui/cabinet.js', '/ui/views.js', '/ui/browse.js', '/ui/media.js', '/ui/manifest.webmanifest', '/ui/icon-192.png', '/ui/fonts/fonts.css', '/ui/fonts/ibm-plex-sans.woff2', '/ui/fonts/ibm-plex-mono-400.woff2', '/ui/fonts/ibm-plex-mono-500.woff2', '/ui/fonts/marcellus-sc-400.woff2'];
 const READABLE = ['/api/v1/hosts', '/api/v1/ledger', '/api/v1/gate', '/v1/cogitator/installs', '/v1/cogitator/catalog'];
 
 self.addEventListener('install', (event) => {

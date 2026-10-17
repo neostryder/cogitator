@@ -390,3 +390,15 @@ html[data-fx="on"] .skel i { animation: pulse 1.4s ease-in-out infinite; }
 }
 
 [hidden] { display: none !important; }
+
+/* ---- media models ---- */
+.mgrid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr)); }
+.mcard { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
+.mcard::before, .mcard::after { display: none; }
+.mcard-art { aspect-ratio: 4 / 5; background: var(--well); display: grid; place-items: center; overflow: hidden; border-bottom: 1px solid var(--plate-edge); }
+.mcard-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.mcard-art.hidden-art { background: repeating-linear-gradient(135deg, var(--well), var(--well) 10px, var(--plate-bottom) 10px, var(--plate-bottom) 20px); }
+.mcard-body { padding: 12px 14px 14px; }
+button.linkish { border: 0; background: none; padding: 0; min-height: 0; color: var(--muted); font-size: 12px; cursor: pointer; }
+button.linkish:hover:not(:disabled) { color: var(--brass-hi); border: 0; }
+button.word { cursor: copy; }

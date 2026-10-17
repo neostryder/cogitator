@@ -8,6 +8,7 @@
 use crate::comfy::{ComfyClient, ComfyError, OutputFile};
 use crate::gate::MediaPlan;
 use crate::manager::{LoadError, Manager, Unload};
+use crate::modelstore::{self, ModelEntry};
 use crate::recipes::{self, CREATE_MODELS, CREATE_RECIPE, CREATE_VERSION, CreateParams};
 use cogitator_core::config::{MEDIA_ENGINE_ID, MediaConfig, MediaMode};
 use cogitator_core::keys::Class;
@@ -248,6 +249,18 @@ impl MediaQueue {
         };
         let bytes = std::fs::read(self.inner.dir.join(id).join(&stored.name)).ok()?;
         Some((bytes, stored.content_type))
+    }
+
+    /// The installed models in the shared folders, with any hash already computed filled in.
+    pub fn models(&self) -> Vec<ModelEntry> {
+        modelstore::scan(&self.inner.model_dirs, &|p| self.inner.cached_hash(p))
+    }
+
+    /// A model's preview picture and its media type, by the id `models` gave it.
+    pub fn model_preview(&self, id: &str) -> Option<(Vec<u8>, String)> {
+        let path = modelstore::preview_for(&self.inner.model_dirs, id)?;
+        let bytes = std::fs::read(&path).ok()?;
+        Some((bytes, content_type(&path.to_string_lossy()).to_string()))
     }
 
     /// Deletes finished jobs past their keep time now, instead of waiting for the worker's timer.

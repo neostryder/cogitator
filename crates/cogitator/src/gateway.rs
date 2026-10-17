@@ -122,6 +122,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/media/jobs/{id}", get(media_job))
         .route("/api/v1/media/jobs/{id}/cancel", post(media_cancel))
         .route("/api/v1/media/jobs/{id}/files/{index}", get(media_file))
+        .route("/api/v1/media/models", get(media_models))
+        .route("/api/v1/media/models/preview", get(media_model_preview))
         .route("/v1/{*rest}", any(proxy))
         .route_layer(middleware::from_fn_with_state(state.clone(), |s, r, n| auth(s, r, n, Scope::Infer)));
     let manage = Router::new()
@@ -300,6 +302,34 @@ async fn media_file(State(state): State<AppState>, Extension(Caller(caller)): Ex
             }
             None => error(StatusCode::NOT_FOUND, "file_not_found", "no such result file"),
         },
+    }
+}
+
+async fn media_models(State(state): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let Some(queue) = state.media.as_ref() else { return media_unavailable() };
+    let kind = q.get("kind").map(String::as_str);
+    let models = tokio::task::spawn_blocking({
+        let queue = queue.clone();
+        move || queue.models()
+    })
+    .await
+    .unwrap_or_default();
+    let models: Vec<_> = models.into_iter().filter(|m| kind.is_none_or(|k| m.kind == k)).collect();
+    Json(json!({"models": models})).into_response()
+}
+
+async fn media_model_preview(State(state): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let Some(queue) = state.media.as_ref() else { return media_unavailable() };
+    match q.get("id").and_then(|id| queue.model_preview(id)) {
+        Some((bytes, content_type)) => {
+            let mut resp = bytes.into_response();
+            if let Ok(v) = HeaderValue::from_str(&content_type) {
+                resp.headers_mut().insert(header::CONTENT_TYPE, v);
+            }
+            resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+            resp
+        }
+        None => error(StatusCode::NOT_FOUND, "no_preview", "no preview for that model"),
     }
 }
 

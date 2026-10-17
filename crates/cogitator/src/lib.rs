@@ -23,6 +23,7 @@ pub mod mcp;
 pub mod modelstore;
 pub mod notify;
 pub mod platform;
+pub mod profile_feed;
 pub mod profiles;
 pub mod recipes;
 pub mod registration;

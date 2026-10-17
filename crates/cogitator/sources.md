@@ -62,6 +62,7 @@ These keys belong directly in `[media]`, alongside `comfyui_dir`. Every omitted 
 | `source_backoff_ceiling_ms` | `30000` | Maximum retry delay; a longer Retry-After stops the request. |
 | `source_timeout_secs` | `30` | Per-request timeout. |
 | `source_max_response_bytes` | `16777216` | Maximum streamed API or README response size. |
+| `profile_card_chars` | `60000` | Most characters of model card text handed to the profile reader. |
 | `civitai_token_env` | `"CIVITAI_API_TOKEN"` | Environment variable holding the optional token. |
 | `civitai_env_file` | unset | Existing env file to read for the configured variable or `CIVITAI_TOKEN`. |
 

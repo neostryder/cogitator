@@ -97,6 +97,7 @@ pub struct SourceConfig {
     pub source_backoff_ceiling_ms: u64,
     pub source_timeout_secs: u64,
     pub source_max_response_bytes: usize,
+    pub profile_card_chars: usize,
     pub civitai_token_env: String,
     pub civitai_env_file: Option<PathBuf>,
 }
@@ -114,6 +115,7 @@ impl Default for SourceConfig {
             source_backoff_ceiling_ms: 30000,
             source_timeout_secs: 30,
             source_max_response_bytes: 16 * 1024 * 1024,
+            profile_card_chars: 60_000,
             civitai_token_env: "CIVITAI_API_TOKEN".into(),
             civitai_env_file: None,
         }

@@ -112,7 +112,7 @@ pub enum CardAccess {
     UnsupportedLanguage,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileInput {
     pub id: String,

@@ -133,7 +133,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/media/bundles", get(media_bundles))
         .route("/api/v1/media/variants", get(crate::sources::variants_route))
         .route("/api/v1/media/model-card", get(crate::sources::model_card_route))
-        .route("/api/v1/media/profile", get(crate::profiles::get_profile))
+        .route("/api/v1/media/profile", get(crate::profile_feed::get_profile))
         .route("/api/v1/media/profile/refresh", post(crate::profiles::refresh_profile))
         .route("/api/v1/media/models/preview", get(media_model_preview))
         .route("/v1/{*rest}", any(proxy))

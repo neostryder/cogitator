@@ -351,6 +351,11 @@ impl SourceClient {
         Ok(Self { permits: Semaphore::new(config.source_concurrency), config, cache_dir, http, hf: "https://huggingface.co".into(), civitai: "https://civitai.com".into(), token })
     }
 
+    /// The most card text handed to the profile reader.
+    pub fn card_chars(&self) -> usize {
+        self.config.profile_card_chars
+    }
+
     pub fn for_manager(manager: &Manager) -> Result<Self, SourceError> {
         let config = manager.media_config().map(|m| m.sources.clone()).unwrap_or_default();
         let mut client = Self::new(manager.data_dir().join("media").join("sources"), config)?;

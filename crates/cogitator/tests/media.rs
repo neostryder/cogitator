@@ -65,6 +65,7 @@ fn media_config(model_dirs: Vec<PathBuf>, keep_results_secs: u64) -> MediaConfig
         cache_ram_gb: None,
         ram_floor_mb: 0,
         keep_results_secs,
+        sources: Default::default(),
     }
 }
 

@@ -1,0 +1,770 @@
+{
+ "quantized": [
+  {
+   "id": "unsloth/FLUX.2-klein-4B-GGUF",
+   "downloads": 369398,
+   "likes": 235,
+   "createdAt": "2026-01-15T17:14:51.000Z",
+   "lastModified": "2026-01-16T15:46:37.000Z",
+   "tags": [
+    "ggml",
+    "gguf",
+    "text-to-image",
+    "unsloth",
+    "image-editing",
+    "flux",
+    "diffusion-single-file",
+    "image-to-image",
+    "en",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:quantized:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  },
+  {
+   "id": "leejet/FLUX.2-klein-4B-GGUF",
+   "downloads": 68020,
+   "likes": 15,
+   "createdAt": "2026-01-17T05:59:17.000Z",
+   "lastModified": "2026-01-17T06:39:12.000Z",
+   "tags": [
+    "gguf",
+    "text-to-image",
+    "image-generation",
+    "stable-diffusion.cpp",
+    "en",
+    "zh",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:quantized:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "text-to-image"
+  },
+  {
+   "id": "mflux-community/flux2-klein-4b-mflux-q4",
+   "downloads": 14456,
+   "likes": 2,
+   "createdAt": "2026-08-03T09:25:50.000Z",
+   "lastModified": "2026-09-26T08:42:39.000Z",
+   "tags": [
+    "mflux",
+    "safetensors",
+    "mlx",
+    "apple-silicon",
+    "quantized",
+    "image-to-image",
+    "flux2",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:quantized:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  },
+  {
+   "id": "ponpoke/flux2-klein-4b-uncensored-text-encoder",
+   "downloads": 13817,
+   "likes": 302,
+   "createdAt": "2026-05-01T15:38:46.000Z",
+   "lastModified": "2026-05-02T11:35:01.000Z",
+   "tags": [
+    "safetensors",
+    "gguf",
+    "text-to-image",
+    "flux2",
+    "klein",
+    "GGUF",
+    "text-generation-inference",
+    "uncensored",
+    "abliterated",
+    "abliteration",
+    "en",
+    "ja",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:quantized:black-forest-labs/FLUX.2-klein-4B",
+    "license:other",
+    "endpoints_compatible",
+    "region:us",
+    "conversational"
+   ],
+   "pipeline_tag": "text-to-image"
+  },
+  {
+   "id": "mflux-community/flux2-klein-4b-mflux-q8",
+   "downloads": 13311,
+   "likes": 0,
+   "createdAt": "2026-08-03T09:28:29.000Z",
+   "lastModified": "2026-09-26T08:42:43.000Z",
+   "tags": [
+    "mflux",
+    "safetensors",
+    "mlx",
+    "apple-silicon",
+    "quantized",
+    "image-to-image",
+    "flux2",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:quantized:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  },
+  {
+   "id": "litert-community/FLUX.2-klein-4B-LiteRT",
+   "downloads": 11735,
+   "likes": 9,
+   "createdAt": "2026-07-09T15:02:20.000Z",
+   "lastModified": "2026-10-17T20:02:11.000Z",
+   "tags": [
+    "litert",
+    "tflite",
+    "text-to-image",
+    "on-device",
+    "diffusion-transformer",
+    "int8",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:quantized:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "text-to-image"
+  },
+  {
+   "id": "Disty0/FLUX.2-klein-4B-SDNQ-4bit-dynamic",
+   "downloads": 5438,
+   "likes": 21,
+   "createdAt": "2026-01-15T21:58:55.000Z",
+   "lastModified": "2026-03-27T17:26:35.000Z",
+   "tags": [
+    "diffusers",
+    "safetensors",
+    "sdnq",
+    "flux",
+    "4-bit",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:quantized:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "diffusers:Flux2KleinPipeline",
+    "8-bit",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  },
+  {
+   "id": "adithya-balaji/FLUX.2-klein-4B-GGUF",
+   "downloads": 2876,
+   "likes": 1,
+   "createdAt": "2026-07-10T13:26:19.000Z",
+   "lastModified": "2026-07-10T13:35:40.000Z",
+   "tags": [
+    "gguf",
+    "text-to-image",
+    "image-generation",
+    "flux",
+    "flux.2",
+    "klein",
+    "quantized",
+    "stable-diffusion.cpp",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:quantized:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "text-to-image"
+  },
+  {
+   "id": "aydin99/FLUX.2-klein-4B-int8",
+   "downloads": 2625,
+   "likes": 14,
+   "createdAt": "2026-01-15T20:58:39.000Z",
+   "lastModified": "2026-01-15T21:35:41.000Z",
+   "tags": [
+    "diffusers",
+    "safetensors",
+    "flux",
+    "flux2",
+    "int8",
+    "quantized",
+    "quanto",
+    "apple-silicon",
+    "mps",
+    "cuda",
+    "text-to-image",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:quantized:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "8-bit",
+    "region:us"
+   ],
+   "pipeline_tag": "text-to-image"
+  },
+  {
+   "id": "mflux-community/flux2-klein-4b-mflux-q6",
+   "downloads": 1241,
+   "likes": 0,
+   "createdAt": "2026-08-03T09:27:31.000Z",
+   "lastModified": "2026-09-26T08:42:42.000Z",
+   "tags": [
+    "mflux",
+    "safetensors",
+    "mlx",
+    "apple-silicon",
+    "quantized",
+    "image-to-image",
+    "flux2",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:quantized:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  },
+  {
+   "id": "mflux-community/flux2-klein-4b-mflux-bf16",
+   "downloads": 972,
+   "likes": 0,
+   "createdAt": "2026-08-20T08:21:26.000Z",
+   "lastModified": "2026-09-26T08:42:45.000Z",
+   "tags": [
+    "mflux",
+    "safetensors",
+    "mlx",
+    "apple-silicon",
+    "image-to-image",
+    "flux2",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:quantized:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  },
+  {
+   "id": "tonera/FLUX.2-klein-4B-Nunchaku",
+   "downloads": 789,
+   "likes": 6,
+   "createdAt": "2026-06-19T02:49:19.000Z",
+   "lastModified": "2026-06-23T02:14:53.000Z",
+   "tags": [
+    "diffusers",
+    "safetensors",
+    "FLUX",
+    "FLUX.2",
+    "Klein",
+    "quantization",
+    "svdquant",
+    "nunchaku",
+    "fp4",
+    "int4",
+    "image-to-image",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:quantized:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "diffusers:Flux2KleinPipeline",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  }
+ ],
+ "finetune": [
+  {
+   "id": "Comfy-Org/vae-text-encorder-for-flux-klein-4b",
+   "downloads": 800986,
+   "likes": 104,
+   "createdAt": "2026-01-15T03:24:40.000Z",
+   "lastModified": "2026-08-17T06:14:50.000Z",
+   "tags": [
+    "diffusion-single-file",
+    "comfyui",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:finetune:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": null
+  },
+  {
+   "id": "Runpod/FLUX.2-klein-4B-mflux-4bit",
+   "downloads": 71661,
+   "likes": 11,
+   "createdAt": "2026-02-16T12:35:08.000Z",
+   "lastModified": "2026-04-10T10:10:12.000Z",
+   "tags": [
+    "mflux",
+    "safetensors",
+    "flux2-klein-4b",
+    "text-to-image",
+    "mlx",
+    "flux2",
+    "flux2-klein",
+    "quantized",
+    "4bit",
+    "apple-silicon",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:finetune:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "text-to-image"
+  },
+  {
+   "id": "unsloth/FLUX.2-klein-4B-FP8",
+   "downloads": 32774,
+   "likes": 5,
+   "createdAt": "2026-07-17T02:32:42.000Z",
+   "lastModified": "2026-10-05T08:01:35.000Z",
+   "tags": [
+    "diffusion-single-file",
+    "fp8",
+    "unsloth",
+    "quantized",
+    "text-to-image",
+    "image-editing",
+    "flux",
+    "image-to-image",
+    "en",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:finetune:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  },
+  {
+   "id": "ZawShiShawn/gestura-flux2-klein-4b-litert-tflite",
+   "downloads": 17710,
+   "likes": 1,
+   "createdAt": "2026-08-24T13:20:26.000Z",
+   "lastModified": "2026-09-18T15:38:32.000Z",
+   "tags": [
+    "litert",
+    "tflite",
+    "android",
+    "on-device",
+    "text-to-image",
+    "image-editing",
+    "multi-reference",
+    "image-to-image",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:finetune:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  },
+  {
+   "id": "mlx-community/FLUX.2-Klein-4B-4bit",
+   "downloads": 6694,
+   "likes": 3,
+   "createdAt": "2026-05-29T13:36:56.000Z",
+   "lastModified": "2026-05-29T13:37:12.000Z",
+   "tags": [
+    "diffusion-single-file",
+    "safetensors",
+    "text-to-image",
+    "image-editing",
+    "flux",
+    "image-to-image",
+    "en",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:finetune:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  },
+  {
+   "id": "mlx-community/FLUX.2-Klein-4B-3bit",
+   "downloads": 2635,
+   "likes": 0,
+   "createdAt": "2026-05-29T12:27:11.000Z",
+   "lastModified": "2026-05-29T12:58:20.000Z",
+   "tags": [
+    "diffusion-single-file",
+    "safetensors",
+    "text-to-image",
+    "image-editing",
+    "flux",
+    "image-to-image",
+    "en",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:finetune:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  },
+  {
+   "id": "mlx-community/FLUX.2-Klein-4B-6bit",
+   "downloads": 1034,
+   "likes": 0,
+   "createdAt": "2026-05-29T13:37:52.000Z",
+   "lastModified": "2026-05-29T14:29:37.000Z",
+   "tags": [
+    "diffusion-single-file",
+    "safetensors",
+    "text-to-image",
+    "image-editing",
+    "flux",
+    "image-to-image",
+    "en",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:finetune:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  },
+  {
+   "id": "NO8D/HighResolution",
+   "downloads": 908,
+   "likes": 29,
+   "createdAt": "2026-03-04T12:48:35.000Z",
+   "lastModified": "2026-08-25T05:06:31.000Z",
+   "tags": [
+    "diffusers",
+    "template:diffusion-lora",
+    "image-to-image",
+    "LoRA",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:finetune:black-forest-labs/FLUX.2-klein-4B",
+    "license:other",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  },
+  {
+   "id": "NO8D/Slider-toolkit-Klein4B",
+   "downloads": 647,
+   "likes": 10,
+   "createdAt": "2026-03-04T13:58:53.000Z",
+   "lastModified": "2026-03-24T07:43:53.000Z",
+   "tags": [
+    "diffusers",
+    "text-to-image",
+    "template:diffusion-lora",
+    "slider",
+    "LoRA",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:finetune:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "text-to-image"
+  },
+  {
+   "id": "AITRADER/FLUX2-klein-4B-mlx-4bit",
+   "downloads": 602,
+   "likes": 2,
+   "createdAt": "2026-02-01T20:02:43.000Z",
+   "lastModified": "2026-02-14T20:52:01.000Z",
+   "tags": [
+    "mflux",
+    "safetensors",
+    "mlx",
+    "flux",
+    "flux2",
+    "image-generation",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:finetune:black-forest-labs/FLUX.2-klein-4B",
+    "region:us"
+   ],
+   "pipeline_tag": null
+  },
+  {
+   "id": "dtaddis/localimagegen-flux2-klein-4b-unity",
+   "downloads": 415,
+   "likes": 0,
+   "createdAt": "2026-07-27T09:25:30.000Z",
+   "lastModified": "2026-07-28T22:07:32.000Z",
+   "tags": [
+    "unity-sentis",
+    "unity",
+    "unity6",
+    "inference-engine",
+    "text-to-image",
+    "flux",
+    "flux.2",
+    "uint8",
+    "fp16",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:finetune:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "text-to-image"
+  },
+  {
+   "id": "WaveCut/FLUX.2-klein-4B-OrbitQuant-W4A4",
+   "downloads": 389,
+   "likes": 1,
+   "createdAt": "2026-07-06T22:45:00.000Z",
+   "lastModified": "2026-10-09T00:49:49.000Z",
+   "tags": [
+    "diffusers",
+    "safetensors",
+    "orbitquant",
+    "quantized",
+    "diffusion-transformer",
+    "arxiv:2607.02461",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:finetune:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "diffusers:OrbitQuantComponentArtifact",
+    "8-bit",
+    "region:us"
+   ],
+   "pipeline_tag": null
+  }
+ ],
+ "adapter": [
+  {
+   "id": "Limbicnation/pixel-art-lora",
+   "downloads": 6602,
+   "likes": 62,
+   "createdAt": "2023-03-15T03:04:03.000Z",
+   "lastModified": "2026-05-28T23:10:52.000Z",
+   "tags": [
+    "diffusers",
+    "lora",
+    "flux",
+    "pixel-art",
+    "game-asset",
+    "sprite",
+    "character-design",
+    "text-to-image",
+    "FLUX.2-klein-4B",
+    "en",
+    "dataset:Limbicnation/pixel-art-character",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:adapter:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "text-to-image"
+  },
+  {
+   "id": "xocialize/tryon-FLUX.2-klein-4B-lora",
+   "downloads": 1085,
+   "likes": 2,
+   "createdAt": "2026-07-15T18:53:57.000Z",
+   "lastModified": "2026-07-15T18:54:05.000Z",
+   "tags": [
+    "diffusers",
+    "lora",
+    "flux.2",
+    "flux2-klein",
+    "virtual-try-on",
+    "image-editing",
+    "image-to-image",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:adapter:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  },
+  {
+   "id": "xocialize/consistence-edit-FLUX.2-klein-4B-lora",
+   "downloads": 830,
+   "likes": 3,
+   "createdAt": "2026-07-14T15:10:13.000Z",
+   "lastModified": "2026-07-14T15:10:42.000Z",
+   "tags": [
+    "diffusers",
+    "lora",
+    "flux.2",
+    "flux2-klein",
+    "image-editing",
+    "mirror",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:adapter:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": null
+  },
+  {
+   "id": "KiwiMate/KiwiMate-Image-Mini-1.0",
+   "downloads": 667,
+   "likes": 0,
+   "createdAt": "2026-08-25T20:42:37.000Z",
+   "lastModified": "2026-09-21T20:47:10.000Z",
+   "tags": [
+    "diffusers",
+    "image-generation",
+    "flux",
+    "lora",
+    "image-to-image",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:adapter:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "endpoints_compatible",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  },
+  {
+   "id": "Vip5200/Flux2Klein_4B_diff_loras",
+   "downloads": 567,
+   "likes": 0,
+   "createdAt": "2026-08-15T06:59:56.000Z",
+   "lastModified": "2026-08-15T06:59:56.000Z",
+   "tags": [
+    "diffusers",
+    "text-to-image",
+    "lora",
+    "template:diffusion-lora",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:adapter:black-forest-labs/FLUX.2-klein-4B",
+    "region:us"
+   ],
+   "pipeline_tag": "text-to-image"
+  },
+  {
+   "id": "radames/FLUX.2-klein-Sana-Sprint",
+   "downloads": 567,
+   "likes": 3,
+   "createdAt": "2026-09-18T06:57:49.000Z",
+   "lastModified": "2026-09-18T07:06:37.000Z",
+   "tags": [
+    "diffusers",
+    "lora",
+    "text-to-image",
+    "image-to-image",
+    "flux2",
+    "flux2-klein",
+    "sana-sprint",
+    "few-step",
+    "real-time",
+    "arxiv:2503.09641",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:adapter:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "text-to-image"
+  },
+  {
+   "id": "Sawata97/flux2_4b_koni_animestyle",
+   "downloads": 431,
+   "likes": 9,
+   "createdAt": "2026-01-19T01:51:12.000Z",
+   "lastModified": "2026-01-19T01:55:09.000Z",
+   "tags": [
+    "diffusers",
+    "text-to-image",
+    "lora",
+    "template:diffusion-lora",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:adapter:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "text-to-image"
+  },
+  {
+   "id": "Omnico/Flux2Klein_4B_diff_loras",
+   "downloads": 381,
+   "likes": 0,
+   "createdAt": "2026-08-04T18:49:11.000Z",
+   "lastModified": "2026-08-04T18:55:07.000Z",
+   "tags": [
+    "diffusers",
+    "text-to-image",
+    "lora",
+    "template:diffusion-lora",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:adapter:black-forest-labs/FLUX.2-klein-4B",
+    "region:us"
+   ],
+   "pipeline_tag": "text-to-image"
+  },
+  {
+   "id": "mikkoph/mikkoani-klein4b",
+   "downloads": 325,
+   "likes": 4,
+   "createdAt": "2026-03-18T07:59:16.000Z",
+   "lastModified": "2026-03-18T08:05:06.000Z",
+   "tags": [
+    "diffusers",
+    "text-to-image",
+    "lora",
+    "template:diffusion-lora",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:adapter:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "text-to-image"
+  },
+  {
+   "id": "mikkoph/mikkoph-klein4b",
+   "downloads": 320,
+   "likes": 1,
+   "createdAt": "2026-03-01T14:58:52.000Z",
+   "lastModified": "2026-03-01T15:07:17.000Z",
+   "tags": [
+    "diffusers",
+    "text-to-image",
+    "lora",
+    "template:diffusion-lora",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:adapter:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "text-to-image"
+  },
+  {
+   "id": "xocialize/outpaint-FLUX.2-klein-4B-lora",
+   "downloads": 219,
+   "likes": 1,
+   "createdAt": "2026-07-14T15:33:40.000Z",
+   "lastModified": "2026-07-14T15:33:45.000Z",
+   "tags": [
+    "diffusers",
+    "lora",
+    "flux.2",
+    "flux2-klein",
+    "outpainting",
+    "image-editing",
+    "image-to-image",
+    "mirror",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:adapter:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  },
+  {
+   "id": "xocialize/object-remove-FLUX.2-klein-4B-lora",
+   "downloads": 185,
+   "likes": 2,
+   "createdAt": "2026-07-14T15:20:03.000Z",
+   "lastModified": "2026-07-14T15:20:08.000Z",
+   "tags": [
+    "diffusers",
+    "lora",
+    "flux.2",
+    "flux2-klein",
+    "object-removal",
+    "inpainting",
+    "image-editing",
+    "image-to-image",
+    "mirror",
+    "base_model:black-forest-labs/FLUX.2-klein-4B",
+    "base_model:adapter:black-forest-labs/FLUX.2-klein-4B",
+    "license:apache-2.0",
+    "region:us"
+   ],
+   "pipeline_tag": "image-to-image"
+  }
+ ],
+ "merge": []
+}

@@ -1,0 +1,44 @@
+{
+  "id": 42,
+  "name": "Klein Painted",
+  "type": "LORA",
+  "description": "<p>A painted style for Flux.2 Klein.</p>",
+  "creator": {"username": "painter"},
+  "nsfw": false,
+  "poi": false,
+  "tags": ["painted", "flux"],
+  "allowNoCredit": false,
+  "allowCommercialUse": ["Image"],
+  "allowDerivatives": true,
+  "allowDifferentLicense": false,
+  "stats": {"downloadCount": 2000, "thumbsUpCount": 80},
+  "modelVersions": [
+    {
+      "id": 101,
+      "name": "v2",
+      "description": "<p>Use the pnt trigger.</p>",
+      "createdAt": "2026-10-01T12:00:00.000Z",
+      "updatedAt": "2026-10-02T12:00:00.000Z",
+      "baseModel": "Flux.2 Klein 4B",
+      "baseModelType": "Standard",
+      "trainedWords": ["pnt"],
+      "stats": {"downloadCount": 1700, "thumbsUpCount": 65},
+      "files": [
+        {"id": 501, "name": "klein-painted-v2.safetensors", "sizeKB": 128.5, "metadata": {"format": "SafeTensor", "fp": "fp16", "size": "full"}}
+      ],
+      "images": [
+        {"url": "https://image.civitai.com/example.jpeg", "nsfwLevel": 1, "type": "image", "meta": {"prompt": "pnt, a red teapot", "seed": 7}},
+        {"url": "https://image.civitai.com/example.mp4", "nsfwLevel": 4, "type": "video", "meta": {"prompt": "pnt, a turning teapot"}}
+      ]
+    },
+    {
+      "id": 100,
+      "name": "v1",
+      "baseModel": "Flux.2 Klein 4B",
+      "trainedWords": ["pnt"],
+      "stats": {"downloadCount": 300, "thumbsUpCount": 15},
+      "files": [],
+      "images": []
+    }
+  ]
+}

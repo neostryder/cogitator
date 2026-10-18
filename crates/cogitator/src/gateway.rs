@@ -136,6 +136,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/media/model-card", get(crate::sources::model_card_route))
         .route("/api/v1/media/tasks", get(crate::trending::tasks_route))
         .route("/api/v1/media/trending", get(crate::trending::trending_route))
+        .route("/api/v1/media/search", get(crate::trending::search_route))
         .route("/api/v1/media/sizes", get(crate::trending::sizes_route))
         .route("/api/v1/media/similar", post(media_similar))
         .route("/api/v1/media/picks", get(crate::trending::picks_route))

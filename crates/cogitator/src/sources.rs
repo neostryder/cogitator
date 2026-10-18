@@ -545,6 +545,36 @@ impl SourceClient {
         }).collect())
     }
 
+    pub(crate) async fn search_query(&self, tag: &str, civitai: bool, query_text: &str, limit: usize) -> Result<Vec<(Value, Vec<crate::media_sizes::Build>)>, SourceError> {
+        if self.backing_off(civitai) { return Err(SourceError::Request) }
+        let limit = limit.clamp(1, 50);
+        let mut query = if civitai {
+            let mut query = vec![("types", tag.into()), ("sort", "Most Downloaded".into())];
+            if !query_text.is_empty() { query.push(("query", query_text.into())); }
+            query
+        } else {
+            vec![("search", query_text.into()), ("pipeline_tag", tag.into()), ("sort", "downloads".into()), ("direction", "-1".into())]
+        };
+        query.push(("limit", limit.to_string()));
+        if !civitai {
+            for field in ["downloadsAllTime", "likes", "createdAt", "tags", "cardData"] {
+                query.push(("expand[]", field.into()));
+            }
+        }
+        let url = self.url(if civitai { "/api/v1/models" } else { "/api/models" }, civitai, &query)?;
+        let mut cached = self.get_with_ttl(url.clone(), civitai, self.config.trending_cache_ttl_secs.min(86400)).await?;
+        let value: Value = serde_json::from_str(&cached.body).map_err(|_| SourceError::Data)?;
+        let rows = (if civitai { &value["items"] } else { &value }).as_array().ok_or(SourceError::Data)?;
+        if civitai && cached.builds.is_none() {
+            cached.builds = Some(rows.iter().filter_map(|row| Some((format!("civitai:{}", row["id"].as_u64()?), crate::media_sizes::civitai(row)))).collect());
+            let _ = self.store(&self.cache_path(url.as_str(), self.token.is_some()), &cached).await;
+        }
+        Ok(rows.iter().take(limit).map(|row| {
+            let builds = cached.builds.as_ref().and_then(|b| b.get(&format!("civitai:{}", row["id"]))).cloned().unwrap_or_default();
+            (row.clone(), builds)
+        }).collect())
+    }
+
     pub async fn huggingface_relations(&self, repo: &str, relation: &str) -> Result<Vec<Value>, SourceError> {
         if !repo_id(repo) || !["quantized", "finetune", "adapter", "merge"].contains(&relation) { return Err(SourceError::Invalid) }
         let (v, _) = self.json("/api/models", false, &[("filter", format!("base_model:{relation}:{repo}")), ("sort", "downloads".into()), ("direction", "-1".into()), ("limit", self.config.source_relation_limit.to_string()), ("full", "true".into())]).await?;

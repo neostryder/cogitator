@@ -7,6 +7,7 @@ export const MEDIA_T = {
   browseTab: 'Browse all',
   browseOnly: 'browse only',
   curated: 'Our pick',
+  showPicks: 'Show picks',
   trendingHeadline: 'Trending, no pick yet',
   nothingLoaded: 'Nothing loaded yet',
   retry: 'Retry',
@@ -128,6 +129,25 @@ export const FIXTURE_TRENDING = Object.fromEntries(['make-picture', 'edit-pictur
     host: FIXTURE_SIZE_HOST, fetched_at: FIXTURE_TIME, sources: { huggingface: 'ok', civitai: task === 'make-picture' ? 'no-token' : 'off' },
   }])),
 ]));
+const CATALOG_ITEMS = [...TASK_ITEMS.slice(0, 30)];
+for (let i = 31; i <= 70; i++) {
+  const source = i % 2 ? 'hf' : 'civitai';
+  const id = source === 'hf' ? `hf:catalog/model-${i}` : `civitai:${9000 + i}`;
+  CATALOG_ITEMS.push({
+    id, source, name: MEDIA_T.fixtureModelName(i), maker: MEDIA_T.fixtureMakerName(i),
+    url: source === 'hf' ? `https://huggingface.co/catalog/model-${i}` : `https://civitai.com/models/${9000 + i}`,
+    kind: i % 3 ? 'base' : 'lora', downloads: 90000 - i * 613, likes: 700 - i * 7,
+    age_days: i * 3, week_rank: null, month_rank: null, thumbnail: null, size: null,
+    tags: ['picture'], description: MEDIA_T.fixtureDescription, also: i % 5 === 0 ? [{ source: source === 'hf' ? 'civitai' : 'hf', id: source === 'hf' ? `civitai:${9000 + i}` : `hf:catalog/model-${i}`, url: source === 'hf' ? `https://civitai.com/models/${9000 + i}` : `https://huggingface.co/catalog/model-${i}`, downloads: 1200 + i, likes: 20 + i, age_days: i * 3 }] : [],
+  });
+}
+export const FIXTURE_SEARCH = {
+  'make-picture': (query = '') => {
+    const words = query.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+    const items = CATALOG_ITEMS.filter((item) => words.every((word) => `${item.name} ${item.maker}`.toLocaleLowerCase().includes(word)));
+    return { task: 'make-picture', window: 'all', items: items.map((item) => ({ ...item, size: null, also: [...(item.also || [])] })), host: FIXTURE_SIZE_HOST, fetched_at: FIXTURE_TIME, sources: { huggingface: 'ok', civitai: 'ok' } };
+  },
+};
 export const FIXTURE_PICKS = {
   version: 1, updated: FIXTURE_TIME,
   tasks: { 'make-picture': {

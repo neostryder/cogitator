@@ -270,6 +270,44 @@ async fn query(client: Option<&SourceClient>, task: &Task, window: &str, limit: 
     TrendingResponse { task: task.id.into(), window: window.into(), items, host: media_sizes::host_summary(host), fetched_at: now(), sources }
 }
 
+async fn catalog(client: Option<&SourceClient>, task: &Task, query: &str, limit: usize, host: Option<&HostSpec>) -> TrendingResponse {
+    let mut rows = Vec::new();
+    let mut sources = SourceStatus { huggingface: "off".into(), civitai: "off".into() };
+    let at = now();
+    if let Some(client) = client {
+        for (civ, tags) in [(false, task.hf_pipeline_tags), (true, task.civitai_types)] {
+            if tags.is_empty() { continue }
+            let mut answered = false;
+            for tag in tags {
+                if let Ok(records) = client.search_query(tag, civ, query, limit).await {
+                    answered = true;
+                    for (record, builds) in records {
+                        let Ok(mut item) = (if civ { civitai(&record, at) } else { huggingface(&record, at) }) else { continue };
+                        if civ { item.size = media_sizes::best(&builds, host); }
+                        rows.push(item);
+                    }
+                }
+            }
+            let state = if answered { if civ { client.civitai_status() } else { "ok" } } else { "error" };
+            if civ { sources.civitai = state.into(); } else { sources.huggingface = state.into(); }
+        }
+    } else {
+        sources.huggingface = if task.hf_pipeline_tags.is_empty() { "off" } else { "error" }.into();
+        sources.civitai = if task.civitai_types.is_empty() { "off" } else { "error" }.into();
+    }
+    rows.sort_by(|a, b| b.downloads.cmp(&a.downloads).then_with(|| a.id.cmp(&b.id)));
+    let mut merged: Vec<Item> = Vec::new();
+    for item in rows {
+        let key = match_key(&item.name);
+        let primary = merged.iter_mut().find(|row| key.len() >= 5 && row.source != item.source && row.also.is_empty() && match_key(&row.name) == key);
+        if let Some(row) = primary {
+            row.also.push(Also { size_bytes: item.size.as_ref().map(|s| s.bytes), source: item.source, id: item.id, url: item.url, downloads: item.downloads, likes: item.likes, age_days: item.age_days, week_rank: None, month_rank: None });
+        } else { merged.push(item); }
+    }
+    merged.sort_by(|a, b| b.downloads.cmp(&a.downloads).then_with(|| a.id.cmp(&b.id)));
+    TrendingResponse { task: task.id.into(), window: "all".into(), items: merged.into_iter().take(limit).collect(), host: media_sizes::host_summary(host), fetched_at: now(), sources }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Pick {
     id: String,
@@ -336,6 +374,22 @@ pub(crate) async fn trending_route(State(state): State<AppState>, Query(params):
     Json(query(state.sources.as_deref(), task, window, limit, host).await).into_response()
 }
 
+fn search_params(params: &HashMap<String, String>) -> Option<(&'static Task, &str, usize)> {
+    let task = params.get("task").and_then(|id| TASKS.iter().find(|t| t.id == id));
+    let query = params.get("q").map(String::as_str).unwrap_or("");
+    let limit = params.get("limit").map_or(Ok(24), |n| n.parse::<usize>());
+    let (Some(task), Ok(limit @ 1..=50)) = (task, limit) else { return None };
+    if query.chars().count() > 200 { return None }
+    Some((task, query, limit))
+}
+
+pub(crate) async fn search_route(State(state): State<AppState>, Query(params): Query<HashMap<String, String>>) -> Response {
+    let Some((task, query, limit)) = search_params(&params) else { return invalid_query() };
+    let hosts = crate::gateway::host_specs(&state);
+    let host = crate::browse::pick_host(&hosts, params.get("host").map_or("", String::as_str));
+    Json(catalog(state.sources.as_deref(), task, query, limit, host).await).into_response()
+}
+
 pub(crate) async fn sizes_route(State(state): State<AppState>, Query(params): Query<HashMap<String, String>>) -> Response {
     let ids: Vec<String> = params.get("ids").map_or("", String::as_str).split(',').map(str::to_string).collect();
     if !(1..=20).contains(&ids.len()) || !ids.iter().all(|id| valid_id(id)) {
@@ -377,6 +431,18 @@ mod tests {
 
     fn hf() -> Value { serde_json::from_str::<Value>(HF).unwrap()[0].clone() }
     fn civ() -> Value { serde_json::from_str::<Value>(CIV).unwrap()["items"][0].clone() }
+
+    #[test]
+    fn catalog_search_parameters_validate_task_query_and_limit() {
+        let params = HashMap::from([("task".into(), "make-picture".into())]);
+        assert_eq!(search_params(&params).unwrap().2, 24);
+        assert!(search_params(&HashMap::from([("task".into(), "missing".into())])).is_none());
+        assert!(search_params(&HashMap::from([("task".into(), "make-picture".into()), ("q".into(), "x".repeat(201))])).is_none());
+        for limit in ["0", "51", "bad"] {
+            assert!(search_params(&HashMap::from([("task".into(), "make-picture".into()), ("limit".into(), limit.into())])).is_none());
+        }
+        assert_eq!(search_params(&HashMap::from([("task".into(), "make-picture".into()), ("q".into(), "x".repeat(200)), ("limit".into(), "50".into())])).unwrap().2, 50);
+    }
 
     #[test]
     fn recorded_normalizers_keep_search_fields_optional() {
@@ -700,6 +766,75 @@ mod tests {
         assert!(!mock.calls.lock().unwrap().iter().any(|(uri, _)| uri.path().starts_with("/api/v1/models/")));
         let cached: Vec<Value> = std::fs::read_dir(dir.path().join("cache")).unwrap().map(|p| serde_json::from_slice(&std::fs::read(p.unwrap().path()).unwrap()).unwrap()).collect();
         assert_eq!(cached.iter().filter(|v| v["builds"]["civitai:42"].as_array().is_some_and(|a| a.len() == 5)).count(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn catalog_search_merges_sorts_caps_and_caches_source_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mock, server) = mock_server().await;
+        let mut civ_record = civ();
+        civ_record["name"] = json!(huggingface(&hf(), now()).unwrap().name);
+        mock.pools.lock().unwrap().insert("text-to-image/month".into(), vec![hf(), hf()]);
+        mock.pools.lock().unwrap().insert("Checkpoint/month".into(), vec![civ_record]);
+        let client = configured_client(dir.path(), &origin, SourceConfig { trending_cache_ttl_secs: 900, ..SourceConfig::default() });
+        let result = catalog(Some(&client), &TASKS[0], "portrait", 1, None).await;
+        assert_eq!(result.window, "all");
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].also.len(), 1);
+        assert_eq!(result.items[0].also[0].source, "civitai");
+        assert_eq!(result.sources.huggingface, "ok");
+        assert_eq!(result.sources.civitai, "no-token");
+        let call_count = mock.calls.lock().unwrap().len();
+        let _ = catalog(Some(&client), &TASKS[0], "portrait", 1, None).await;
+        assert_eq!(mock.calls.lock().unwrap().len(), call_count);
+        let calls = mock.calls.lock().unwrap();
+        let urls: Vec<_> = calls.iter().filter(|(uri, _)| uri.path() == "/api/models" || uri.path() == "/api/v1/models").map(|(uri, _)| uri.to_string()).collect();
+        assert!(urls.iter().any(|url| url.contains("search=portrait") && url.contains("pipeline_tag=text-to-image")));
+        assert!(urls.iter().any(|url| url.contains("query=portrait") && url.contains("types=Checkpoint")));
+        drop(calls);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn empty_catalog_search_omits_civitai_query_parameter() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mock, server) = mock_server().await;
+        let client = configured_client(dir.path(), &origin, SourceConfig { trending_cache_ttl_secs: 0, ..SourceConfig::default() });
+        let _ = client.search_query("Checkpoint", true, "", 24).await.unwrap();
+        let calls = mock.calls.lock().unwrap();
+        let uri = calls.iter().find(|(uri, _)| uri.path() == "/api/v1/models").unwrap().0.to_string();
+        assert!(!uri.contains("query="));
+        drop(calls);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn catalog_search_keeps_successful_source_rows_when_the_other_source_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mock, server) = mock_server().await;
+        mock.fail_hf.store(true, Ordering::Relaxed);
+        let result = catalog(Some(&client(dir.path(), &origin)), &TASKS[0], "", 24, None).await;
+        assert_eq!(result.sources.huggingface, "error");
+        assert_eq!(result.sources.civitai, "no-token");
+        assert!(result.items.iter().all(|item| item.source == "civitai"));
+        assert!(!result.items.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn catalog_search_orders_null_download_counts_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mock, server) = mock_server().await;
+        let mut known = hf();
+        known["id"] = json!("owner/known");
+        known["downloadsAllTime"] = json!(10);
+        let mut unknown = hf();
+        unknown["id"] = json!("owner/unknown");
+        unknown["downloadsAllTime"] = Value::Null;
+        mock.pools.lock().unwrap().insert("image-to-image/month".into(), vec![unknown, known]);
+        let result = catalog(Some(&client(dir.path(), &origin)), &TASKS[1], "", 24, None).await;
+        assert_eq!(result.items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["hf:owner/known", "hf:owner/unknown"]);
         server.abort();
     }
 

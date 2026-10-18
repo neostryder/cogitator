@@ -415,6 +415,8 @@ button.word { cursor: copy; }
 .media-task:has(.media-task-retry) .media-task-link { padding-bottom: 72px; }
 .media-task-retry { position: absolute; left: 20px; bottom: 20px; }
 .media-pick { border-color: var(--brass); }
+.media-pick-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border: 1px solid var(--brass); border-radius: var(--radius); }
+.media-pick-bar a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .media-trending { min-width: 1080px; }
 .media-trending td:first-child { min-width: 220px; }
 cab-media, cab-media-task, cab-installed-media { display: block; min-width: 0; }

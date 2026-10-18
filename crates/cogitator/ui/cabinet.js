@@ -1,7 +1,7 @@
 // The Engine Cabinet shell: the key gate, the header, the theme and effects switches, the poller and the router.
 // Components use the light DOM and build elements with h(), so nothing from the network is ever parsed as HTML.
 
-import { FIXTURE_TASKS, FIXTURE_TRENDING, FIXTURE_PICKS, FIXTURE_SIZES } from '/ui/fixtures.js';
+import { FIXTURE_TASKS, FIXTURE_TRENDING, FIXTURE_SEARCH, FIXTURE_PICKS, FIXTURE_SIZES } from '/ui/fixtures.js';
 
 export function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
@@ -127,6 +127,12 @@ export function mediaTrending(task, window = 'now', limit = 12) {
   const fixture = FIXTURE_TRENDING[task]?.[window] || unavailable;
   const query = new URLSearchParams({ task, window, limit: String(Math.max(1, Math.min(50, limit))) });
   return mediaRoute('trending?' + query, fixture, unavailable);
+}
+export function mediaSearch(task, query = '', limit = 24) {
+  const unavailable = { task, window: 'all', items: [], fetched_at: null, sources: { huggingface: 'error', civitai: task === 'make-picture' ? 'error' : 'off' } };
+  const fixture = FIXTURE_SEARCH[task]?.(query) || unavailable;
+  const params = new URLSearchParams({ task, q: query, limit: String(Math.max(1, Math.min(50, limit))) });
+  return mediaRoute('search?' + params, fixture, unavailable);
 }
 
 // ---- live data ----

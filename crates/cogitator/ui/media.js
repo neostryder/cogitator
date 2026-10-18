@@ -1,7 +1,7 @@
 // Media: task picks and recency lists, installed models, family bundles, and the model browser.
 // Everything is built with h(), so nothing from a model's own metadata is parsed as HTML.
 
-import { h, api, apiBlob, bytes, toast, mediaTasks, mediaTrending, mediaPicks, mediaSizes, mediaSimilar, mediaFixture } from '/ui/cabinet.js';
+import { h, api, apiBlob, bytes, toast, mediaTasks, mediaTrending, mediaSearch, mediaPicks, mediaSizes, mediaSimilar, mediaFixture } from '/ui/cabinet.js';
 import { SEARCH_T, markedText } from '/ui/search-table.js';
 import { MEDIA_T } from '/ui/fixtures.js';
 
@@ -329,6 +329,11 @@ class CabMediaTask extends CabMedia {
     this.now = new Map();
     this.models = [];
     this.sizes = null;
+    this.catalog = null;
+    this.catalogCache = new Map();
+    this.catalogSeq = 0;
+    this.pickCollapsed = false;
+    this.pickExpanded = false;
     this.body = h('div', { class: 'stack', 'aria-live': 'polite' });
     this.append(h('div', { class: 'stack' }, mediaTabs(''), h('a', { href: mediaAddress() }, T.backTasks), this.body));
     this.loadTask();
@@ -377,8 +382,9 @@ class CabMediaTask extends CabMedia {
       if (item.month_rank != null) row.month_rank = item.month_rank;
       merged.set(item.id, row);
     }
-    const rows = [...merged.values()];
-    if (!rows.length) return h('div', { class: 'note' }, T.windowUnavailable, ' ', h('button', { type: 'button', onclick: () => this.loadTask() }, T.retry));
+    const allMode = this.searchTable?.activePreset === 'all';
+    const rows = allMode && this.catalog ? this.catalog.items : [...merged.values()];
+    if (!rows.length && !(allMode && (this.catalog || this.catalogLoading))) return h('div', { class: 'note' }, T.windowUnavailable, ' ', h('button', { type: 'button', onclick: () => this.loadTask() }, T.retry));
     const columns = [
       { key: 'name', label: SEARCH_T.model, render: (row, context) => h('div', null,
         h('a', { class: 'mp-name', href: modelAddress(row.id) }, markedText(row.name || row.id, context.query, 'name')),
@@ -395,7 +401,7 @@ class CabMediaTask extends CabMedia {
     ];
     const presets = Object.keys(T.windows).map((window) => ({ id: window, label: { now: SEARCH_T.trending, rising: SEARCH_T.rising, new: SEARCH_T.newReleases }[window], window, sort: { key: 'window_order', dir: 'asc' } }));
     presets.push({ id: 'all', label: SEARCH_T.all, window: 'all', sort: { key: 'downloads', dir: 'desc' } });
-    const table = h('cab-search-table');
+    const table = this.searchTable || (this.searchTable = h('cab-search-table'));
     table.columns = columns;
     table.rows = rows.map((row) => ({ ...row, size_bytes: row.size?.bytes, source_label: SEARCH_T.sourceNames[row.source] || row.source }));
     table.facets = [
@@ -405,6 +411,10 @@ class CabMediaTask extends CabMedia {
       { key: 'age_days', label: SEARCH_T.facetAge, values: [{ id: 'under', key: 'age_days', exact: false, label: SEARCH_T.ageUnder30, max: 30 }, { id: 'middle', key: 'age_days', exact: false, label: SEARCH_T.age30to90, min: 30, max: 91 }, { id: 'over', key: 'age_days', exact: false, label: SEARCH_T.ageOver90, min: 91 }] },
     ];
     table.presets = presets;
+    table.catalogLoading = this.catalogLoading;
+    table.catalogUnavailable = this.catalogUnavailable;
+    table.onquerychange = (query, searching) => this.catalogQuery(query, searching);
+    table.onsearchactivity = (active) => this.searchActivity(active);
     table.semanticHook = (query, candidates) => mediaSimilar(query.slice(0, 200), candidates.map((row) => ({ id: row.id, text: Array.from([row.name, row.maker, ...(row.tags || []), row.base_model, row.description].filter(Boolean).join(' ')).slice(0, 800).join('') })));
     table.detail = (row) => h('section', { class: 'st-detail stack' },
       h('h2', null, row.name), h('p', { class: 'muted' }, [row.maker, SEARCH_T.sourceNames[row.source], SEARCH_T.kindNames[row.kind] || row.kind, row.age_days == null ? T.unknown : T.ageDays(row.age_days), SEARCH_T.likes + ': ' + fmtN(row.likes), SEARCH_T.downloads + ': ' + fmtN(row.downloads), row.window_order?.[table.window] == null ? null : SEARCH_T.rank(row.window_order[table.window])].filter(Boolean).join(', ')),
@@ -416,8 +426,81 @@ class CabMediaTask extends CabMedia {
       row.base_model ? h('p', null, h('strong', null, SEARCH_T.baseModel + ': '), row.base_model) : null,
       row.description ? h('p', null, h('strong', null, SEARCH_T.description + ': '), row.description) : null,
       h('div', { class: 'row' }, modelAction(this.models, row.id, this.task.runnable), h('a', { class: 'btn', href: row.url, ...EXTERNAL }, SEARCH_T.sourcePage)));
+    const tableScroll = table.querySelector('.st-table-scroll')?.scrollTop || 0;
     table.render();
+    const scrollNode = table.querySelector('.st-table-scroll'); if (scrollNode) scrollNode.scrollTop = tableScroll;
+    this.observeCatalogSizes(table, rows);
     return table;
+  }
+
+  async catalogQuery(query) {
+    const seq = ++this.catalogSeq;
+    if (query == null) { this.catalogLoading = false; if (this.searchTable) this.searchTable.catalogLoading = false; return; }
+    const key = `${this.taskId}|${query}`;
+    if (this.catalogCache.has(key)) { this.catalog = this.catalogCache.get(key); this.catalogLoading = false; this.catalogUnavailable = false; this.drawTask(); return; }
+    this.catalogLoading = true;
+    this.searchTable.catalogLoading = true;
+    this.searchTable.render();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    if (seq !== this.catalogSeq) return;
+    const result = await mediaSearch(this.taskId, query);
+    if (seq !== this.catalogSeq || this.gone) return;
+    this.catalogLoading = false;
+    this.catalogUnavailable = !result || Object.values(result.sources || {}).every((status) => status === 'error' || status === 'off');
+    this.catalog = result || { items: [] };
+    this.catalogCache.set(key, this.catalog);
+    this.drawTask();
+    this.loadCatalogSizes(this.catalog.items.slice(0, 24));
+  }
+
+  searchActivity(active) {
+    if (this.searchActive == null && !active) { this.searchActive = false; return; }
+    if (active === this.searchActive) return;
+    this.searchActive = active;
+    if (active) {
+      this.pickCollapsed = true;
+      this.pickExpanded = false;
+      requestAnimationFrame(() => { this.searchTable?.searchInput?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' }); });
+    } else {
+      this.pickCollapsed = false;
+      this.pickExpanded = false;
+    }
+    this.drawTask();
+  }
+
+  async loadCatalogSizes(rows) {
+    this.sizeAttempts ||= new Set();
+    const ids = rows.filter((row) => !row.size && !this.sizeAttempts.has(row.id)).map((row) => row.id);
+    for (const id of ids) this.sizeAttempts.add(id);
+    for (let i = 0; i < ids.length; i += 20) {
+      const response = await mediaSizes(ids.slice(i, i + 20));
+      if (!response || this.gone) continue;
+      const sizes = response.sizes || {};
+      for (const row of this.catalog?.items || []) if (sizes[row.id]) row.size = sizes[row.id];
+      this.sizes = { ...(this.sizes || {}), host: response.host || this.sizes?.host };
+    }
+    if (!this.gone) this.drawTask();
+  }
+
+  observeCatalogSizes(table, rows) {
+    if (!this.catalog || !globalThis.IntersectionObserver) return;
+    this.sizeObserver?.disconnect();
+    const waiting = new Map();
+    const runSizeBatch = async () => {
+      if (this.sizeBatchRunning || !waiting.size) return;
+      const batch = [...waiting.values()].slice(0, 20); for (const row of batch) waiting.delete(row.id);
+      this.sizeBatchRunning = true;
+      const response = await mediaSizes(batch.map((row) => row.id));
+      if (response) for (const row of this.catalog?.items || []) if (response.sizes?.[row.id]) row.size = response.sizes[row.id];
+      this.sizeBatchRunning = false;
+      if (!this.gone) this.drawTask();
+      if (waiting.size) runSizeBatch();
+    };
+    this.sizeObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) if (entry.isIntersecting) { const id = entry.target.getAttribute('data-row-id'); const row = rows.find((item) => item.id === id); if (row && !row.size && !this.sizeAttempts?.has(id)) { this.sizeAttempts ||= new Set(); this.sizeAttempts.add(id); waiting.set(id, row); } this.sizeObserver.unobserve(entry.target); }
+      runSizeBatch();
+    });
+    for (const node of table.querySelectorAll('tr[data-row-id]')) this.sizeObserver.observe(node);
   }
 
   pickSection() {
@@ -425,6 +508,7 @@ class CabMediaTask extends CabMedia {
     if (!selection?.pick) return h('section', { class: 'stack' }, h('h2', null, T.pickTitle),
       h('p', { class: 'muted' }, this.picks == null || this.picks.error ? T.picksUnavailable : T.researching));
     const pick = selection.pick;
+    if (this.pickCollapsed && !this.pickExpanded) return h('section', { class: 'media-pick-bar' }, h('span', { class: 'label' }, T.curated), h('a', { href: modelAddress(pick.id) }, this.name(pick.id)), h('button', { type: 'button', onclick: () => { this.pickExpanded = true; this.drawTask(); } }, T.showPicks));
     const contenders = (key, label) => (selection[key] || []).length ? h('div', { class: 'stack' }, h('h3', null, label),
       h('ul', { class: 'mp-list' }, selection[key].map((item) => h('li', null, h('a', { href: modelAddress(item.id) }, this.name(item.id)), this.sizes?.sizes[item.id] ? modelSize(this.sizes.sizes[item.id]) : null, h('p', { class: 'muted' }, item.why))))) : null;
     return h('section', { class: 'plate stack media-pick' }, h('h2', null, T.pickTitle),

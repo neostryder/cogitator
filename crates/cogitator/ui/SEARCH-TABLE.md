@@ -13,6 +13,10 @@
 
 The element fires a `presetchange` event with the selected preset in `detail`. All of the component's text lives in `SEARCH_T`.
 
+The built-in All preset searches the task catalog across available sources. Plain included terms go to the catalog search route; field chips, excluded terms, and facets filter the returned rows locally. The three time-window presets continue to filter their loaded trending rows. Catalog loading leaves the current rows visible, and approximate matching runs over the returned catalog rows.
+
+The first search collapses the task pick card to its name and a Show picks button. Clearing all text and chips restores the card. Catalog rows show an unknown size until the sizes route returns a result. The first 24 catalog rows load sizes immediately, and visible unsized rows load in batches of at most 20.
+
 ## Query chips
 
 In the chip grammar, a plain word is an included term and a leading minus marks an excluded one. Double quotes make an exact phrase, and `field:value` filters on a field. Examples are `portrait`, `-anime`, `"line art"`, `-"oil paint"`, and `tag:"pixel art"`.

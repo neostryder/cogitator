@@ -8,6 +8,7 @@ export const SEARCH_T = {
   invalidQuery: 'Check the quotes or field value.', invalidFile: 'Invalid preset file',
   approximate: 'No exact match. Showing approximate matches, best first.', hideApproximate: 'Hide approximate matches', empty: 'No models match. Try a shorter search or remove a filter.',
   model: 'Model and maker', source: 'Source', kind: 'Kind', downloads: 'Downloads', size: 'Size', likes: 'Likes', age: 'Age', action: 'Action', all: 'All',
+  allNote: 'Search every source for this task.', catalogLoading: 'Searching the catalogs...', catalogUnavailable: 'Catalog search is unavailable.',
   trending: 'Trending now', rising: 'Rising this month', newReleases: 'New releases', rank: (n) => `No. ${n} in this view`,
   sourceNames: { hf: 'Hugging Face', civitai: 'Civitai' }, kindNames: { base: 'base', finetune: 'fine-tune', lora: 'LoRA', other: 'other' },
   fitNames: { gpu: 'Fits graphics card', split: 'Shares main memory', cpu: 'Main memory only', no: "Won't fit", unknown: 'Fit not known' },
@@ -160,7 +161,9 @@ export class CabSearchTable extends SearchTableBase {
     this.semanticCache = new Map();
   }
   connectedCallback() {
+    this.gone = false;
     this.render();
+    this.notifyQuery();
     this.globalKey = (event) => {
       const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(event.target?.tagName) || event.target?.isContentEditable;
       if (this.closeDetail) return;
@@ -181,7 +184,16 @@ export class CabSearchTable extends SearchTableBase {
     if (refresh) { this.changed(); this.dispatchEvent(new CustomEvent('presetchange', { detail: p })); }
   }
   persist() { try { localStorage.setItem(this.storageKey, JSON.stringify({ ...JSON.parse(exportPresets(this.presets)), active: this.activePreset })); } catch {} }
-  changed(focus = false) { this.hideApproximate = false; this.syncUrl(); this.persist(); this.render(); if (focus) this.searchInput.focus(); }
+  changed(focus = false) { this.hideApproximate = false; this.syncUrl(); this.persist(); this.notifyQuery(); this.render(); if (focus) this.searchInput.focus(); }
+  notifyQuery() {
+    const query = this.effectiveQuery().filter((chip) => chip.type === 'include').map((chip) => chip.value).join(' ').trim();
+    const active = this.effectiveQuery().length > 0 || !!this.draft?.trim();
+    this.onsearchactivity?.(active);
+    const key = `${this.activePreset}|${query}`;
+    if (key === this.lastNotifiedQuery) return;
+    this.lastNotifiedQuery = key;
+    this.onquerychange?.(this.activePreset === 'all' ? query : null, this.effectiveQuery().length > 0);
+  }
   nameForm(mode, preset) { this.naming = { mode, id: preset?.id }; this.nameDraft = mode === 'rename' ? preset.label : ''; this.render(); this.nameInput?.focus(); }
   newId() { this.nextId = (this.nextId || 0) + 1; return `view-${Date.now()}-${this.nextId}`; }
   saveNamed() {
@@ -227,8 +239,9 @@ export class CabSearchTable extends SearchTableBase {
       const group = element('span', null, `st-chip st-${chip.type}`), edit = button(`${chip.type === 'include' ? SEARCH_T.includeGlyph + ' ' : ''}${chipText(chip)}`, () => { this.query.splice(index, 1); this.draft = chipText(chip); this.preview = []; this.changed(true); }); edit.title = SEARCH_T.chipTypes[chip.type]; edit.setAttribute('aria-label', SEARCH_T.editChip(chipText(chip)));
       const remove = button(SEARCH_T.removeGlyph, () => { this.query.splice(index, 1); this.changed(true); }); remove.setAttribute('aria-label', SEARCH_T.removeChip(chipText(chip))); group.append(edit, remove); chips.append(group);
     }
-    const input = element('input'); input.type = 'search'; input.placeholder = SEARCH_T.input; input.setAttribute('aria-label', SEARCH_T.input); input.value = this.draft || ''; this.searchInput = input;
-    input.oninput = () => { this.draft = input.value; clearTimeout(this.debounce); this.debounce = setTimeout(() => { const parsed = parseQuery(this.draft); this.preview = parsed.error ? [] : parsed.chips; this.queryError = parsed.error; this.syncUrl(); this.render(); this.searchInput.focus(); }, 150); };
+    const input = element('input'); input.type = 'search'; input.placeholder = SEARCH_T.input; input.setAttribute('aria-label', SEARCH_T.input); if (input.style?.setProperty) input.style.setProperty('scroll-margin-top', 'var(--cab-sticky-offset, 5rem)'); input.value = this.draft || ''; this.searchInput = input;
+    if (preset?.id === 'all') this.append(element('small', SEARCH_T.allNote, 'muted'));
+    input.oninput = () => { this.draft = input.value; this.onsearchactivity?.(this.effectiveQuery().length > 0 || !!this.draft.trim()); clearTimeout(this.debounce); this.debounce = setTimeout(() => { const parsed = parseQuery(this.draft); this.preview = parsed.error ? [] : parsed.chips; this.queryError = parsed.error; this.syncUrl(); this.notifyQuery(); this.render(); this.searchInput.focus(); }, 150); };
     input.onkeydown = (event) => {
       if (event.key === 'Escape') { event.preventDefault(); clearTimeout(this.debounce); if (input.value) { this.draft = ''; this.preview = []; } else if (this.query.length) this.query = []; else this.closeDetail?.(); this.queryError = null; this.changed(true); return; }
       if (event.key === 'Backspace' && !input.value && this.query.length) { event.preventDefault(); this.draft = chipText(this.query.pop()); this.preview = []; this.changed(true); return; }
@@ -265,7 +278,7 @@ export class CabSearchTable extends SearchTableBase {
       for (const col of (this.columns || []).filter((c) => c.key !== 'action')) for (const dir of ['asc', 'desc']) this.sortMenu.append(button(`${col.label}: ${dir === 'asc' ? SEARCH_T.ascending : SEARCH_T.descending}`, () => { this.sort = { key: col.key, dir }; this.sortOpen = false; this.changed(); })); this.append(this.sortMenu);
     }
     const order = this.sort?.key === 'window_order' ? SEARCH_T.sortNames[this.window] : this.columns?.find((c) => c.key === this.sort?.key)?.label;
-    const summary = element('div', this.approximate ? SEARCH_T.approximateSummary(matches.length, rows.length) : SEARCH_T.summary(matches.length, rows.length, order || SEARCH_T.presetOrder), 'st-summary'); summary.setAttribute('aria-live', 'polite'); this.append(summary);
+    const summary = element('div', this.catalogLoading ? SEARCH_T.catalogLoading : this.catalogUnavailable && preset?.id === 'all' ? SEARCH_T.catalogUnavailable : this.approximate ? SEARCH_T.approximateSummary(matches.length, rows.length) : SEARCH_T.summary(matches.length, rows.length, order || SEARCH_T.presetOrder), 'st-summary'); summary.setAttribute('aria-live', 'polite'); this.append(summary);
     if (this.approximate) { const notice = element('div', SEARCH_T.approximate, 'note'); notice.append(button(SEARCH_T.hideApproximate, () => { this.hideApproximate = true; this.render(); })); this.append(notice); }
     if (!matches.length) this.append(element('div', SEARCH_T.empty, 'empty'));
     const table = element('table', null, 'media-trending'), head = element('thead'), tr = element('tr'), cols = this.visibleColumns.map((key) => this.columns.find((col) => col.key === key)).filter(Boolean);
@@ -274,7 +287,7 @@ export class CabSearchTable extends SearchTableBase {
       else { const active = !this.approximate && this.sort?.key === col.key; th.setAttribute('aria-sort', active ? this.sort.dir === 'asc' ? 'ascending' : 'descending' : 'none'); th.append(button(col.label, () => this.sortColumn(col.key))); if (active) { const arrow = element('span', this.sort.dir === 'asc' ? SEARCH_T.ascendingGlyph : SEARCH_T.descendingGlyph); arrow.setAttribute('aria-hidden', 'true'); th.append(arrow); } } tr.append(th);
     } head.append(tr); table.append(head); const body = element('tbody'); this.rowElements = [];
     for (const row of matches) {
-      const r = element('tr'); r.tabIndex = 0;
+      const r = element('tr'); r.tabIndex = 0; r.setAttribute('data-row-id', row.id);
       for (const col of cols) { const td = element('td'); if (col.render) td.append(col.render(row, { query, approximate: this.approximate, why: this.why(row) })); else if (['name', 'maker'].includes(col.key)) td.append(markedText(row[col.key], query, col.key)); else td.textContent = String(row[col.key] ?? SEARCH_T.unknown); r.append(td); }
       r.onclick = (event) => { if (!event.target.closest?.('a, button, input')) this.openDetail(row, r); }; r.onkeydown = (event) => { if (event.key === 'Enter' && !event.target.closest?.('a, button, input')) { event.preventDefault(); this.openDetail(row, r); } }; body.append(r); this.rowElements.push(r);
     } table.append(body); const scroll = element('div', null, 'st-table-scroll'); scroll.append(table); this.append(scroll);

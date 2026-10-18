@@ -26,6 +26,7 @@ class Element {
   getAttribute(key) { return this.attributes.get(key) ?? null; }
   removeAttribute(key) { this.attributes.delete(key); }
   addEventListener(name, fn) { (this.listeners[name] ??= []).push(fn); }
+  dispatchEvent(event) { for (const fn of this.listeners[event.type] || []) fn(event); return true; }
   append(...children) {
     for (const child of children) {
       const node = child instanceof Element ? child : new Element('#text', String(child));
@@ -40,6 +41,7 @@ class Element {
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   click() { for (const fn of this.listeners.click || []) fn({ target: this, preventDefault() {} }); }
+  scrollIntoView() {}
 }
 
 function find(root, predicate) {
@@ -70,7 +72,8 @@ const context = vm.createContext({
   matchMedia: () => ({ matches: true, addEventListener() {} }),
   IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
   window: { scrollY: 0, scrollTo() {} }, history: { replaceState() {} },
-  URLSearchParams, URL, EventTarget, Event, setTimeout: () => 0, clearTimeout() {},
+  requestAnimationFrame: (fn) => fn(),
+  URLSearchParams, URL, EventTarget, Event, CustomEvent, setTimeout: () => 0, clearTimeout() {},
   fetch: async (path, opts) => { requests.push({ path, opts }); return respond(path); },
 });
 const modules = new Map();
@@ -116,6 +119,9 @@ assert.equal(new Set(demoRows.map((row) => row.source)).size, 2);
 assert.equal(new Set(demoRows.map((row) => row.size?.fit).filter(Boolean)).size, 5);
 assert.ok(demoRows.some((row) => row.also.length && row.tags?.length && row.base_model));
 assert.ok(demoRows.some((row) => row.license && row.description));
+assert.ok(fixtures.FIXTURE_SEARCH['make-picture']('').items.length >= 60);
+assert.ok(new Set(fixtures.FIXTURE_SEARCH['make-picture']('').items.map((row) => row.source)).size === 2);
+assert.ok(fixtures.FIXTURE_SEARCH['make-picture']('').items.some((row) => row.also.length));
 assert.ok(demoRows.some((row) => search.matchRow(row, 'pixel') && !row.name.toLowerCase().includes('pixel') && !row.maker.toLowerCase().includes('pixel')));
 for (const windows of Object.values(fixtures.FIXTURE_TRENDING)) {
   assert.deepEqual(Object.keys(windows), ['now', 'rising', 'new']);
@@ -214,8 +220,19 @@ for (const window of ['now', 'rising', 'new']) {
   assert.equal(fallback.window, window);
   assert.equal(fallback.items[0].id, fixtures.FIXTURE_TRENDING['make-picture'][window].items[0].id);
 }
+const catalogFixture = await cabinet.namespace.mediaSearch('make-picture', 'fixture-maker-70');
+assert.equal(catalogFixture.fixture, true);
+assert.equal(catalogFixture.items.length, 1);
+assert.equal(catalogFixture.items[0].maker, 'fixture-maker-70');
+location.search = '';
+respond = () => json({ task: 'make-picture', window: 'all', items: [], sources: { huggingface: 'ok', civitai: 'ok' } });
+await cabinet.namespace.mediaSearch('make-picture', 'line art');
+assert.ok(requests.at(-1).path.startsWith('/api/v1/media/search?'));
+assert.ok(requests.at(-1).path.includes('task=make-picture&q=line+art&limit=24'));
+location.search = '?fixture=1';
 home = await render('cab-media', '#/media');
 assert.ok(home.textContent.includes(T.fixtureNote));
+location.search = '';
 respond = () => new Response('{}', { status: 503 });
 assert.equal(await cabinet.namespace.mediaTasks(), null);
 assert.equal(await cabinet.namespace.mediaPicks(), null);
@@ -264,11 +281,16 @@ assert.ok(!task.textContent.includes(T.researching));
 
 respond = (path) => {
   if (path.startsWith('/api/v1/media/tasks')) return json(fixtures.FIXTURE_TASKS);
-  if (path.startsWith('/api/v1/media/picks')) return json({ version: 1, updated: null, tasks: {} });
+  if (path.startsWith('/api/v1/media/picks')) return json(fixtures.FIXTURE_PICKS);
   if (path.startsWith('/api/v1/media/trending')) {
     const primary = fixtures.FIXTURE_TRENDING['make-picture'].now.items[0];
     const secondary = primary.also[0];
     return json({ items: [{ ...primary, ...secondary, also: [primary] }], sources: { huggingface: 'ok', civitai: 'ok' } });
+  }
+  if (path.startsWith('/api/v1/media/search')) return json(fixtures.FIXTURE_SEARCH['make-picture'](new URL('http://local' + path).searchParams.get('q') || ''));
+  if (path.startsWith('/api/v1/media/sizes')) {
+    const ids = new URL('http://local' + path).searchParams.get('ids').split(',');
+    return json({ host: fixtures.FIXTURE_SIZES.host, sizes: Object.fromEntries(ids.map((id) => [id, { bytes: 1000, build: 'fixture', fit: 'unknown', builds: 1 }])) });
   }
   return new Response('{}', { status: 503 });
 };
@@ -281,6 +303,52 @@ assert.ok(find(task, (node) => node.localName === 'tbody')[0].textContent.includ
 const taskTable = find(task, (node) => node.localName === 'cab-search-table')[0];
 const detailNode = taskTable.detail(taskTable.rows[0], null);
 assert.ok(detailNode.textContent.includes(taskTable.rows[0].name));
+taskTable.query = search.parseQuery('portrait').chips;
+taskTable.draft = 'por';
+task.drawTask();
+assert.equal(find(task, (node) => node.localName === 'cab-search-table')[0], taskTable);
+assert.equal(taskTable.query[0].value, 'portrait');
+task.searchActivity(true);
+assert.ok(find(task, (node) => node.className.includes('media-pick-bar')).length);
+assert.ok(buttons(task, T.showPicks).length);
+task.searchActivity(false);
+assert.ok(find(task, (node) => node.className.includes('media-pick')).length);
+const searchCallsBeforePreset = requests.filter(({ path }) => path.startsWith('/api/v1/media/search')).length;
+taskTable.selectPreset('now');
+assert.equal(requests.filter(({ path }) => path.startsWith('/api/v1/media/search')).length, searchCallsBeforePreset);
+context.setTimeout = (fn) => { fn(); return 0; };
+taskTable.query = [];
+taskTable.draft = '';
+taskTable.preview = [];
+taskTable.selectPreset('now', false);
+taskTable.lastNotifiedQuery = undefined;
+taskTable.connectedCallback();
+taskTable.selectPreset('all');
+await settle();
+assert.equal(task.catalog.items.length, 70);
+assert.equal(taskTable.rows.length, 70);
+const sizeRequests = requests.filter(({ path }) => path.startsWith('/api/v1/media/sizes?ids='));
+const catalogSizeRequests = sizeRequests.slice(-2).map(({ path }) => new URL('http://local' + path).searchParams.get('ids').split(','));
+assert.deepEqual(catalogSizeRequests.map((ids) => ids.length), [20, 4]);
+assert.ok(task.catalog.items.slice(0, 24).every((row) => row.size));
+const pendingSearches = new Map();
+respond = (path) => {
+  if (path.startsWith('/api/v1/media/search')) {
+    const query = new URL('http://local' + path).searchParams.get('q');
+    return new Promise((resolve) => pendingSearches.set(query, () => resolve(json(fixtures.FIXTURE_SEARCH['make-picture'](query)))));
+  }
+  return new Response('{}', { status: 503 });
+};
+const staleSearch = task.catalogQuery('fixture-maker-69');
+await settle();
+const latestSearch = task.catalogQuery('fixture-maker-70');
+await settle();
+pendingSearches.get('fixture-maker-70')();
+await latestSearch;
+assert.equal(task.catalog.items[0].maker, 'fixture-maker-70');
+pendingSearches.get('fixture-maker-69')();
+await staleSearch;
+assert.equal(task.catalog.items[0].maker, 'fixture-maker-70');
 
 const sampleRows = [
   { id: 'first', name: 'Café art model', maker: 'Ada', tags: ['line art'], description: 'portrait study', kind: 'lora', source: 'hf', downloads: 20, windows: ['now'] },

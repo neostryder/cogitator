@@ -406,10 +406,6 @@ impl SourceClient {
         self.backoff_until[usize::from(civitai)].load(Ordering::Relaxed) > epoch_millis()
     }
 
-    pub(crate) fn source_config(&self) -> &SourceConfig {
-        &self.config
-    }
-
     pub(crate) fn civitai_status(&self) -> &str {
         if self.token.is_some() { "ok" } else { "no-token" }
     }
@@ -498,15 +494,15 @@ impl SourceClient {
 
     pub(crate) async fn trending_query(&self, tag: &str, civitai: bool, order: &str, limit: usize) -> Result<Vec<Value>, SourceError> {
         if self.backing_off(civitai) { return Err(SourceError::Request) }
-        let limit = limit.clamp(1, 500);
+        let limit = limit.clamp(1, 100);
         let mut query = if civitai {
             vec![("types", tag.into()), ("sort", if order == "new" { "Newest" } else { "Most Downloaded" }.into()), ("period", if order == "now" { "Week" } else { "Month" }.into())]
         } else {
-            vec![("pipeline_tag", tag.into()), ("sort", if order == "now" { "trendingScore" } else { "downloads" }.into()), ("direction", "-1".into())]
+            vec![("pipeline_tag", tag.into()), ("sort", match order { "now" => "trendingScore", "new" => "createdAt", _ => "downloads" }.into()), ("direction", "-1".into())]
         };
         query.push(("limit", limit.to_string()));
         if !civitai {
-            for field in ["trendingScore", "downloads", "downloadsAllTime", "likes", "createdAt", "lastModified", "tags", "cardData"] {
+            for field in ["downloadsAllTime", "likes", "createdAt", "tags", "cardData"] {
                 query.push(("expand[]", field.into()));
             }
         }

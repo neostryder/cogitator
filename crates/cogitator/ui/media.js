@@ -201,7 +201,6 @@ const fixtureQuery = () => mediaFixture() ? '?fixture=1' : '';
 const modelAddress = (id) => '#/media/model/' + encodeURIComponent(plainId(id)) + fixtureQuery();
 const mediaAddress = (path = '') => '#/media' + path + fixtureQuery();
 const fmtN = (n) => n == null ? T.unknown : n >= 1000 ? (n / 1000).toFixed(1).replace('.0', '') + 'k' : String(n);
-const signed = (n) => (n >= 0 ? '+' : '-') + fmtN(Math.abs(n));
 
 function mediaTabs(active) {
   return h('nav', { class: 'media-tabs row', 'aria-label': T.tabsLabel },
@@ -347,7 +346,7 @@ class CabMediaTask extends CabMedia {
     this.body.replaceChildren(...[
       h('div', null, h('h1', null, this.task.label), h('p', { class: 'muted' }, this.task.blurb), !this.task.runnable ? h('span', { class: 'chip quiet' }, T.browseOnly) : null),
       this.fixtureNote(), this.pickSection(), ...Object.keys(T.windows).map((window) => this.trendingSection(window)),
-      [...this.now.values()].some((list) => list.status?.days_collected < 2) ? h('p', { class: 'muted' }, T.historyNote) : null, this.sourcesNote()].filter(Boolean));
+      this.sourcesNote()].filter(Boolean));
   }
 
   pickSection() {
@@ -367,26 +366,30 @@ class CabMediaTask extends CabMedia {
   trendingSection(window) {
     const list = this.now.get(window);
     const rows = list?.items || [];
-    const state = list?.status?.state || 'unavailable';
+    const available = Object.values(list?.sources || {}).some((state) => state === 'ok' || state === 'no-token');
     const label = T.windows[window];
     const table = rows.length ? h('div', { class: 'plate mp-scroll', tabindex: '0', role: 'region', 'aria-label': label },
       h('table', { class: 'media-trending' },
         h('thead', null, h('tr', null, Object.values(T.taskCols).map((text) => h('th', { scope: 'col' }, text)))),
         h('tbody', null, rows.map((item) => {
-          const changes = [];
-          if (item.change?.downloads != null) changes.push(T.changeDownloads(signed(item.change.downloads)));
-          if (item.change?.likes != null) changes.push(T.changeLikes(signed(item.change.likes)));
+          const rank = (row) => {
+            const n = window === 'now' ? row.week_rank : row.month_rank;
+            return n == null ? null : h('div', { class: 'muted mp-sub' }, window === 'now' ? T.weekRank(n) : T.monthRank(n));
+          };
+          const others = item.also || [];
           return h('tr', null,
-            h('td', null, h('a', { class: 'mp-name', href: modelAddress(item.id) }, item.name || item.id), h('div', { class: 'muted mono mp-sub' }, item.maker || T.unknown)),
+            h('td', null, h('a', { class: 'mp-name', href: modelAddress(item.id) }, item.name || item.id), h('div', { class: 'muted mono mp-sub' }, item.maker || T.unknown),
+              others.map((row) => h('div', { class: 'muted mp-sub' }, h('a', { href: row.url, ...EXTERNAL }, T.alsoOn(T.sources[row.source] || T.unknown))))),
             h('td', null, h('span', { class: 'chip quiet' }, T.sources[item.source] || T.unknown)),
             h('td', null, h('span', { class: 'chip quiet' }, T.taskKinds[item.kind] || T.taskKinds.other)),
-            h('td', null, h('span', { class: 'mono' }, fmtN(item.downloads)), item.momentum == null ? null : h('div', { class: 'muted mp-sub' }, T.momentum(Math.round(item.momentum * 100)))), h('td', { class: 'mono' }, fmtN(item.likes)),
+            h('td', null, h('div', { style: others.length ? 'min-height:3em' : null }, h('span', { class: 'mono' }, fmtN(item.downloads)), rank(item)),
+              others.map((row) => h('div', { class: 'muted mp-sub', role: 'group', 'aria-label': T.alsoOn(T.sources[row.source] || T.unknown) }, h('span', { class: 'mono' }, fmtN(row.downloads)), rank(row)))),
+            h('td', null, h('div', { class: 'mono', style: others.length ? 'min-height:3em' : null }, fmtN(item.likes)), others.map((row) => h('div', { class: 'muted mono mp-sub', role: 'group', 'aria-label': T.alsoOn(T.sources[row.source] || T.unknown) }, fmtN(row.likes)))),
             h('td', { class: 'muted' }, item.age_days == null ? T.unknown : T.ageDays(item.age_days)),
-            h('td', { class: 'mono' }, changes.length ? changes.join(', ') : T.unknown),
             h('td', null, modelAction(this.models, item.id, this.task.runnable)));
         })))) : h('div', { class: 'note' }, T.noItems);
     return h('section', { class: 'stack' }, h('h2', null, label),
-      state === 'unavailable' ? h('div', { class: 'note' }, T.windowUnavailable, ' ', h('button', { type: 'button', onclick: () => this.loadTask() }, T.retry)) : null, table);
+      !available ? h('div', { class: 'note' }, T.windowUnavailable, ' ', h('button', { type: 'button', onclick: () => this.loadTask() }, T.retry)) : null, table);
   }
 
   sourcesNote() {

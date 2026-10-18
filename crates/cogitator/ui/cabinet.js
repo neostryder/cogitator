@@ -121,7 +121,7 @@ async function mediaRoute(path, fixture, unavailable) {
 export const mediaTasks = () => mediaRoute('tasks', FIXTURE_TASKS, null);
 export const mediaPicks = () => mediaRoute('picks', FIXTURE_PICKS, null);
 export function mediaTrending(task, window = 'now', limit = 12) {
-  const unavailable = { task, window, items: [], status: { state: 'unavailable', since: null, days_collected: 0 }, fetched_at: null, sources: {} };
+  const unavailable = { task, window, items: [], fetched_at: null, sources: { huggingface: 'error', civitai: task === 'make-picture' ? 'error' : 'off' } };
   const fixture = FIXTURE_TRENDING[task]?.[window] || unavailable;
   const query = new URLSearchParams({ task, window, limit: String(Math.max(1, Math.min(50, limit))) });
   return mediaRoute('trending?' + query, fixture, unavailable);

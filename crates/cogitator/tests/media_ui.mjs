@@ -111,8 +111,9 @@ assert.equal(fixtures.FIXTURE_TASKS.tasks.length, 10);
 assert.equal(fixtures.FIXTURE_PICKS.version, 1);
 for (const windows of Object.values(fixtures.FIXTURE_TRENDING)) {
   assert.deepEqual(Object.keys(windows), ['now', 'rising', 'new']);
-  assert.ok(Object.values(windows).every((list) => list.status.state === 'ok'));
-  assert.ok(windows.rising.items.every((item) => item.age_days > 30 && item.momentum != null));
+  assert.ok(Object.values(windows).every((list) => list.sources.huggingface === 'ok'));
+  assert.ok(windows.now.items.every((item) => item.week_rank != null));
+  assert.ok(windows.rising.items.every((item) => item.age_days > 30 && item.downloads > 0 && item.month_rank != null));
   assert.ok(windows.new.items.every((item) => item.age_days <= 30));
 }
 let home = await render('cab-media', '#/media?fixture=1');
@@ -151,11 +152,18 @@ assert.ok(task.textContent.includes(T.fixtureMachine));
 assert.ok(task.textContent.includes(T.fixtureLicense));
 assert.ok(task.textContent.includes(T.alternatives));
 assert.ok(task.textContent.includes(T.newest));
-assert.ok(!task.textContent.includes(T.historyNote));
-assert.ok(task.textContent.includes(T.momentum(62)));
+assert.ok(task.textContent.includes(T.weekRank(1)));
+assert.ok(task.textContent.includes(T.monthRank(2)));
+assert.ok(task.textContent.includes(T.alsoOn(T.sources.civitai)));
+assert.ok(links(task).some((node) => node.getAttribute('href') === 'https://civitai.com/models/5678'));
+assert.ok(task.textContent.includes('203.9k'));
+assert.ok(task.textContent.includes('96k'));
+assert.ok(task.textContent.includes('340'));
+assert.ok(task.textContent.includes(T.weekRank(3)));
+assert.ok(task.textContent.includes(T.monthRank(15)));
+assert.equal(find(task, (node) => node.localName === 'thead')[0].children[0].children.length, 7);
 assert.ok(task.textContent.includes(T.taskCols.downloads));
 assert.ok(task.textContent.includes(T.sourceToken));
-assert.ok(task.textContent.includes('+12.4k downloads'));
 assert.ok(task.textContent.includes('unknown'));
 assert.equal(find(task, (node) => node.localName === 'tbody')[0].children[0].textContent.startsWith('FLUX.2 Klein 4B'), true);
 assert.ok(links(task).some((node) => node.getAttribute('href') === '#/media/model/black-forest-labs%2FFLUX.2-klein-4B?fixture=1'));
@@ -180,7 +188,6 @@ assert.equal(installedDetail.state.applied[0], 'a-lora');
 
 task = await render('cab-media-task', '#/media/task/edit-picture?fixture=1');
 assert.ok(task.textContent.includes(T.researching));
-assert.equal(task.textContent.split(T.historyNote).length - 1, 1);
 assert.ok(!task.textContent.includes(T.sources.civitai));
 task = await render('cab-media-task', '#/media/task/make-video?fixture=1');
 assert.ok(task.textContent.includes(T.windowUnavailable));
@@ -210,7 +217,7 @@ assert.ok(home.textContent.includes(T.fixtureNote));
 respond = () => new Response('{}', { status: 503 });
 assert.equal(await cabinet.namespace.mediaTasks(), null);
 assert.equal(await cabinet.namespace.mediaPicks(), null);
-assert.equal((await cabinet.namespace.mediaTrending('make-picture', 'rising')).status.state, 'unavailable');
+assert.equal((await cabinet.namespace.mediaTrending('make-picture', 'rising')).sources.huggingface, 'error');
 home = await render('cab-media', '#/media');
 assert.ok(home.textContent.includes(T.nothingLoaded));
 assert.ok(buttons(home, T.retry).length);
@@ -231,7 +238,7 @@ assert.ok(requests.every(({ opts }) => opts.method === 'GET'));
 respond = (path) => {
   if (path.startsWith('/api/v1/media/tasks')) return json(fixtures.FIXTURE_TASKS);
   if (path.startsWith('/api/v1/media/picks')) return json({ ...fixtures.FIXTURE_PICKS, error: 'the picks file could not be read', tasks: {} });
-  if (path.startsWith('/api/v1/media/trending')) return json({ items: [], status: { state: 'unavailable' }, sources: { huggingface: 'error', civitai: 'off' } });
+  if (path.startsWith('/api/v1/media/trending')) return json({ items: [], sources: { huggingface: 'error', civitai: 'off' } });
   return new Response('{}', { status: 503 });
 };
 task = await render('cab-media-task', '#/media/task/make-picture');
@@ -239,6 +246,27 @@ assert.ok(task.textContent.includes(T.picksUnavailable));
 assert.ok(task.textContent.includes(T.sourceError(T.sources.hf)));
 assert.ok(!task.textContent.includes(T.sources.civitai));
 assert.ok(!task.textContent.includes(T.researching));
+
+respond = (path) => {
+  if (path.startsWith('/api/v1/media/tasks')) return json(fixtures.FIXTURE_TASKS);
+  if (path.startsWith('/api/v1/media/picks')) return json({ version: 1, updated: null, tasks: {} });
+  if (path.startsWith('/api/v1/media/trending')) {
+    const primary = fixtures.FIXTURE_TRENDING['make-picture'].now.items[0];
+    const secondary = primary.also[0];
+    return json({ items: [{ ...primary, ...secondary, also: [primary] }], sources: { huggingface: 'ok', civitai: 'ok' } });
+  }
+  return new Response('{}', { status: 503 });
+};
+task = await render('cab-media-task', '#/media/task/make-picture');
+assert.ok(task.textContent.includes(T.alsoOn(T.sources.hf)));
+assert.ok(!task.textContent.includes(T.sourceToken));
+assert.ok(!task.textContent.includes(T.windowUnavailable));
+assert.ok(find(task, (node) => node.getAttribute('role') === 'group' && node.getAttribute('aria-label') === T.alsoOn(T.sources.hf)).length);
+const rows = find(task, (node) => node.localName === 'tbody');
+assert.ok(rows[0].textContent.includes(T.weekRank(3)));
+assert.ok(!rows[0].textContent.includes(T.monthRank(15)));
+assert.ok(rows[1].textContent.includes(T.monthRank(15)));
+assert.ok(!rows[1].textContent.includes(T.weekRank(3)));
 
 respond = (path) => {
   if (path.startsWith('/api/v1/media/tasks')) return json(fixtures.FIXTURE_TASKS);
@@ -264,4 +292,4 @@ assert.equal(buttons(remote, T.useTaskModel).length, 0);
 const civitaiRemote = await render('cab-model', '#/media/model/civitai%3A1234');
 assert.ok(links(civitaiRemote).some((node) => node.getAttribute('href') === 'https://civitai.com/models/1234'));
 
-console.log('Media fixture render checks passed: tasks, picks, recency, tabs, choices, source states, route fallbacks, and remote models.');
+console.log('Media fixture render checks passed: tasks, picks, ranks, merged figures, tabs, choices, source states, route fallbacks, and remote models.');

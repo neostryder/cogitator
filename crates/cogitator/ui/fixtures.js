@@ -21,19 +21,18 @@ export const MEDIA_T = {
   alternatives: 'Alternatives',
   newest: 'Newest contenders',
   windows: { now: 'Trending now', rising: 'Rising this month', new: 'New releases' },
-  historyNote: 'Daily history is still being collected. Change figures appear once two days are saved.',
-  momentum: (n) => `${n}% of its downloads came this month`,
+  weekRank: (n) => `No. ${n} this week`,
+  monthRank: (n) => `No. ${n} this month`,
+  alsoOn: (name) => `Also on ${name}`,
   windowUnavailable: 'This list could not be loaded. Try again in a moment.',
   noItems: 'No models in this list yet.',
   sources: { hf: 'Hugging Face', civitai: 'Civitai' },
   sourceToken: 'Civitai lists work better with a token',
   sourceError: (name) => `${name} could not be loaded. Try again later.`,
   taskKinds: { base: 'base', finetune: 'fine-tune', lora: 'LoRA', other: 'other' },
-  taskCols: { model: 'Model and maker', source: 'Source', kind: 'Kind', downloads: 'Downloads, last 30 days', likes: 'Likes', age: 'Age', change: 'Change', action: 'Action' },
+  taskCols: { model: 'Model and maker', source: 'Source', kind: 'Kind', downloads: 'Downloads, all time', likes: 'Likes', age: 'Age', action: 'Action' },
   unknown: 'unknown',
   ageDays: (n) => `${n} ${n === 1 ? 'day' : 'days'} old`,
-  changeDownloads: (n) => `${n} downloads`,
-  changeLikes: (n) => `${n} likes`,
   useTaskModel: 'Use model',
   getTaskModel: 'Get model',
   nextJob: 'Saved as the model for your next job.',
@@ -63,6 +62,7 @@ export const MEDIA_T = {
   fixtureLicense: 'The source lists Apache 2.0. Read the source license before use.',
   fixtureAlternative: 'A quantized alternative when memory is limited.',
   fixtureNewest: 'A newer specialist to compare with the base model.',
+  fixtureNewName: 'New picture',
 };
 
 const TASK_MAPPINGS = [
@@ -83,14 +83,14 @@ export const FIXTURE_TASKS = {
   fetched_at: FIXTURE_TIME,
 };
 const TASK_ITEMS = [
-  { id: 'hf:black-forest-labs/FLUX.2-klein-4B', source: 'hf', name: 'FLUX.2 Klein 4B', maker: 'black-forest-labs', url: 'https://huggingface.co/black-forest-labs/FLUX.2-klein-4B', kind: 'base', downloads: 126400, downloads_total: 203871, momentum: 0.62, likes: 912, trend_score: 90, age_days: 45, change: { downloads: 12400, likes: 42 }, thumbnail: null },
-  { id: 'civitai:1234', source: 'civitai', name: 'Picture study', maker: 'cabinet-fixture', url: 'https://civitai.com/models/1234', kind: 'finetune', downloads: null, downloads_total: null, momentum: null, likes: null, trend_score: null, age_days: 3, change: { downloads: null, likes: null }, thumbnail: null },
-  { id: 'hf:xocialize/consistence-edit-FLUX.2-klein-4B-lora', source: 'hf', name: 'Consistence Edit LoRA', maker: 'xocialize', url: 'https://huggingface.co/xocialize/consistence-edit-FLUX.2-klein-4B-lora', kind: 'lora', downloads: 1800, downloads_total: 1800, momentum: 1, likes: 29, trend_score: 32, age_days: 1, change: { downloads: 300, likes: 4 }, thumbnail: null },
+  { id: 'hf:black-forest-labs/FLUX.2-klein-4B', source: 'hf', name: 'FLUX.2 Klein 4B', maker: 'black-forest-labs', url: 'https://huggingface.co/black-forest-labs/FLUX.2-klein-4B', kind: 'base', downloads: 203871, likes: 912, age_days: 45, week_rank: 1, month_rank: 2, thumbnail: null, also: [{ source: 'civitai', id: 'civitai:5678', url: 'https://civitai.com/models/5678', downloads: 96000, likes: 340, age_days: 45, week_rank: 3, month_rank: 15 }] },
+  { id: 'civitai:1234', source: 'civitai', name: 'Picture study', maker: 'cabinet-fixture', url: 'https://civitai.com/models/1234', kind: 'other', downloads: null, likes: null, age_days: 3, week_rank: 2, month_rank: null, thumbnail: null, also: [] },
+  { id: 'hf:xocialize/consistence-edit-FLUX.2-klein-4B-lora', source: 'hf', name: 'Consistence Edit LoRA', maker: 'xocialize', url: 'https://huggingface.co/xocialize/consistence-edit-FLUX.2-klein-4B-lora', kind: 'lora', downloads: 1800, likes: 29, age_days: 1, week_rank: 4, month_rank: 8, thumbnail: null, also: [] },
+  { id: 'hf:cabinet-fixture/new-picture', source: 'hf', name: MEDIA_T.fixtureNewName, maker: 'cabinet-fixture', url: 'https://huggingface.co/cabinet-fixture/new-picture', kind: 'other', downloads: null, likes: null, age_days: 0, week_rank: null, month_rank: null, thumbnail: null, also: [] },
 ];
 export const FIXTURE_TRENDING = Object.fromEntries(['make-picture', 'edit-picture'].map((task) => [task,
   Object.fromEntries(Object.keys(MEDIA_T.windows).map((window) => [window, {
-    task, window, items: (window === 'rising' ? [TASK_ITEMS[0]] : window === 'new' ? [TASK_ITEMS[2], TASK_ITEMS[1]] : TASK_ITEMS).filter((item) => task === 'make-picture' || item.source === 'hf').map((item) => task === 'make-picture' ? item : { ...item, change: { downloads: null, likes: null } }),
-    status: { state: 'ok', since: task === 'make-picture' ? FIXTURE_TIME - 7 * 86400 : FIXTURE_TIME, days_collected: task === 'make-picture' ? 7 : 1 },
+    task, window, items: (window === 'rising' ? [TASK_ITEMS[0]] : window === 'new' ? [TASK_ITEMS[2], TASK_ITEMS[1], TASK_ITEMS[3]] : TASK_ITEMS.slice(0, 3)).filter((item) => task === 'make-picture' || item.source === 'hf').map((item) => task === 'make-picture' ? item : { ...item, also: [] }),
     fetched_at: FIXTURE_TIME, sources: { huggingface: 'ok', civitai: task === 'make-picture' ? 'no-token' : 'off' },
   }])),
 ]));

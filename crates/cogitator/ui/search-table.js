@@ -13,6 +13,7 @@ export const SEARCH_T = {
   matchFields: { name: 'name', maker: 'maker', tag: 'tag', description: 'description', base: 'base model', license: 'license', kind: 'kind', source: 'source', also: 'other source', build: 'build' },
   sortNames: { downloads: 'Downloads', now: 'Trending score', rising: 'Rising score', new: 'Newest first' },
   searchAlso: 'Search also covers', fieldTags: 'Tags', fieldDescription: 'Description', fieldBaseModel: 'Base model', fieldLicense: 'License',
+  chipTypes: { include: 'Included word', exclude: 'Excluded word', field: 'Field filter' },
 };
 
 const norm = (s) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase();
@@ -164,7 +165,7 @@ export class CabSearchTable extends SearchTableBase {
       if (event.key === 'Enter' || event.key === ' ') { const parsed = parseQuery(input.value); if (parsed.chips.length) { this.query = [...query, ...parsed.chips]; input.value = ''; this.draft = ''; this.syncUrl(); this.render(); } }
     };
     const chips = document.createElement('div'); chips.className = 'st-chips';
-    for (const chip of query) { const b = document.createElement('button'); b.type = 'button'; b.className = `st-chip st-${chip.type}`; b.textContent = `${chip.type === 'exclude' ? '-' : '+'} ${chip.value} x`; b.title = chip.type; b.onclick = () => { this.query = query.filter((c) => c !== chip); this.syncUrl(); this.render(); }; chips.append(b); }
+    for (const chip of query) { const b = document.createElement('button'); b.type = 'button'; b.className = `st-chip st-${chip.type}`; b.textContent = `${chip.type === 'exclude' ? '-' : '+'} ${chip.value} x`; b.title = SEARCH_T.chipTypes[chip.type]; b.onclick = () => { this.query = query.filter((c) => c !== chip); this.syncUrl(); this.render(); }; chips.append(b); }
     const hint = document.createElement('small'); hint.textContent = SEARCH_T.hint;
     const facetRow = document.createElement('div'); facetRow.className = 'st-facets';
     for (const facet of facets) {

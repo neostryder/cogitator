@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DAY: u64 = 86400;
+const SNAPSHOT_RETRY: u64 = 900;
 
 #[derive(Debug, Serialize)]
 pub struct Task {
@@ -397,8 +398,11 @@ pub fn spawn_snapshots(state: &AppState) {
     let client: Arc<SourceClient> = client;
     tokio::spawn(async move {
         loop {
-            if take_snapshot(&client, &store, now() / DAY).await.is_err() { tracing::warn!("could not save the trending snapshot"); }
-            tokio::time::sleep(Duration::from_secs(DAY)).await;
+            let wait = match take_snapshot(&client, &store, now() / DAY).await {
+                Ok(()) => DAY,
+                Err(error) => { tracing::warn!(%error, "could not save the trending snapshot"); SNAPSHOT_RETRY }
+            };
+            tokio::time::sleep(Duration::from_secs(wait)).await;
         }
     });
 }

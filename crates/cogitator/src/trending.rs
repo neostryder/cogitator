@@ -29,16 +29,16 @@ pub struct Task {
 }
 
 pub const TASKS: &[Task] = &[
-    Task { id: "make-picture", label: "Make a picture", blurb: "Your description becomes an image.", input: &["text"], output: "image", hf_pipeline_tags: &["text-to-image"], civitai_types: &["Checkpoint"], runnable: true },
-    Task { id: "edit-picture", label: "Edit a picture", blurb: "An image or a description changes your picture.", input: &["image", "text"], output: "image", hf_pipeline_tags: &["image-to-image"], civitai_types: &[], runnable: true },
-    Task { id: "make-video", label: "Make a video", blurb: "Your description becomes a video.", input: &["text"], output: "video", hf_pipeline_tags: &["text-to-video"], civitai_types: &[], runnable: false },
-    Task { id: "animate-picture", label: "Animate a picture", blurb: "A still image becomes a moving scene.", input: &["image"], output: "video", hf_pipeline_tags: &["image-to-video"], civitai_types: &[], runnable: false },
-    Task { id: "change-video", label: "Change a video", blurb: "Your video gets a different look.", input: &["video"], output: "video", hf_pipeline_tags: &["video-to-video"], civitai_types: &[], runnable: false },
-    Task { id: "speak-text", label: "Speak text", blurb: "Written words become spoken audio.", input: &["text"], output: "audio", hf_pipeline_tags: &["text-to-speech"], civitai_types: &[], runnable: false },
-    Task { id: "transcribe-speech", label: "Transcribe speech", blurb: "Recorded speech becomes written words.", input: &["audio"], output: "text", hf_pipeline_tags: &["automatic-speech-recognition"], civitai_types: &[], runnable: false },
-    Task { id: "make-sound", label: "Make music and sounds", blurb: "Your description becomes music or a sound.", input: &["text"], output: "audio", hf_pipeline_tags: &["text-to-audio"], civitai_types: &[], runnable: false },
-    Task { id: "clean-audio", label: "Clean up audio", blurb: "An audio recording gets a clearer or different sound.", input: &["audio"], output: "audio", hf_pipeline_tags: &["audio-to-audio"], civitai_types: &[], runnable: false },
-    Task { id: "make-3d", label: "Make a 3D model", blurb: "Your description or image becomes a 3D model.", input: &["text", "image"], output: "3D", hf_pipeline_tags: &["text-to-3d", "image-to-3d"], civitai_types: &[], runnable: false },
+    Task { id: "make-picture", label: "Make a picture", blurb: "Write a description and get back a matching image.", input: &["text"], output: "image", hf_pipeline_tags: &["text-to-image"], civitai_types: &["Checkpoint"], runnable: true },
+    Task { id: "edit-picture", label: "Edit a picture", blurb: "Start from a picture you already have and change it with words or a second image.", input: &["image", "text"], output: "image", hf_pipeline_tags: &["image-to-image"], civitai_types: &[], runnable: true },
+    Task { id: "make-video", label: "Make a video", blurb: "Describe what should happen on screen to create a video.", input: &["text"], output: "video", hf_pipeline_tags: &["text-to-video"], civitai_types: &[], runnable: false },
+    Task { id: "animate-picture", label: "Animate a picture", blurb: "Bring a still image to life as a moving scene.", input: &["image"], output: "video", hf_pipeline_tags: &["image-to-video"], civitai_types: &[], runnable: false },
+    Task { id: "change-video", label: "Change a video", blurb: "Restyle footage you already have so it takes on a different look.", input: &["video"], output: "video", hf_pipeline_tags: &["video-to-video"], civitai_types: &[], runnable: false },
+    Task { id: "speak-text", label: "Speak text", blurb: "Paste in some text and hear it read aloud.", input: &["text"], output: "audio", hf_pipeline_tags: &["text-to-speech"], civitai_types: &[], runnable: false },
+    Task { id: "transcribe-speech", label: "Transcribe speech", blurb: "Get a written transcript of what is said in a recording.", input: &["audio"], output: "text", hf_pipeline_tags: &["automatic-speech-recognition"], civitai_types: &[], runnable: false },
+    Task { id: "make-sound", label: "Make music and sounds", blurb: "You can describe music or a sound in plain words and get it as audio.", input: &["text"], output: "audio", hf_pipeline_tags: &["text-to-audio"], civitai_types: &[], runnable: false },
+    Task { id: "clean-audio", label: "Clean up audio", blurb: "Clear up a noisy recording or give it a different sound.", input: &["audio"], output: "audio", hf_pipeline_tags: &["audio-to-audio"], civitai_types: &[], runnable: false },
+    Task { id: "make-3d", label: "Make a 3D model", blurb: "Turn a description or an image into a 3D model.", input: &["text", "image"], output: "3D", hf_pipeline_tags: &["text-to-3d", "image-to-3d"], civitai_types: &[], runnable: false },
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -379,10 +379,10 @@ async fn take_snapshot(client: &SourceClient, store: &Path, today: u64) -> std::
     for task in TASKS {
         if client.backing_off(false) || client.backing_off(true) { return Ok(()) }
         let (items, sources) = activity(client, task, true, top).await;
-        if sources.huggingface == "error" || sources.civitai == "error" { return Err(std::io::Error::other("the trending snapshot source could not be read")) }
+        if sources.huggingface == "error" || sources.civitai == "error" { return Err(std::io::Error::other("could not read source data for the trending snapshot")) }
         let mut counters = Vec::new();
         for mut row in items {
-            if row.item.source == "civitai" { row = detail(client, &row.item.id).await.map_err(|_| std::io::Error::other("the trending snapshot source could not be read"))?; }
+            if row.item.source == "civitai" { row = detail(client, &row.item.id).await.map_err(|_| std::io::Error::other("could not read source data for the trending snapshot"))?; }
             counters.push(Counter { id: row.item.id, downloads: row.cumulative, likes: row.item.likes });
         }
         tasks.insert(task.id.into(), counters);
@@ -397,7 +397,7 @@ pub fn spawn_snapshots(state: &AppState) {
     let client: Arc<SourceClient> = client;
     tokio::spawn(async move {
         loop {
-            if take_snapshot(&client, &store, now() / DAY).await.is_err() { tracing::warn!("the trending snapshot could not be saved"); }
+            if take_snapshot(&client, &store, now() / DAY).await.is_err() { tracing::warn!("could not save the trending snapshot"); }
             tokio::time::sleep(Duration::from_secs(DAY)).await;
         }
     });
@@ -446,11 +446,11 @@ async fn read_picks(store: &Path) -> Picks {
     let bytes = match tokio::fs::read(store.join("picks.json")).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return empty(None),
-        Err(_) => return empty(Some("the picks file could not be read".into())),
+        Err(_) => return empty(Some("picks.json is unreadable or malformed".into())),
     };
     match serde_json::from_slice::<Picks>(&bytes) {
         Ok(picks) if picks.version == 1 && picks.tasks.iter().all(|(task, picks)| TASKS.iter().any(|t| t.id == task) && valid_id(&picks.pick.id) && picks.alternatives.iter().chain(&picks.newest).all(|p| valid_id(&p.id))) => picks,
-        _ => empty(Some("the picks file could not be read".into())),
+        _ => empty(Some("picks.json is unreadable or malformed".into())),
     }
 }
 
@@ -468,7 +468,7 @@ pub(crate) async fn trending_route(State(state): State<AppState>, Query(params):
 }
 
 fn invalid_query() -> Response {
-    (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "The request needs a listed task, a window of now, 30d, or 90d, and a limit from 1 to 50.", "code": "source_error"}}))).into_response()
+    (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "This trending query is invalid. Send a listed task, a window of now, 30d, or 90d, and a limit from 1 to 50.", "code": "source_error"}}))).into_response()
 }
 
 pub(crate) async fn picks_route(State(state): State<AppState>) -> impl IntoResponse {
@@ -645,7 +645,7 @@ mod tests {
             tokio::fs::write(&path, bytes).await.unwrap();
             let invalid = read_picks(dir.path()).await;
             assert!(invalid.tasks.is_empty());
-            assert_eq!(invalid.error.as_deref(), Some("the picks file could not be read"));
+            assert_eq!(invalid.error.as_deref(), Some("picks.json is unreadable or malformed"));
         }
         for id in ["civitai:42", "hf:owner/model"] { assert!(valid_id(id)); }
         for id in ["civitai:42:101", "civitai:0", "hf:../bad", "https://example.com"] { assert!(!valid_id(id)); }
@@ -836,7 +836,7 @@ mod tests {
         tokio::fs::write(picks_dir.join("picks.json"), b"{").await.unwrap();
         let picks = http.get(format!("{base}/picks")).bearer_auth(&key).send().await.unwrap();
         assert_eq!(picks.status(), StatusCode::OK);
-        assert_eq!(picks.json::<Value>().await.unwrap(), json!({"version": 1, "updated": null, "tasks": {}, "error": "the picks file could not be read"}));
+        assert_eq!(picks.json::<Value>().await.unwrap(), json!({"version": 1, "updated": null, "tasks": {}, "error": "picks.json is unreadable or malformed"}));
         server.abort();
         source_server.abort();
     }

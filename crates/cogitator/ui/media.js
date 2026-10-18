@@ -467,6 +467,7 @@ class CabMediaTask extends CabMedia {
     this.catalogLoading = false;
     this.catalogUnavailable = !result || Object.values(result.sources || {}).every((status) => status === 'error' || status === 'off');
     this.catalog = result || { items: [], next_cursor: null, hidden: { floors: 0 } };
+    this.mergeCatalogSizes();
     this.drawTask();
     this.loadCatalogSizes(this.catalog.items.slice(0, 24));
   }
@@ -484,6 +485,7 @@ class CabMediaTask extends CabMedia {
       const known = new Set(this.catalog.items.map((row) => row.id));
       this.catalog.items.push(...result.items.filter((row) => !known.has(row.id)));
       Object.assign(this.catalog, { next_cursor: result.next_cursor, hidden: result.hidden, sources: result.sources });
+      this.mergeCatalogSizes();
     }
     this.drawTask();
   }
@@ -510,11 +512,16 @@ class CabMediaTask extends CabMedia {
     for (let i = 0; i < ids.length; i += 20) {
       const response = await mediaSizes(ids.slice(i, i + 20));
       if (!response || this.gone) continue;
-      const sizes = response.sizes || {};
-      for (const row of this.catalog?.items || []) if (sizes[row.id]) row.size = sizes[row.id];
+      this.mergeCatalogSizes(response.sizes);
       this.sizes = { ...(this.sizes || {}), host: response.host || this.sizes?.host };
     }
     if (!this.gone) this.drawTask();
+  }
+
+  mergeCatalogSizes(sizes) {
+    this.sizeCache ||= new Map();
+    for (const [id, size] of Object.entries(sizes || {})) if (size) this.sizeCache.set(id, size);
+    for (const row of this.catalog?.items || []) if (!row.size && this.sizeCache.has(row.id)) row.size = this.sizeCache.get(row.id);
   }
 
   observeCatalogSizes(table, rows) {
@@ -526,7 +533,7 @@ class CabMediaTask extends CabMedia {
       const batch = [...waiting.values()].slice(0, 20); for (const row of batch) waiting.delete(row.id);
       this.sizeBatchRunning = true;
       const response = await mediaSizes(batch.map((row) => row.id));
-      if (response) for (const row of this.catalog?.items || []) if (response.sizes?.[row.id]) row.size = response.sizes[row.id];
+      if (response) this.mergeCatalogSizes(response.sizes);
       this.sizeBatchRunning = false;
       if (!this.gone) this.drawTask();
       if (waiting.size) runSizeBatch();

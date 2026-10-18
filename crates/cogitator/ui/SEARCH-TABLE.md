@@ -10,21 +10,21 @@
 - The optional `detail(row, anchor)` callback returns a DOM node for the details dialog. Without one, the dialog shows the row name.
 - `semanticHook(query, rows)` returns a promise of `{available, scores: {id: number}}`.
 - `why(row)` returns the same reasons the table shows.
-- Catalog properties are `nextCursor`, `catalogLoading`, `catalogMoreLoading`, `catalogUnavailable`, `catalogSort`, `catalogFloors`, `catalogFold`, and `catalogHidden`. The `onloadmore()` callback requests a continuation, and `oncatalogoptions(options)` reloads a catalog option change.
+- Catalog state comes in through `nextCursor`, `catalogLoading`, `catalogMoreLoading`, `catalogUnavailable`, `catalogSort`, `catalogFloors`, `catalogFold`, and `catalogHidden`. The table calls `onloadmore()` when it needs the next page, and `oncatalogoptions(options)` when a catalog option changes and the catalog has to reload.
 
 The element fires a `presetchange` event with the selected preset in `detail`. All of the component's text lives in `SEARCH_T`.
 
-The built-in All preset searches the task catalog across available sources. Plain included terms go to the catalog search route; field chips, excluded terms, and facets filter the loaded rows locally. The three time-window presets filter their loaded trending rows. Query, catalog order, floors, and folding changes reset the loaded catalog and cursor. Approximate matching runs over the returned catalog rows.
+The built-in All preset searches the task catalog on every available source. Only plain included terms go to the catalog search route. Field chips, excluded terms, and facets filter the rows already loaded. The three time-window presets filter just their loaded trending rows. A new query or a change to any catalog option clears the loaded catalog and its cursor. Approximate matching runs over the catalog rows the route returned.
 
-All pages contain up to 50 rows. An IntersectionObserver watches a sentinel after the last row against the viewport with a 400px root margin. One page request runs at a time. New rows append in server order, and a null next cursor stops paging. Responses for an earlier query or catalog option state are discarded. Appends preserve the table element and search focus.
+All loads pages of up to 50 rows. An IntersectionObserver with a 400px root margin watches a sentinel below the last row, and the table asks for the next page as the sentinel nears the viewport. Only one page request is in flight at a time. New rows are appended in server order without replacing the table element, so search focus stays where it was. Paging stops at a null next cursor, and a response that arrives after the query or a catalog option has changed is dropped.
 
-The summary reports loaded rows without a catalog total: "N loaded, more available." or "N loaded. End of results." Local filters change this to "N of M loaded match, more available." or "N of M loaded match. End of results." A pending continuation displays "Loading more...".
+The summary counts only loaded rows, since the route gives no catalog total: "N loaded, more available." or "N loaded. End of results." With local filters on it reads "N of M loaded match, more available." or "N of M loaded match. End of results." While the next page loads it shows "Loading more...".
 
-The Catalog order select offers Best first, Most downloaded, Top rated, and Newest. These map to best, downloads, likes, and new on the server. A selection clears local column sorting and restores the server_order sort key. Column headers sort only loaded rows.
+The Catalog order select sets the server sort. Best first sends best, Most downloaded sends downloads, Top rated sends likes, and Newest sends new. Picking one drops any column sort and puts the table back on the `server_order` key. Clicking a column header reorders only the rows already loaded.
 
-All alone shows Hidden: low activity N, Won't fit N, and Show quants as separate rows chips. The low activity chip toggles floors and reloads. The quant chip toggles folding and reloads. The fit chip uses the Fit facet and initially excludes known no fits; unsized rows stay visible. Its count covers loaded rows and updates as sizes arrive.
+Three chips appear only under All: Hidden: low activity N, Won't fit N, and Show quants as separate rows. The low activity chip turns floors on or off and reloads the catalog, and the quants chip does the same for folding. The Won't fit chip works through the Fit facet and starts out excluding rows known not to fit, while rows with no size yet stay visible. Its count covers loaded rows and changes as sizes come in.
 
-A folded parent displays a +N quants badge beside its name. The detail dialog lists names, source links, downloads, likes, and available sizes under Quantized copies.
+A folded parent shows a +N quants badge beside its name. Its detail dialog has a Quantized copies list giving each folded copy's source link, plus its counts and size when they are known.
 
 The first search collapses the task pick card to its name and a Show picks button. Clearing all text and chips restores the card. Catalog rows show an unknown size until the sizes route returns a result. The first 24 catalog rows load sizes immediately, and visible unsized rows load in batches of at most 20.
 
@@ -58,7 +58,7 @@ A preset is `{id, label, query, filters, sort, columns, builtin}`, with optional
 
 - `query` is a list of `{type, value, phrase}` chips. Field chips also carry `field`.
 - `filters` maps facet keys to lists of strings. `$searchAlso` holds the hidden fields that are turned on.
-- `sort` is `{key, dir}` with `dir` set to `asc` or `desc`. A null sort means the downloads default. With the `window_order` key, rows follow the selected window's order. The `server_order` key preserves input order.
+- `sort` is `{key, dir}`, where `dir` is `asc` or `desc`, and a null sort falls back to the downloads default. The `window_order` key keeps rows in the selected window's order, and `server_order` keeps them in the order they arrived.
 - `columns` is the ordered list of visible column keys.
 
 Clicking a column header cycles through ascending, descending, and preset order. The Columns menu shows or hides columns with checkboxes and reorders them with up and down buttons.

@@ -1,0 +1,255 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+
+class Element {
+  constructor(tag = 'element', text = '') {
+    this.localName = tag;
+    this.nodeType = tag === '#text' ? 3 : 1;
+    this.attributes = new Map();
+    this.children = [];
+    this.listeners = {};
+    this.dataset = {};
+    this.text = text;
+    this.classList = { toggle: (name, on) => {
+      const names = new Set(this.className.split(' ').filter(Boolean));
+      if (on ?? !names.has(name)) names.add(name); else names.delete(name);
+      this.className = [...names].join(' ');
+    } };
+  }
+  get className() { return this.getAttribute('class') || ''; }
+  set className(value) { this.setAttribute('class', value); }
+  get textContent() { return this.text + this.children.map((child) => child.textContent).join(''); }
+  set textContent(value) { this.children = []; this.text = String(value); }
+  get firstElementChild() { return this.children.find((child) => child.nodeType === 1); }
+  setAttribute(key, value) { this.attributes.set(key, String(value)); }
+  getAttribute(key) { return this.attributes.get(key) ?? null; }
+  removeAttribute(key) { this.attributes.delete(key); }
+  addEventListener(name, fn) { (this.listeners[name] ??= []).push(fn); }
+  append(...children) {
+    for (const child of children) {
+      const node = child instanceof Element ? child : new Element('#text', String(child));
+      node.parent = this;
+      this.children.push(node);
+    }
+  }
+  replaceChildren(...children) { this.children = []; this.text = ''; this.append(...children); }
+  remove() { if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this); }
+  querySelectorAll(selector) {
+    return find(this, (node) => selector.startsWith('.') ? node.className.split(' ').includes(selector.slice(1)) : node.localName === selector);
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  click() { for (const fn of this.listeners.click || []) fn({ target: this, preventDefault() {} }); }
+}
+
+function find(root, predicate) {
+  return root.children.flatMap((child) => [...(predicate(child) ? [child] : []), ...find(child, predicate)]);
+}
+
+const definitions = new Map();
+const storage = new Map();
+const location = { hash: '#/media?fixture=1', search: '' };
+const body = new Element('body');
+const document = {
+  body, documentElement: new Element('html'), addEventListener() {},
+  createElement(tag) {
+    const Constructor = definitions.get(tag);
+    const element = Constructor ? new Constructor() : new Element(tag);
+    element.localName = tag;
+    return element;
+  },
+  createTextNode: (text) => new Element('#text', text),
+  querySelector: (selector) => body.querySelector(selector),
+};
+const localStorage = { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) };
+let respond = () => new Response('{}', { status: 404 });
+const requests = [];
+const context = vm.createContext({
+  HTMLElement: Element, document, location, localStorage, sessionStorage: localStorage,
+  customElements: { define: (tag, Constructor) => definitions.set(tag, Constructor) },
+  matchMedia: () => ({ matches: true, addEventListener() {} }),
+  IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
+  window: { scrollY: 0, scrollTo() {} }, history: { replaceState() {} },
+  URLSearchParams, URL, EventTarget, Event, setTimeout: () => 0, clearTimeout() {},
+  fetch: async (path, opts) => { requests.push({ path, opts }); return respond(path); },
+});
+const modules = new Map();
+async function load(path) {
+  if (modules.has(path)) return modules.get(path);
+  const source = await readFile(new URL('../' + path, import.meta.url), 'utf8');
+  const module = new vm.SourceTextModule(source, { context, identifier: path, importModuleDynamically: async () => {
+    const inert = new vm.SyntheticModule([], () => {}, { context });
+    await inert.link(() => {});
+    await inert.evaluate();
+    return inert;
+  } });
+  modules.set(path, module);
+  await module.link((specifier) => load(specifier.replace(/^\//, '')));
+  return module;
+}
+const cabinet = await load('ui/cabinet.js');
+await cabinet.evaluate();
+const media = await load('ui/media.js');
+await media.evaluate();
+const modelpage = await load('ui/modelpage.js');
+await modelpage.evaluate();
+const fixtures = modules.get('ui/fixtures.js').namespace;
+const T = fixtures.MEDIA_T;
+const json = (value) => new Response(JSON.stringify(value));
+const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(setImmediate); };
+async function render(tag, hash) {
+  location.hash = hash;
+  const element = document.createElement(tag);
+  element.connectedCallback();
+  await settle();
+  return element;
+}
+const links = (root) => find(root, (node) => node.localName === 'a');
+const buttons = (root, label) => find(root, (node) => node.localName === 'button' && node.textContent === label);
+
+assert.equal(fixtures.FIXTURE_TASKS.tasks.length, 10);
+assert.equal(fixtures.FIXTURE_PICKS.version, 1);
+for (const windows of Object.values(fixtures.FIXTURE_TRENDING)) {
+  assert.equal(windows['90d'].status.state, 'collecting');
+  assert.equal(windows['90d'].status.days_collected, 7);
+  assert.deepEqual(Object.keys(windows), ['now', '30d', '90d']);
+}
+let home = await render('cab-media', '#/media?fixture=1');
+const app = document.createElement('cab-app');
+app.main = new Element('main');
+app.tabs = new Element('nav');
+app.route();
+assert.equal(app.main.firstElementChild.localName, 'cab-media');
+location.hash = '#/media/task/make-picture?fixture=1';
+app.route();
+assert.equal(app.main.firstElementChild.localName, 'cab-media-task');
+location.hash = '#/media/model/owner%2Fmodel?fixture=1';
+app.route();
+assert.equal(app.main.firstElementChild.localName, 'cab-model');
+location.hash = '#/media?fixture=1';
+assert.equal(find(home, (node) => node.className.includes('media-task-link')).length, 10);
+assert.equal(links(home).filter((node) => node.getAttribute('href').includes('/task/')).length, 10);
+assert.ok(home.textContent.includes(T.curated));
+assert.ok(home.textContent.includes(T.trendingHeadline));
+assert.ok(home.textContent.includes(T.browseOnly));
+assert.ok(home.textContent.includes(T.nothingLoaded));
+assert.ok(home.textContent.includes(T.fixtureNote));
+assert.ok(!home.textContent.includes('null'));
+assert.equal(requests.length, 0);
+
+const pickId = fixtures.FIXTURE_PICKS.tasks['make-picture'].pick.id;
+const installed = { id: '0:DiffusionModels/klein.safetensors', repo: pickId.replace(/^hf:/, ''), name: 'Installed Klein', kind: 'diffusion-model', size: 7800000000, file: 'DiffusionModels/klein.safetensors', trained_words: [] };
+respond = (path) => path === '/api/v1/media/models' ? json({ models: [installed] }) : new Response('{}', { status: 404 });
+storage.set('cab.media.runs', 'cuda');
+storage.set('cab.media.loras.' + installed.id, '["a-lora"]');
+let task = await render('cab-media-task', '#/media/task/make-picture?fixture=1');
+const headings = find(task, (node) => node.localName === 'h2').map((node) => node.textContent);
+assert.deepEqual(headings, [T.pickTitle, ...Object.values(T.windows)]);
+assert.ok(task.textContent.includes(T.fixtureWhy));
+assert.ok(task.textContent.includes(T.fixtureMachine));
+assert.ok(task.textContent.includes(T.fixtureLicense));
+assert.ok(task.textContent.includes(T.alternatives));
+assert.ok(task.textContent.includes(T.newest));
+assert.ok(task.textContent.includes(T.collecting(7)));
+assert.ok(task.textContent.includes(T.sourceToken));
+assert.ok(task.textContent.includes('+12.4k downloads'));
+assert.ok(task.textContent.includes('unknown'));
+assert.equal(find(task, (node) => node.localName === 'tbody')[0].children[0].textContent.startsWith('Consistence Edit LoRA'), true);
+assert.ok(links(task).some((node) => node.getAttribute('href') === '#/media/model/black-forest-labs%2FFLUX.2-klein-4B?fixture=1'));
+assert.equal(find(task, (node) => node.getAttribute('role') === 'region' && node.getAttribute('tabindex') === '0').length, 3);
+buttons(task, T.useTaskModel)[0].click();
+assert.equal(storage.get('cab.media.use'), installed.id);
+assert.equal(storage.get('cab.media.runs'), 'cuda');
+assert.equal(storage.get('cab.media.loras.' + installed.id), '["a-lora"]');
+assert.ok(body.textContent.includes(T.nextJob));
+const savedSetItem = localStorage.setItem;
+localStorage.setItem = () => { throw new Error('blocked'); };
+buttons(task, T.useTaskModel)[0].click();
+assert.ok(body.textContent.includes(T.choiceFailed));
+localStorage.setItem = savedSetItem;
+const installedPage = await render('cab-installed-media', '#/media/installed?fixture=1');
+assert.ok(installedPage.textContent.includes(installed.name));
+assert.ok(find(installedPage, (node) => node.localName === 'input' && node.getAttribute('type') === 'search').length);
+const installedDetail = await render('cab-model', '#/media/model/' + encodeURIComponent(installed.repo) + '?fixture=1');
+assert.equal(installedDetail.mid, installed.id);
+assert.ok(installedDetail.textContent.includes(installed.name));
+assert.equal(installedDetail.state.applied[0], 'a-lora');
+
+task = await render('cab-media-task', '#/media/task/edit-picture?fixture=1');
+assert.ok(task.textContent.includes(T.researching));
+task = await render('cab-media-task', '#/media/task/make-video?fixture=1');
+assert.ok(task.textContent.includes(T.windowUnavailable));
+assert.equal(buttons(task, T.useTaskModel).length, 0);
+task = await render('cab-media-task', '#/media/task/unknown?fixture=1');
+assert.ok(task.textContent.includes(T.taskMissing));
+assert.ok(buttons(task, T.retry).length);
+
+for (const [path, tag] of [['installed', 'cab-installed-media'], ['browse', 'cab-discover']]) {
+  home = await render('cab-media', '#/media/' + path);
+  assert.ok(find(home, (node) => node.localName === tag).length);
+}
+respond = () => json({ bundles: [{ model_id: installed.id, name: installed.name, family: { name: 'Klein' }, complete: false }] });
+home = await render('cab-media', '#/media/families');
+assert.ok(home.textContent.includes(T.partsMissing));
+
+respond = () => new Response('{}', { status: 404 });
+home = await render('cab-media', '#/media');
+assert.ok(home.textContent.includes(T.fixtureNote));
+respond = () => new Response('{}', { status: 503 });
+assert.equal(await cabinet.namespace.mediaTasks(), null);
+assert.equal(await cabinet.namespace.mediaPicks(), null);
+assert.equal((await cabinet.namespace.mediaTrending('make-picture', '90d')).status.state, 'unavailable');
+home = await render('cab-media', '#/media');
+assert.ok(home.textContent.includes(T.nothingLoaded));
+assert.ok(buttons(home, T.retry).length);
+
+const profileName = 'Profile title <script>';
+respond = (path) => {
+  if (path.startsWith('/api/v1/media/tasks')) return json(fixtures.FIXTURE_TASKS);
+  if (path.startsWith('/api/v1/media/picks')) return json(fixtures.FIXTURE_PICKS);
+  if (path.startsWith('/api/v1/media/profile')) return json({ identity: { name: { value: profileName } } });
+  if (path.startsWith('/api/v1/media/model-card')) return json({ variant: { name: 'Card title' } });
+  return new Response('{}', { status: 503 });
+};
+home = await render('cab-media', '#/media');
+assert.ok(home.textContent.includes(profileName));
+assert.equal(find(home, (node) => node.localName === 'script').length, 0);
+assert.ok(!home.textContent.includes(T.fixtureNote));
+assert.ok(requests.every(({ opts }) => opts.method === 'GET'));
+respond = (path) => {
+  if (path.startsWith('/api/v1/media/tasks')) return json(fixtures.FIXTURE_TASKS);
+  if (path.startsWith('/api/v1/media/picks')) return json({ ...fixtures.FIXTURE_PICKS, error: 'the picks file could not be read', tasks: {} });
+  if (path.startsWith('/api/v1/media/trending')) return json({ items: [], status: { state: 'unavailable' }, sources: { huggingface: 'error', civitai: 'off' } });
+  return new Response('{}', { status: 503 });
+};
+task = await render('cab-media-task', '#/media/task/make-picture');
+assert.ok(task.textContent.includes(T.picksUnavailable));
+assert.ok(task.textContent.includes(T.sourceError(T.sources.hf)));
+assert.ok(task.textContent.includes(T.sourceOff(T.sources.civitai)));
+assert.ok(!task.textContent.includes(T.researching));
+
+respond = (path) => {
+  if (path.startsWith('/api/v1/media/tasks')) return json(fixtures.FIXTURE_TASKS);
+  if (path.startsWith('/api/v1/media/picks')) return json(fixtures.FIXTURE_PICKS);
+  if (path.startsWith('/api/v1/media/model-card')) return json({ variant: { name: 'Card title' } });
+  return new Response('{}', { status: 503 });
+};
+home = await render('cab-media', '#/media');
+assert.ok(home.textContent.includes('Card title'));
+await cabinet.namespace.mediaTrending('edit picture', '30d', 100);
+assert.ok(requests.at(-1).path.includes('task=edit+picture&window=30d&limit=50'));
+const beforeFixture = requests.length;
+location.search = '?fixture=1';
+assert.equal((await cabinet.namespace.mediaTasks()).fixture, true);
+assert.equal(requests.length, beforeFixture);
+location.search = '';
+
+respond = () => new Response('{}', { status: 503 });
+const remote = await render('cab-model', '#/media/model/owner%2Fmodel');
+assert.ok(remote.textContent.includes(T.taskNotInstalled));
+assert.ok(links(remote).some((node) => node.getAttribute('href') === 'https://huggingface.co/owner/model'));
+assert.equal(buttons(remote, T.useTaskModel).length, 0);
+const civitaiRemote = await render('cab-model', '#/media/model/civitai%3A1234');
+assert.ok(links(civitaiRemote).some((node) => node.getAttribute('href') === 'https://civitai.com/models/1234'));
+
+console.log('Media fixture render checks passed: tasks, picks, recency, tabs, choices, source states, route fallbacks, and remote models.');

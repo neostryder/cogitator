@@ -1,6 +1,8 @@
 // The Engine Cabinet shell: the key gate, the header, the theme and effects switches, the poller and the router.
 // Components use the light DOM and build elements with h(), so nothing from the network is ever parsed as HTML.
 
+import { FIXTURE_TASKS, FIXTURE_TRENDING, FIXTURE_PICKS } from '/ui/fixtures.js';
+
 export function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
@@ -102,6 +104,27 @@ export async function apiBlob(path) {
   const r = await fetch(path, { headers: { authorization: 'Bearer ' + key } });
   if (!r.ok) throw new ApiError(r.statusText, r.status);
   return URL.createObjectURL(await r.blob());
+}
+
+export function mediaFixture() {
+  return new URLSearchParams(location.search).get('fixture') === '1' || new URLSearchParams(location.hash.split('?')[1] || '').get('fixture') === '1';
+}
+
+async function mediaRoute(path, fixture, unavailable) {
+  if (mediaFixture()) return { ...fixture, fixture: true };
+  try { return await api('/api/v1/media/' + path); } catch (e) {
+    if (e.status === 404) return { ...fixture, fixture: true };
+    return unavailable;
+  }
+}
+
+export const mediaTasks = () => mediaRoute('tasks', FIXTURE_TASKS, null);
+export const mediaPicks = () => mediaRoute('picks', FIXTURE_PICKS, null);
+export function mediaTrending(task, window = 'now', limit = 12) {
+  const unavailable = { task, window, items: [], status: { state: 'unavailable', since: null, days_collected: 0 }, fetched_at: null, sources: {} };
+  const fixture = FIXTURE_TRENDING[task]?.[window] || unavailable;
+  const query = new URLSearchParams({ task, window, limit: String(Math.max(1, Math.min(50, limit))) });
+  return mediaRoute('trending?' + query, fixture, unavailable);
 }
 
 // ---- live data ----
@@ -330,7 +353,7 @@ class CabApp extends HTMLElement {
   route() {
     if (!this.main) return;
     const hash = location.hash || '#/';
-    const [, section, arg] = hash.match(/^#\/([^/]*)\/?(.*)$/) || [];
+    const [, section, arg] = hash.split('?')[0].match(/^#\/([^/]*)\/?(.*)$/) || [];
     let view;
     const here = this.main.firstElementChild;
     if (section === 'discover' && here?.localName === 'cab-discover') {
@@ -341,7 +364,7 @@ class CabApp extends HTMLElement {
     if (section === 'host') view = h('cab-host', { name: decodeURIComponent(arg) });
     else if (section === 'models') view = h('cab-models');
     else if (section === 'discover') view = h('cab-discover', arg ? { repo: decodeURIComponent(arg) } : {});
-    else if (section === 'media') view = arg.startsWith('model/') ? h('cab-model') : h('cab-media');
+    else if (section === 'media') view = arg.startsWith('model/') ? h('cab-model') : arg.startsWith('task/') ? h('cab-media-task') : h('cab-media');
     else if (section === 'roles') view = h('cab-roles');
     else if (section === 'activity') view = h('cab-activity');
     else if (section === 'approve') view = h('cab-approve', arg ? { rid: arg } : {});

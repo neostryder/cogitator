@@ -141,6 +141,8 @@ async fn the_app_pieces_are_installable_and_cacheable() {
     assert_eq!(sw.headers()["service-worker-allowed"], "/");
     let body = sw.text().await.unwrap();
     assert!(!body.contains("__BUILD__"), "the build stamp is filled in");
+    let stamp = body.split("const BUILD = '").nth(1).and_then(|rest| rest.split('\'').next()).unwrap_or_default();
+    assert!(stamp.len() == 12 && stamp.chars().all(|c| c.is_ascii_hexdigit()), "the worker carries a content hash so a new build replaces the cached shell: {stamp}");
     let first = get("/ui/cabinet.js").await.unwrap();
     let etag = first.headers()["etag"].to_str().unwrap().to_string();
     let again = h.client.get(format!("{}/ui/cabinet.js", h.base)).header("if-none-match", &etag).send().await.unwrap();

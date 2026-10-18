@@ -22,6 +22,9 @@ try {
 </script>
 <script>
 if ('serviceWorker' in navigator) {
+  // A new build installs a new worker that takes over the open page; reload once so the page runs the files that worker serves.
+  const hadWorker = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadWorker) location.reload(); });
   addEventListener('load', () => {
     // The first release registered the worker under /ui/; drop it so only the root worker controls the page.
     navigator.serviceWorker.getRegistrations().then((all) => all.filter((r) => new URL(r.scope).pathname === '/ui/').forEach((r) => r.unregister())).catch(() => {});

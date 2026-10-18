@@ -9,6 +9,11 @@ export const SEARCH_T = {
   approximate: 'No exact match. Showing approximate matches, best first.', hideApproximate: 'Hide approximate matches', empty: 'No models match. Try a shorter search or remove a filter.',
   model: 'Model and maker', source: 'Source', kind: 'Kind', downloads: 'Downloads', size: 'Size', likes: 'Likes', age: 'Age', action: 'Action', all: 'All',
   allNote: 'Search every source for this task.', catalogLoading: 'Searching the catalogs...', catalogUnavailable: 'Catalog search is unavailable.',
+  catalogSort: 'Catalog order', catalogSorts: { best: 'Best first', downloads: 'Most downloaded', likes: 'Top rated', new: 'Newest' },
+  loadingMore: 'Loading more...', loadedMore: (n) => `${n} loaded, more available.`, loadedEnd: (n) => `${n} loaded. End of results.`,
+  loadedMatchMore: (n, loaded) => `${n} of ${loaded} loaded match, more available.`, loadedMatchEnd: (n, loaded) => `${n} of ${loaded} loaded match. End of results.`,
+  hiddenFloors: (n) => `Hidden: low activity ${n}`, wontFit: (n) => `Won't fit ${n}`, separateQuants: 'Show quants as separate rows',
+  quants: (n) => `+${n} quants`, quantizedCopies: 'Quantized copies',
   trending: 'Trending now', rising: 'Rising this month', newReleases: 'New releases', rank: (n) => `No. ${n} in this view`,
   sourceNames: { hf: 'Hugging Face', civitai: 'Civitai' }, kindNames: { base: 'base', finetune: 'fine-tune', lora: 'LoRA', other: 'other' },
   fitNames: { gpu: 'Fits graphics card', split: 'Shares main memory', cpu: 'Main memory only', no: "Won't fit", unknown: 'Fit not known' },
@@ -95,6 +100,7 @@ export function facetCounts(rows, query, filters = {}, facets = {}, options = {}
   }))]));
 }
 export function sortRows(rows, sort = {}) {
+  if (sort.key === 'server_order') return [...rows];
   const dir = sort.dir === 'desc' ? -1 : 1;
   return [...rows].sort((a, b) => { const left = a[sort.key], right = b[sort.key]; if (left == null || right == null) return left == null ? right == null ? 0 : 1 : -1; return (typeof left === 'string' ? left.localeCompare(String(right)) : left - right) * dir; });
 }
@@ -174,7 +180,7 @@ export class CabSearchTable extends SearchTableBase {
     };
     document.addEventListener('keydown', this.globalKey);
   }
-  disconnectedCallback() { clearTimeout(this.debounce); this.gone = true; this.closeDetail?.(); document.removeEventListener?.('keydown', this.globalKey); }
+  disconnectedCallback() { clearTimeout(this.debounce); this.pageObserver?.disconnect(); this.gone = true; this.closeDetail?.(); document.removeEventListener?.('keydown', this.globalKey); }
   preset() { return this.presets.find((p) => p.id === this.activePreset) || this.presets[0]; }
   snapshot() { return clone({ query: this.effectiveQuery(), filters: this.filters || {}, sort: this.sort || null, columns: this.visibleColumns || [], window: this.window || 'all' }); }
   selectPreset(id, refresh = true) {
@@ -212,6 +218,8 @@ export class CabSearchTable extends SearchTableBase {
   why(row) { return this.approximate ? [SEARCH_T.approximateWhy] : whyMatched(row, this.effectiveQuery(), { searchAlso: this.filters?.$searchAlso || HIDDEN_FIELDS }); }
   render() {
     this.initialize();
+    const field = this.searchInput, typing = field && document.activeElement === field, caret = typing ? [field.selectionStart, field.selectionEnd] : null;
+    this.pageObserver?.disconnect();
     const rows = this.rows || [], query = this.effectiveQuery(), preset = this.preset(), facets = this.facets || [], filters = this.filters || {}, options = { searchAlso: filters.$searchAlso || HIDDEN_FIELDS }, state = { ...this.snapshot(), query };
     const eligible = applyPreset(rows, { ...state, query: query.filter((c) => c.type !== 'include') }, facets, options);
     let matches = applyPreset(rows, state, facets, options);
@@ -265,6 +273,21 @@ export class CabSearchTable extends SearchTableBase {
       const toggle = element('input'); toggle.type = 'checkbox'; toggle.checked = options.searchAlso.includes(field); toggle.onchange = () => { filters.$searchAlso = toggle.checked ? [...options.searchAlso, field] : options.searchAlso.filter((v) => v !== field); this.changed(); }; const text = element('label'); text.append(toggle, label); hiddenFields.append(text);
     } this.append(facetRow, hiddenFields);
     controls.append(button(SEARCH_T.columns, () => { this.columnsOpen = !this.columnsOpen; this.render(); }), button(SEARCH_T.sort, () => { this.sortOpen = !this.sortOpen; this.render(); }));
+    if (preset?.id === 'all') {
+      const label = element('label', SEARCH_T.catalogSort), select = element('select');
+      select.setAttribute('aria-label', SEARCH_T.catalogSort);
+      for (const [value, text] of Object.entries(SEARCH_T.catalogSorts)) { const option = element('option', text); option.value = value; option.selected = value === (this.catalogSort || 'best'); select.append(option); }
+      select.value = this.catalogSort || 'best';
+      select.onchange = () => { this.catalogSort = select.value; this.sort = { key: 'server_order', dir: 'asc' }; this.headerCycle = null; this.oncatalogoptions?.({ sort: select.value }); this.changed(); };
+      label.append(select); controls.append(label);
+      const floors = button(SEARCH_T.hiddenFloors(this.catalogHidden || 0), () => { this.catalogFloors = this.catalogFloors === false; this.oncatalogoptions?.({ floors: this.catalogFloors }); this.render(); }, 'st-chip');
+      floors.setAttribute('aria-pressed', String(this.catalogFloors === false));
+      const fit = button(SEARCH_T.wontFit(rows.filter((row) => row.size?.fit === 'no').length), () => { this.filters.fit = (this.filters.fit || []).includes('no') || !this.filters.fit?.length ? ['gpu', 'split', 'cpu', 'unknown'] : []; this.changed(); }, 'st-chip');
+      fit.setAttribute('aria-pressed', String(!!this.filters.fit?.length && !this.filters.fit.includes('no')));
+      const fold = button(SEARCH_T.separateQuants, () => { this.catalogFold = this.catalogFold === false; this.oncatalogoptions?.({ fold: this.catalogFold }); this.render(); }, 'st-chip');
+      fold.setAttribute('aria-pressed', String(this.catalogFold === false));
+      controls.append(floors, fit, fold);
+    }
     if (this.columnsOpen) {
       const menu = element('div', null, 'st-columns'), ordered = [...this.visibleColumns, ...(this.columns || []).map((c) => c.key).filter((key) => !this.visibleColumns.includes(key))];
       for (const key of ordered) {
@@ -278,7 +301,8 @@ export class CabSearchTable extends SearchTableBase {
       for (const col of (this.columns || []).filter((c) => c.key !== 'action')) for (const dir of ['asc', 'desc']) this.sortMenu.append(button(`${col.label}: ${dir === 'asc' ? SEARCH_T.ascending : SEARCH_T.descending}`, () => { this.sort = { key: col.key, dir }; this.sortOpen = false; this.changed(); })); this.append(this.sortMenu);
     }
     const order = this.sort?.key === 'window_order' ? SEARCH_T.sortNames[this.window] : this.columns?.find((c) => c.key === this.sort?.key)?.label;
-    const summary = element('div', this.catalogLoading ? SEARCH_T.catalogLoading : this.catalogUnavailable && preset?.id === 'all' ? SEARCH_T.catalogUnavailable : this.approximate ? SEARCH_T.approximateSummary(matches.length, rows.length) : SEARCH_T.summary(matches.length, rows.length, order || SEARCH_T.presetOrder), 'st-summary'); summary.setAttribute('aria-live', 'polite'); this.append(summary);
+    const loadedSummary = matches.length === rows.length ? this.nextCursor ? SEARCH_T.loadedMore(rows.length) : SEARCH_T.loadedEnd(rows.length) : this.nextCursor ? SEARCH_T.loadedMatchMore(matches.length, rows.length) : SEARCH_T.loadedMatchEnd(matches.length, rows.length);
+    const summary = element('div', this.catalogLoading ? SEARCH_T.catalogLoading : this.catalogUnavailable && preset?.id === 'all' ? SEARCH_T.catalogUnavailable : preset?.id === 'all' ? this.catalogMoreLoading ? SEARCH_T.loadingMore : loadedSummary : this.approximate ? SEARCH_T.approximateSummary(matches.length, rows.length) : SEARCH_T.summary(matches.length, rows.length, order || SEARCH_T.presetOrder), 'st-summary'); summary.setAttribute('aria-live', 'polite'); this.append(summary);
     if (this.approximate) { const notice = element('div', SEARCH_T.approximate, 'note'); notice.append(button(SEARCH_T.hideApproximate, () => { this.hideApproximate = true; this.render(); })); this.append(notice); }
     if (!matches.length) this.append(element('div', SEARCH_T.empty, 'empty'));
     const table = element('table', null, 'media-trending'), head = element('thead'), tr = element('tr'), cols = this.visibleColumns.map((key) => this.columns.find((col) => col.key === key)).filter(Boolean);
@@ -291,10 +315,16 @@ export class CabSearchTable extends SearchTableBase {
       for (const col of cols) { const td = element('td'); if (col.render) td.append(col.render(row, { query, approximate: this.approximate, why: this.why(row) })); else if (['name', 'maker'].includes(col.key)) td.append(markedText(row[col.key], query, col.key)); else td.textContent = String(row[col.key] ?? SEARCH_T.unknown); r.append(td); }
       r.onclick = (event) => { if (!event.target.closest?.('a, button, input')) this.openDetail(row, r); }; r.onkeydown = (event) => { if (event.key === 'Enter' && !event.target.closest?.('a, button, input')) { event.preventDefault(); this.openDetail(row, r); } }; body.append(r); this.rowElements.push(r);
     } table.append(body); const scroll = element('div', null, 'st-table-scroll'); scroll.append(table); this.append(scroll);
+    if (preset?.id === 'all' && this.nextCursor && !this.catalogLoading && !this.catalogMoreLoading && globalThis.IntersectionObserver) {
+      const sentinel = element('div', null, 'st-sentinel'); sentinel.style.minHeight = '1px'; scroll.append(sentinel);
+      this.pageObserver = new IntersectionObserver((entries) => { if (entries.some((entry) => entry.isIntersecting)) this.onloadmore?.(); }, { rootMargin: '400px' });
+      this.pageObserver.observe(sentinel);
+    }
     const footer = element('div', null, 'st-footer'); footer.append(button(SEARCH_T.copyLink, async () => { this.syncUrl(); try { await navigator.clipboard.writeText(location.href); this.message = SEARCH_T.copied; } catch { this.message = SEARCH_T.copyFailed; } this.render(); }), button(SEARCH_T.download, () => this.downloadPresets()));
     const file = element('input'); file.type = 'file'; file.accept = 'application/json,.json'; file.setAttribute('aria-label', SEARCH_T.import);
     file.onchange = async () => { try { const imported = importPresets(await file.files[0].text()); for (const p of imported) { if (this.presets.some((old) => old.id === p.id)) p.id = this.newId(); this.presets.push(p); } this.persist(); this.message = SEARCH_T.imported; } catch { this.message = SEARCH_T.badFile; } this.render(); }; const label = element('label', SEARCH_T.import); label.append(file); footer.append(label); this.append(footer);
     if (this.message) { const status = element('div', this.message); status.setAttribute('role', 'status'); this.append(status); }
+    if (typing) { this.searchInput.focus({ preventScroll: true }); this.searchInput.setSelectionRange?.(...caret); }
     if (!matches.length && queryKey && this.semanticHook && !this.semanticCache.has(queryKey) && plain.some((term) => !eligible.some((row) => matchRow(row, [term], options)))) {
       this.semanticCache.set(queryKey, { pending: true });
       Promise.resolve().then(() => this.semanticHook(queryKey, rows.slice(0, 200))).then((result) => { this.semanticCache.set(queryKey, { available: result?.available === true, scores: result?.scores || {} }); if (this.currentSemanticKey === queryKey && !this.gone) this.render(); }).catch(() => { this.semanticCache.set(queryKey, { available: false, scores: {} }); if (this.currentSemanticKey === queryKey && !this.gone) this.render(); });

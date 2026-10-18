@@ -56,6 +56,9 @@ Put these keys directly in `[media]`, next to `comfyui_dir`. Leaving one out giv
 | `source_cache_ttl_ceiling_secs` | `86400` | Upper limit on the configured TTL. Zero forces revalidation. |
 | `source_relation_limit` | `20` | Results per Hugging Face relation list. |
 | `source_search_limit` | `20` | Results per source search. |
+| `search_cache_ttl_secs` | `900` | Catalog pool and candidate cache lifetime, capped at 900 seconds. Zero forces rebuilding and revalidation. |
+| `search_floor_downloads` | `50` | Catalog download floor. |
+| `search_floor_likes` | `5` | Catalog like floor. |
 | `source_concurrency` | `2` | Most source HTTP requests running at once. |
 | `source_retries` | `2` | Retries after HTTP 429 or 503. |
 | `source_backoff_ms` | `1000` | First delay of the exponential retry backoff. |
@@ -123,7 +126,19 @@ Each source reports ok, error, no-token, or off. Civitai reports ok after a succ
 
 Trending runs on SourceClient's disk cache, conditional requests, HTTP client, bearer headers, concurrency permits, response bounds, retries, and source backoff deadlines. An HTTP 429 or 503 sets a deadline for that source, and trending requests fail until it passes. The list rows carry every figure that ranking needs. The trending cache lifetime is set with `trending_cache_ttl_secs` directly in `[media]`. It defaults to 900 seconds and is capped at 86400 seconds, and a value of zero revalidates every list request. Unknown configuration keys are ignored.
 
-`GET /api/v1/media/search` accepts `task`, plain-text `q`, `limit` from 1 to 50 (default 24), and optional `host`. Each task pipeline tag queries Hugging Face with `search`, `pipeline_tag`, downloads sort, and the list expansion fields. Each task Civitai type queries with `types`, `query` when nonempty, Most Downloaded sort, and the same limit. The response uses the trending shape with `window: "all"`; both sources report status independently, rows merge by exact normalized name, sort by downloads with nulls last and id ties, and the limit applies after merging. Civitai list files provide row sizes, and Hugging Face sizes remain unknown until the sizes route is called. Search uses the trending cache lifetime and source backoff.
+`GET /api/v1/media/search` accepts required `task`, optional plain-text `q` (empty by default, at most 200 characters), `limit` (1 through 50, default 50), `cursor` (the previous response's opaque URL-safe token), `sort` (`best`, `downloads`, `likes`, or `new`, default `best`), `floors` (`1` by default or `0`), `fold` (`1` by default or `0`), and optional `host`. Invalid parameters and malformed or mismatched cursors return HTTP 400 with the existing `{error: {message, code: "source_error"}}` envelope. Authentication and host selection follow the trending route.
+
+The search response is `{task, window: "all", items: [Item], host, fetched_at, sources: {huggingface, civitai}, next_cursor: string|null, hidden: {floors: number}}`. Neither source reports a catalog total, and the response contains no total count. Item fields match the trending contract, with an optional `folded` list of `{id, name, downloads, likes, size?, relation: "quantized"}`. Search sizes remain null until the client requests the sizes route.
+
+Each catalog pool belongs to a task, query, sort, floors flag, fold flag, and selected host. The in-memory cache holds at most 16 pools and evicts the least recently used pool. Pools expire after `search_cache_ttl_secs`, capped at 15 minutes. A cursor identifies the pool and offset. An evicted pool rebuilds and resumes at that offset. Each pool accepts at most 1000 distinct source rows.
+
+The first fill requests 100 candidates for each source, task tag or type, and each of three orderings. Hugging Face uses `downloads`, `likes`, and `trendingScore` with `direction=-1`, expanding `lastModified` alongside the existing list fields. Civitai uses `Most Downloaded`, `Most Liked`, and `Highest Rated`. Each first fill makes three candidate requests per source per tag. Hugging Face continuation comes from the cursor in its Link header's next relation. Civitai continuation comes from `metadata.nextCursor`; Civitai requests always use cursors and never page numbers. A page that needs more rows extends every active stream, merges the candidates, and sorts only unserved rows. Previously served rows keep their positions. The next cursor is null when the bounded streams are exhausted and all eligible rows have been served. Source failures preserve the other source's rows, and source backoff prevents further requests until its deadline passes.
+
+Candidates deduplicate by id and merge across sources with the existing normalized name key. Best order uses `ln(1 + downloads) + 1.2 * ln(1 + likes) + 2.0 * exp(-activity_days / 180) - (1.5 if activity_days > 730 else 0)`. Missing counts contribute zero. Activity age uses Hugging Face `lastModified` or the newest Civitai version's `publishedAt`, falling back to that version's `createdAt`, then the row's release age. Unknown activity and release ages use 731 days for scoring. Best ties use downloads descending, then id ascending. Downloads and likes order by their respective count descending with nulls last, then id. New orders by release age ascending with nulls last, then id.
+
+Folding precedes floors and scoring. A Hugging Face `base_model:quantized:owner/repo` relation folds under `hf:owner/repo` when that base is present in the pool. A quant without its base stays visible. Finetune, adapter, and merge relations stay visible. Folded rows participate in deduplication and consume no page slots. The parent retains its own counts. The `fold=0` option keeps quantized rows separate.
+
+With floors enabled, a row is hidden when downloads are below `search_floor_downloads` and likes are below `search_floor_likes`. Missing counts contribute zero. The defaults are 50 downloads and 5 likes. The `hidden.floors` count covers rows hidden in the candidate pool seen so far. The `floors=0` option disables filtering and returns a hidden count of zero.
 
 ## Task size estimates
 

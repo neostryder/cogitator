@@ -128,11 +128,12 @@ export function mediaTrending(task, window = 'now', limit = 12) {
   const query = new URLSearchParams({ task, window, limit: String(Math.max(1, Math.min(50, limit))) });
   return mediaRoute('trending?' + query, fixture, unavailable);
 }
-export function mediaSearch(task, query = '', limit = 24) {
-  const unavailable = { task, window: 'all', items: [], fetched_at: null, sources: { huggingface: 'error', civitai: task === 'make-picture' ? 'error' : 'off' } };
-  const fixture = FIXTURE_SEARCH[task]?.(query) || unavailable;
-  const params = new URLSearchParams({ task, q: query, limit: String(Math.max(1, Math.min(50, limit))) });
-  return mediaRoute('search?' + params, fixture, unavailable);
+export function mediaSearch(task, query = '', options = {}) {
+  const unavailable = { task, window: 'all', items: [], next_cursor: null, hidden: { floors: 0 }, fetched_at: null, sources: { huggingface: 'error', civitai: task === 'make-picture' ? 'error' : 'off' } };
+  const fixture = FIXTURE_SEARCH[task]?.(query, options) || unavailable;
+  const params = new URLSearchParams({ task, q: query, limit: String(Math.max(1, Math.min(50, options.limit || 50))), sort: options.sort || 'best', floors: options.floors === false ? '0' : '1', fold: options.fold === false ? '0' : '1' });
+  if (options.cursor) params.set('cursor', options.cursor);
+  return mediaRoute('search?' + params, fixture, unavailable, { signal: options.signal });
 }
 
 // ---- live data ----

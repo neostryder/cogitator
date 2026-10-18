@@ -12,6 +12,7 @@ use axum::Json;
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -58,6 +59,17 @@ pub struct Also {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Folded {
+    pub id: String,
+    pub name: String,
+    pub downloads: Option<u64>,
+    pub likes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<Size>,
+    pub relation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Item {
     pub id: String,
     pub source: String,
@@ -81,6 +93,12 @@ pub struct Item {
     pub base_model: Option<String>,
     #[serde(default)]
     pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folded: Vec<Folded>,
+    #[serde(skip)]
+    activity_days: Option<u64>,
+    #[serde(skip)]
+    quantized_base: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -152,7 +170,7 @@ fn huggingface(record: &Value, at: u64) -> Result<Item, SourceError> {
     let base_model = record["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).find_map(|tag| tag.strip_prefix("base_model:").filter(|value| !value.is_empty()).map(str::to_string)).or_else(|| record["cardData"]["base_model"].as_str().map(str::to_string)).or_else(|| record["cardData"]["base_model"].as_array().and_then(|items| items.first()).and_then(Value::as_str).map(str::to_string));
     let license = string(&record["cardData"], "license").or_else(|| record["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).find_map(|tag| tag.strip_prefix("license:").map(str::to_string)));
     let description = string(record, "description").map(|value| clean_description(&value)).filter(|value| !value.is_empty());
-    Ok(Item { id: variant.id, source: "hf".into(), name: variant.name, maker: variant.maker, url: variant.url, kind: kind.into(), downloads: record["downloadsAllTime"].as_u64(), likes: variant.likes, age_days: age(record["createdAt"].as_str(), at), week_rank: None, month_rank: None, thumbnail: None, size: None, also: Vec::new(), tags, description, base_model, license })
+    Ok(Item { id: variant.id, source: "hf".into(), name: variant.name, maker: variant.maker, url: variant.url, kind: kind.into(), downloads: record["downloadsAllTime"].as_u64(), likes: variant.likes, age_days: age(record["createdAt"].as_str(), at), week_rank: None, month_rank: None, thumbnail: None, size: None, also: Vec::new(), tags, description, base_model, license, folded: Vec::new(), activity_days: age(record["lastModified"].as_str(), at), quantized_base: record["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).find_map(|tag| tag.strip_prefix("base_model:quantized:").map(|base| format!("hf:{base}"))) })
 }
 
 fn clean_description(value: &str) -> String {
@@ -175,7 +193,7 @@ fn civitai(record: &Value, at: u64) -> Result<Item, SourceError> {
     let tags = record["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
     let description = string(record, "description").map(|value| clean_description(&value)).filter(|value| !value.is_empty());
     let base_model = newest.and_then(|version| string(version, "baseModel"));
-    Ok(Item { id: format!("civitai:{id}"), source: "civitai".into(), name, maker: string(&record["creator"], "username"), url: format!("https://civitai.com/models/{id}"), kind: if record["type"].as_str() == Some("LORA") { "lora" } else { "other" }.into(), downloads: record["stats"]["downloadCount"].as_u64(), likes: record["stats"]["thumbsUpCount"].as_u64(), age_days: created.map(|t| at.saturating_sub(t) / DAY), week_rank: None, month_rank: None, thumbnail: newest.and_then(|v| v["images"].as_array()?.first()).and_then(|v| string(v, "url")), size: None, also: Vec::new(), tags, description, base_model, license: None })
+    Ok(Item { id: format!("civitai:{id}"), source: "civitai".into(), name, maker: string(&record["creator"], "username"), url: format!("https://civitai.com/models/{id}"), kind: if record["type"].as_str() == Some("LORA") { "lora" } else { "other" }.into(), downloads: record["stats"]["downloadCount"].as_u64(), likes: record["stats"]["thumbsUpCount"].as_u64(), age_days: created.map(|t| at.saturating_sub(t) / DAY), week_rank: None, month_rank: None, thumbnail: newest.and_then(|v| v["images"].as_array()?.first()).and_then(|v| string(v, "url")), size: None, also: Vec::new(), tags, description, base_model, license: None, folded: Vec::new(), activity_days: record["modelVersions"].as_array().into_iter().flatten().filter_map(|version| version["publishedAt"].as_str().and_then(timestamp).or_else(|| version["createdAt"].as_str().and_then(timestamp))).max().map(|t| at.saturating_sub(t) / DAY), quantized_base: None })
 }
 
 fn rank_score(rank: Option<usize>) -> f64 {
@@ -270,42 +288,174 @@ async fn query(client: Option<&SourceClient>, task: &Task, window: &str, limit: 
     TrendingResponse { task: task.id.into(), window: window.into(), items, host: media_sizes::host_summary(host), fetched_at: now(), sources }
 }
 
-async fn catalog(client: Option<&SourceClient>, task: &Task, query: &str, limit: usize, host: Option<&HostSpec>) -> TrendingResponse {
-    let mut rows = Vec::new();
-    let mut sources = SourceStatus { huggingface: "off".into(), civitai: "off".into() };
-    let at = now();
-    if let Some(client) = client {
-        for (civ, tags) in [(false, task.hf_pipeline_tags), (true, task.civitai_types)] {
-            if tags.is_empty() { continue }
-            let mut answered = false;
-            for tag in tags {
-                if let Ok(records) = client.search_query(tag, civ, query, limit).await {
-                    answered = true;
-                    for (record, builds) in records {
-                        let Ok(mut item) = (if civ { civitai(&record, at) } else { huggingface(&record, at) }) else { continue };
-                        if civ { item.size = media_sizes::best(&builds, host); }
-                        rows.push(item);
-                    }
-                }
-            }
-            let state = if answered { if civ { client.civitai_status() } else { "ok" } } else { "error" };
-            if civ { sources.civitai = state.into(); } else { sources.huggingface = state.into(); }
-        }
-    } else {
-        sources.huggingface = if task.hf_pipeline_tags.is_empty() { "off" } else { "error" }.into();
-        sources.civitai = if task.civitai_types.is_empty() { "off" } else { "error" }.into();
-    }
-    rows.sort_by(|a, b| b.downloads.cmp(&a.downloads).then_with(|| a.id.cmp(&b.id)));
-    let mut merged: Vec<Item> = Vec::new();
+#[derive(Debug, Serialize)]
+struct SearchResponse {
+    #[serde(flatten)]
+    list: TrendingResponse,
+    next_cursor: Option<String>,
+    hidden: Hidden,
+}
+
+#[derive(Debug, Serialize)]
+struct Hidden { floors: usize }
+
+struct CatalogStream {
+    civ: bool,
+    tag: &'static str,
+    order: &'static str,
+    cursor: Option<String>,
+    exhausted: bool,
+}
+
+struct CatalogPool {
+    created: u64,
+    touched: std::time::Instant,
+    raw: BTreeMap<String, Item>,
+    ordered: Vec<Item>,
+    served: usize,
+    streams: Vec<CatalogStream>,
+    sources: SourceStatus,
+    hidden: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct CatalogCache { pools: HashMap<String, CatalogPool> }
+
+struct SearchOptions<'a> {
+    sort: &'a str,
+    floors: bool,
+    fold: bool,
+    cursor: Option<&'a str>,
+}
+
+impl Default for SearchOptions<'_> {
+    fn default() -> Self { Self { sort: "best", floors: true, fold: true, cursor: None } }
+}
+
+fn cursor_parts(cursor: &str) -> Option<(&str, usize)> {
+    let (key, offset) = cursor.split_once('_')?;
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) { return None }
+    if offset.is_empty() || !offset.bytes().all(|b| b.is_ascii_digit()) { return None }
+    let offset = offset.parse().ok()?;
+    if offset > 1000 { return None }
+    Some((key, offset))
+}
+
+fn search_key(task: &Task, query: &str, options: &SearchOptions<'_>, host: Option<&HostSpec>) -> String {
+    hex::encode(Sha256::digest(format!("{:?}", (task.id, query, options.sort, options.floors, options.fold, host))))
+}
+
+fn best_score(item: &Item) -> f64 {
+    let days = item.activity_days.or(item.age_days).unwrap_or(731) as f64;
+    (item.downloads.unwrap_or(0) as f64).ln_1p() + 1.2 * (item.likes.unwrap_or(0) as f64).ln_1p() + 2.0 * (-days / 180.0).exp() - if days > 730.0 { 1.5 } else { 0.0 }
+}
+
+fn order_catalog(rows: &mut [Item], sort: &str) {
+    rows.sort_by(|a, b| match sort {
+        "downloads" => b.downloads.cmp(&a.downloads),
+        "likes" => b.likes.cmp(&a.likes),
+        "new" => a.age_days.unwrap_or(u64::MAX).cmp(&b.age_days.unwrap_or(u64::MAX)),
+        _ => best_score(b).total_cmp(&best_score(a)).then_with(|| b.downloads.cmp(&a.downloads)),
+    }.then_with(|| a.id.cmp(&b.id)));
+}
+
+fn prepare_catalog(pool: &mut CatalogPool, options: &SearchOptions<'_>, downloads: u64, likes: u64) {
+    let served = &pool.ordered[..pool.served];
+    let used: std::collections::BTreeSet<_> = served.iter().flat_map(|row| std::iter::once(row.id.clone()).chain(row.also.iter().map(|other| other.id.clone())).chain(row.folded.iter().map(|other| other.id.clone()))).collect();
+    let mut rows: Vec<_> = pool.raw.values().filter(|row| !used.contains(&row.id)).cloned().collect();
+    order_catalog(&mut rows, options.sort);
+    let mut merged: Vec<Item> = served.to_vec();
     for item in rows {
         let key = match_key(&item.name);
-        let primary = merged.iter_mut().find(|row| key.len() >= 5 && row.source != item.source && row.also.is_empty() && match_key(&row.name) == key);
-        if let Some(row) = primary {
-            row.also.push(Also { size_bytes: item.size.as_ref().map(|s| s.bytes), source: item.source, id: item.id, url: item.url, downloads: item.downloads, likes: item.likes, age_days: item.age_days, week_rank: None, month_rank: None });
+        if let Some(row) = merged.iter_mut().find(|row| key.len() >= 5 && row.source != item.source && row.also.is_empty() && match_key(&row.name) == key) {
+            row.also.push(Also { size_bytes: None, source: item.source, id: item.id, url: item.url, downloads: item.downloads, likes: item.likes, age_days: item.age_days, week_rank: None, month_rank: None });
         } else { merged.push(item); }
     }
-    merged.sort_by(|a, b| b.downloads.cmp(&a.downloads).then_with(|| a.id.cmp(&b.id)));
-    TrendingResponse { task: task.id.into(), window: "all".into(), items: merged.into_iter().take(limit).collect(), host: media_sizes::host_summary(host), fetched_at: now(), sources }
+    if options.fold {
+        let parents: HashMap<_, _> = merged.iter().enumerate().flat_map(|(index, row)| std::iter::once((row.id.clone(), index)).chain(row.also.iter().map(move |other| (other.id.clone(), index)))).collect();
+        let folds: Vec<_> = merged.iter().enumerate().filter_map(|(index, row)| {
+            let parent = *parents.get(row.quantized_base.as_ref()?)?;
+            (index >= pool.served && parent != index && merged[parent].quantized_base.is_none()).then_some((index, parent))
+        }).collect();
+        let mut removed = std::collections::BTreeSet::new();
+        for (index, parent) in folds {
+            let row = &merged[index];
+            let folded = Folded { id: row.id.clone(), name: row.name.clone(), downloads: row.downloads, likes: row.likes, size: row.size.clone(), relation: "quantized".into() };
+            merged[parent].folded.push(folded);
+            removed.insert(index);
+        }
+        merged = merged.into_iter().enumerate().filter_map(|(index, row)| (!removed.contains(&index)).then_some(row)).collect();
+    }
+    pool.hidden = if options.floors { merged.iter().skip(pool.served).filter(|row| row.downloads.unwrap_or(0) < downloads && row.likes.unwrap_or(0) < likes).count() } else { 0 };
+    if options.floors { merged.retain(|row| row.downloads.unwrap_or(0) >= downloads || row.likes.unwrap_or(0) >= likes); }
+    let mut unserved = merged.split_off(pool.served);
+    order_catalog(&mut unserved, options.sort);
+    merged.extend(unserved);
+    pool.ordered = merged;
+}
+
+async fn fill_catalog(client: &SourceClient, pool: &mut CatalogPool, query: &str, options: &SearchOptions<'_>) {
+    for source in &mut pool.streams {
+        if source.exhausted { continue }
+        let result = client.search_page(source.tag, source.civ, query, source.order, source.cursor.as_deref()).await;
+        let state = if source.civ { &mut pool.sources.civitai } else { &mut pool.sources.huggingface };
+        match result {
+            Ok((records, next)) => {
+                *state = if source.civ { client.civitai_status() } else { "ok" }.into();
+                source.exhausted = next.is_none() || next == source.cursor;
+                source.cursor = next;
+                for record in records {
+                    if pool.raw.len() >= 1000 { break }
+                    if let Ok(item) = if source.civ { civitai(&record, now()) } else { huggingface(&record, now()) } {
+                        pool.raw.entry(item.id.clone()).or_insert(item);
+                    }
+                }
+            },
+            Err(_) => {
+                if !["ok", "no-token"].contains(&state.as_str()) { *state = if client.backing_off(source.civ) { "backing_off" } else { "error" }.into(); }
+                source.exhausted = true;
+            },
+        }
+    }
+    if pool.raw.len() >= 1000 { for source in &mut pool.streams { source.exhausted = true; } }
+    prepare_catalog(pool, options, client.config.search_floor_downloads, client.config.search_floor_likes);
+}
+
+async fn catalog_page(client: Option<&SourceClient>, task: &Task, query: &str, limit: usize, host: Option<&HostSpec>, options: &SearchOptions<'_>) -> SearchResponse {
+    let empty = || TrendingResponse { task: task.id.into(), window: "all".into(), items: Vec::new(), host: media_sizes::host_summary(host), fetched_at: now(), sources: SourceStatus { huggingface: if task.hf_pipeline_tags.is_empty() { "off" } else { "error" }.into(), civitai: if task.civitai_types.is_empty() { "off" } else { "error" }.into() } };
+    let Some(client) = client else { return SearchResponse { list: empty(), next_cursor: None, hidden: Hidden { floors: 0 } } };
+    let key = search_key(task, query, options, host);
+    let offset = options.cursor.and_then(cursor_parts).map_or(0, |(_, offset)| offset);
+    let mut cache = client.search_pools.lock().await;
+    let ttl = client.config.search_cache_ttl_secs.min(900);
+    cache.pools.retain(|_, pool| now().saturating_sub(pool.created) < ttl);
+    let rebuilding = !cache.pools.contains_key(&key);
+    if !cache.pools.contains_key(&key) {
+        if cache.pools.len() >= 16 && let Some(oldest) = cache.pools.iter().min_by_key(|(_, pool)| pool.touched).map(|(key, _)| key.clone()) { cache.pools.remove(&oldest); }
+        let streams = [(false, task.hf_pipeline_tags), (true, task.civitai_types)].into_iter().flat_map(|(civ, tags)| tags.iter().flat_map(move |tag| ["downloads", "likes", "trending"].map(move |order| CatalogStream { civ, tag, order, cursor: None, exhausted: false }))).collect();
+        cache.pools.insert(key.clone(), CatalogPool { created: now(), touched: std::time::Instant::now(), raw: BTreeMap::new(), ordered: Vec::new(), served: 0, streams, sources: SourceStatus { huggingface: "off".into(), civitai: "off".into() }, hidden: 0 });
+    }
+    let pool = cache.pools.get_mut(&key).unwrap();
+    pool.touched = std::time::Instant::now();
+    if rebuilding {
+        while pool.served < offset {
+            let end = (pool.served + limit).min(offset);
+            while pool.ordered.len() < end && pool.streams.iter().any(|source| !source.exhausted) { fill_catalog(client, pool, query, options).await; }
+            if pool.ordered.len() < end { break }
+            pool.served = end;
+        }
+    }
+    while pool.ordered.len() < offset + limit && pool.streams.iter().any(|source| !source.exhausted) { fill_catalog(client, pool, query, options).await; }
+    let end = (offset + limit).min(pool.ordered.len());
+    let items = pool.ordered.get(offset..end).unwrap_or_default().to_vec();
+    pool.served = pool.served.max(end);
+    let next_cursor = (end < pool.ordered.len() || pool.streams.iter().any(|source| !source.exhausted)).then(|| format!("{key}_{end}"));
+    SearchResponse { list: TrendingResponse { items, sources: pool.sources.clone(), ..empty() }, next_cursor, hidden: Hidden { floors: pool.hidden } }
+}
+
+#[cfg(test)]
+async fn catalog(client: Option<&SourceClient>, task: &Task, query: &str, limit: usize, host: Option<&HostSpec>) -> TrendingResponse {
+    catalog_page(client, task, query, limit, host, &SearchOptions { sort: "downloads", floors: false, ..SearchOptions::default() }).await.list
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -377,9 +527,11 @@ pub(crate) async fn trending_route(State(state): State<AppState>, Query(params):
 fn search_params(params: &HashMap<String, String>) -> Option<(&'static Task, &str, usize)> {
     let task = params.get("task").and_then(|id| TASKS.iter().find(|t| t.id == id));
     let query = params.get("q").map(String::as_str).unwrap_or("");
-    let limit = params.get("limit").map_or(Ok(24), |n| n.parse::<usize>());
+    let limit = params.get("limit").map_or(Ok(50), |n| n.parse::<usize>());
     let (Some(task), Ok(limit @ 1..=50)) = (task, limit) else { return None };
-    if query.chars().count() > 200 { return None }
+    if query.chars().count() > 200 || !["best", "downloads", "likes", "new"].contains(&params.get("sort").map_or("best", String::as_str)) { return None }
+    if ["floors", "fold"].iter().any(|key| params.get(*key).is_some_and(|value| !["0", "1"].contains(&value.as_str()))) { return None }
+    if params.get("cursor").is_some_and(|value| cursor_parts(value).is_none()) { return None }
     Some((task, query, limit))
 }
 
@@ -387,7 +539,9 @@ pub(crate) async fn search_route(State(state): State<AppState>, Query(params): Q
     let Some((task, query, limit)) = search_params(&params) else { return invalid_query() };
     let hosts = crate::gateway::host_specs(&state);
     let host = crate::browse::pick_host(&hosts, params.get("host").map_or("", String::as_str));
-    Json(catalog(state.sources.as_deref(), task, query, limit, host).await).into_response()
+    let options = SearchOptions { sort: params.get("sort").map_or("best", String::as_str), floors: params.get("floors").is_none_or(|value| value == "1"), fold: params.get("fold").is_none_or(|value| value == "1"), cursor: params.get("cursor").map(String::as_str) };
+    if options.cursor.and_then(cursor_parts).is_some_and(|(key, _)| key != search_key(task, query, &options, host)) { return invalid_query() }
+    Json(catalog_page(state.sources.as_deref(), task, query, limit, host, &options).await).into_response()
 }
 
 pub(crate) async fn sizes_route(State(state): State<AppState>, Query(params): Query<HashMap<String, String>>) -> Response {
@@ -435,7 +589,7 @@ mod tests {
     #[test]
     fn catalog_search_parameters_validate_task_query_and_limit() {
         let params = HashMap::from([("task".into(), "make-picture".into())]);
-        assert_eq!(search_params(&params).unwrap().2, 24);
+        assert_eq!(search_params(&params).unwrap().2, 50);
         assert!(search_params(&HashMap::from([("task".into(), "missing".into())])).is_none());
         assert!(search_params(&HashMap::from([("task".into(), "make-picture".into()), ("q".into(), "x".repeat(201))])).is_none());
         for limit in ["0", "51", "bad"] {
@@ -659,6 +813,8 @@ mod tests {
         for id in ["civitai:42:101", "civitai:0", "hf:../bad", "https://example.com"] { assert!(!valid_id(id)); }
     }
 
+    type MockPage = (Vec<Value>, Option<String>);
+
     #[derive(Default)]
     struct Mock {
         calls: Mutex<Vec<(Uri, bool)>>,
@@ -670,6 +826,7 @@ mod tests {
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
         pools: Mutex<BTreeMap<String, Vec<Value>>>,
+        pages: Mutex<BTreeMap<String, MockPage>>,
     }
 
     async fn mock_source(State(mock): State<Arc<Mock>>, OriginalUri(uri): OriginalUri, headers: HeaderMap) -> Response {
@@ -697,8 +854,15 @@ mod tests {
         }
         let url = reqwest::Url::parse(&format!("http://local{uri}")).unwrap();
         let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
-        let order = if params["sort"] == "Newest" || params["sort"] == "createdAt" { "new" } else if params["sort"] == "trendingScore" || params.get("period").is_some_and(|p| p == "Week") { "now" } else { "month" };
+        let search = params.contains_key("search") || civitai && !params.contains_key("period");
+        let search_order = match params["sort"].as_str() { "likes" | "Most Liked" => "likes", "trendingScore" | "Highest Rated" => "trending", _ => "downloads" };
+        let order = if search { "month" } else if params["sort"] == "Newest" || params["sort"] == "createdAt" { "new" } else if params["sort"] == "trendingScore" || params.get("period").is_some_and(|p| p == "Week") { "now" } else { "month" };
         let tag = &params[if civitai { "types" } else { "pipeline_tag" }];
+        if search && let Some((rows, next)) = mock.pages.lock().unwrap().get(&format!("{tag}/{search_order}/{}", params.get("cursor").map_or("", String::as_str))).cloned() {
+            let mut response = Json(if civitai { json!({"items": rows, "metadata": {"nextCursor": next}}) } else { json!(rows) }).into_response();
+            if !civitai && let Some(next) = next { response.headers_mut().insert("link", format!("<http://local/api/models?cursor={next}>; rel=\"next\"").parse().unwrap()); }
+            return response;
+        }
         let rows = mock.pools.lock().unwrap().get(&format!("{tag}/{order}")).cloned().unwrap_or_else(|| vec![if civitai { civ() } else { hf() }]);
         Json(if civitai { json!({"items": rows}) } else { json!(rows) }).into_response()
     }
@@ -801,7 +965,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (origin, mock, server) = mock_server().await;
         let client = configured_client(dir.path(), &origin, SourceConfig { trending_cache_ttl_secs: 0, ..SourceConfig::default() });
-        let _ = client.search_query("Checkpoint", true, "", 24).await.unwrap();
+        let _ = client.search_page("Checkpoint", true, "", "downloads", None).await.unwrap();
         let calls = mock.calls.lock().unwrap();
         let uri = calls.iter().find(|(uri, _)| uri.path() == "/api/v1/models").unwrap().0.to_string();
         assert!(!uri.contains("query="));
@@ -846,6 +1010,213 @@ mod tests {
         let mut client = SourceClient::new(dir.join("cache"), config).unwrap().with_endpoints(origin, origin);
         client.clear_test_token();
         client
+    }
+
+    fn search_rows(mock: &Mock, tag: &str, cursor: &str, rows: Vec<Value>, next: Option<&str>) {
+        for order in ["downloads", "likes", "trending"] {
+            mock.pages.lock().unwrap().insert(format!("{tag}/{order}/{cursor}"), (rows.clone(), next.map(str::to_string)));
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_orders_scores_counts_and_release_ages() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mock, server) = mock_server().await;
+        search_rows(&mock, "image-to-image", "", vec![
+            json!({"id":"owner/a", "downloadsAllTime":1000, "likes":1, "createdAt":"2020-01-01T00:00:00Z", "lastModified":"2026-10-18T00:00:00Z"}),
+            json!({"id":"owner/b", "downloadsAllTime":100, "likes":100, "createdAt":"2026-10-01T00:00:00Z"}),
+            json!({"id":"owner/c", "downloadsAllTime":50, "likes":5, "createdAt":"2026-10-17T00:00:00Z", "lastModified":"2020-01-01T00:00:00Z"}),
+            json!({"id":"owner/d", "likes":5}),
+        ], None);
+        let client = client(dir.path(), &origin);
+        for (sort, expected) in [("best", ["hf:owner/b", "hf:owner/a", "hf:owner/c", "hf:owner/d"]), ("downloads", ["hf:owner/a", "hf:owner/b", "hf:owner/c", "hf:owner/d"]), ("likes", ["hf:owner/b", "hf:owner/c", "hf:owner/d", "hf:owner/a"]), ("new", ["hf:owner/c", "hf:owner/b", "hf:owner/a", "hf:owner/d"])] {
+            let result = catalog_page(Some(&client), &TASKS[1], "", 50, None, &SearchOptions { sort, ..SearchOptions::default() }).await;
+            assert_eq!(ids(&result.list.items), expected);
+            assert!(result.next_cursor.is_none());
+        }
+        let calls = mock.calls.lock().unwrap();
+        for order in ["downloads", "likes", "trendingScore"] { assert!(calls.iter().any(|(uri, _)| uri.query().unwrap().contains(&format!("sort={order}")))); }
+        assert!(calls.iter().all(|(uri, _)| uri.query().unwrap().contains("lastModified") && uri.query().unwrap().contains("limit=100")));
+        drop(calls);
+        let at = timestamp("2026-10-18T00:00:00Z").unwrap();
+        let row = civitai(&json!({"id":1, "name":"Activity", "modelVersions":[{"publishedAt":"2020-01-01T00:00:00Z"}, {"createdAt":"2026-10-17T00:00:00Z"}]}), at).unwrap();
+        assert_eq!(row.activity_days, Some(1));
+        assert!(row.age_days.unwrap() > 730);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn catalog_floors_count_missing_and_boundary_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mock, server) = mock_server().await;
+        search_rows(&mock, "image-to-image", "", vec![
+            json!({"id":"owner/low", "downloadsAllTime":49, "likes":4}),
+            json!({"id":"owner/downloads", "downloadsAllTime":50}),
+            json!({"id":"owner/likes", "likes":5}),
+            json!({"id":"owner/missing"}),
+        ], None);
+        let client = client(dir.path(), &origin);
+        let filtered = catalog_page(Some(&client), &TASKS[1], "", 50, None, &SearchOptions::default()).await;
+        assert_eq!(filtered.hidden.floors, 2);
+        assert_eq!(filtered.list.items.len(), 2);
+        let all = catalog_page(Some(&client), &TASKS[1], "", 50, None, &SearchOptions { floors: false, ..SearchOptions::default() }).await;
+        assert_eq!(all.hidden.floors, 0);
+        assert_eq!(all.list.items.len(), 4);
+        assert!(serde_json::to_value(all).unwrap().get("total").is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn catalog_folds_only_quants_with_a_present_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mock, server) = mock_server().await;
+        let mut rows = vec![json!({"id":"owner/base", "downloadsAllTime":100})];
+        for relation in ["quantized", "finetune", "adapter", "merge"] { rows.push(json!({"id":format!("owner/{relation}"), "downloadsAllTime":200, "tags":[format!("base_model:{relation}:owner/base")]})); }
+        rows.push(json!({"id":"owner/orphan", "downloadsAllTime":100, "tags":["base_model:quantized:owner/absent"]}));
+        search_rows(&mock, "image-to-image", "", rows, None);
+        let client = client(dir.path(), &origin);
+        let result = catalog_page(Some(&client), &TASKS[1], "", 50, None, &SearchOptions::default()).await;
+        assert_eq!(result.list.items.len(), 5);
+        let base = result.list.items.iter().find(|row| row.id == "hf:owner/base").unwrap();
+        assert_eq!(base.downloads, Some(100));
+        assert_eq!(base.folded.len(), 1);
+        assert_eq!((base.folded[0].id.as_str(), base.folded[0].relation.as_str()), ("hf:owner/quantized", "quantized"));
+        for id in ["finetune", "adapter", "merge", "orphan"] { assert!(result.list.items.iter().any(|row| row.id == format!("hf:owner/{id}"))); }
+        assert_eq!(catalog_page(Some(&client), &TASKS[1], "", 50, None, &SearchOptions { fold: false, ..SearchOptions::default() }).await.list.items.len(), 6);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn catalog_extends_cursors_freezes_served_rows_and_rebuilds_after_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mock, server) = mock_server().await;
+        search_rows(&mock, "image-to-image", "", vec![json!({"id":"owner/a", "downloadsAllTime":100}), json!({"id":"owner/b", "downloadsAllTime":90}), json!({"id":"owner/c", "downloadsAllTime":80})], Some("second"));
+        search_rows(&mock, "image-to-image", "second", vec![json!({"id":"owner/d", "downloadsAllTime":1000}), json!({"id":"owner/e", "downloadsAllTime":900})], None);
+        let client = client(dir.path(), &origin);
+        let options = SearchOptions { sort: "downloads", ..SearchOptions::default() };
+        let first = catalog_page(Some(&client), &TASKS[1], "", 2, None, &options).await;
+        assert_eq!(ids(&first.list.items), ["hf:owner/a", "hf:owner/b"]);
+        let second_options = SearchOptions { cursor: first.next_cursor.as_deref(), ..options };
+        let second = catalog_page(Some(&client), &TASKS[1], "", 2, None, &second_options).await;
+        assert_eq!(ids(&second.list.items), ["hf:owner/d", "hf:owner/e"]);
+        assert!(second.next_cursor.is_some());
+        let first_again = catalog_page(Some(&client), &TASKS[1], "", 2, None, &options).await;
+        assert_eq!(ids(&first_again.list.items), ids(&first.list.items));
+        let last_options = SearchOptions { cursor: second.next_cursor.as_deref(), ..options };
+        let last = catalog_page(Some(&client), &TASKS[1], "", 2, None, &last_options).await;
+        assert_eq!(ids(&last.list.items), ["hf:owner/c"]);
+        assert!(last.next_cursor.is_none());
+        let all: Vec<_> = first.list.items.iter().chain(&second.list.items).chain(&last.list.items).map(|row| &row.id).collect();
+        assert_eq!(all.len(), all.iter().copied().collect::<BTreeSet<_>>().len());
+        client.search_pools.lock().await.pools.clear();
+        let rebuilt = catalog_page(Some(&client), &TASKS[1], "", 2, None, &last_options).await;
+        assert_eq!(ids(&rebuilt.list.items), ids(&last.list.items));
+        assert!(rebuilt.next_cursor.is_none());
+        assert_eq!(mock.calls.lock().unwrap().iter().filter(|(uri, _)| uri.query().unwrap().contains("cursor=second")).count(), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn catalog_civitai_cursors_and_failing_source_keep_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mock, server) = mock_server().await;
+        mock.fail_hf.store(true, Ordering::Relaxed);
+        search_rows(&mock, "Checkpoint", "", vec![json!({"id":1, "name":"First", "stats":{"downloadCount":100}})], Some("civ-next"));
+        search_rows(&mock, "Checkpoint", "civ-next", vec![json!({"id":2, "name":"Second", "stats":{"downloadCount":90}})], None);
+        let client = client(dir.path(), &origin);
+        let first = catalog_page(Some(&client), &TASKS[0], "portrait", 1, None, &SearchOptions::default()).await;
+        assert_eq!(first.list.sources.huggingface, "error");
+        assert_eq!(first.list.sources.civitai, "no-token");
+        assert_eq!(ids(&first.list.items), ["civitai:1"]);
+        let second = catalog_page(Some(&client), &TASKS[0], "portrait", 1, None, &SearchOptions { cursor: first.next_cursor.as_deref(), ..SearchOptions::default() }).await;
+        assert_eq!(ids(&second.list.items), ["civitai:2"]);
+        assert!(second.next_cursor.is_none());
+        let calls = mock.calls.lock().unwrap();
+        let urls: Vec<_> = calls.iter().filter(|(uri, _)| uri.path() == "/api/v1/models").map(|(uri, _)| uri.to_string()).collect();
+        assert_eq!(urls.len(), 6);
+        for order in ["Most+Downloaded", "Most+Liked", "Highest+Rated"] { assert!(urls.iter().any(|uri| uri.contains(&format!("sort={order}")))); }
+        assert!(urls.iter().any(|uri| uri.contains("cursor=civ-next")));
+        assert!(urls.iter().all(|uri| !uri.contains("page=") && uri.contains("query=portrait")));
+        drop(calls);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn catalog_bounds_cache_depth_and_honors_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mock, server) = mock_server().await;
+        mock.backoff_hf.store(true, Ordering::Relaxed);
+        let client = client(dir.path(), &origin);
+        let result = catalog_page(Some(&client), &TASKS[1], "", 50, None, &SearchOptions::default()).await;
+        assert_eq!(result.list.sources.huggingface, "backing_off");
+        assert!(result.next_cursor.is_none());
+        assert_eq!(mock.calls.lock().unwrap().len(), 1);
+        for n in 0..17 { catalog_page(Some(&client), &TASKS[1], &format!("query{n}"), 50, None, &SearchOptions::default()).await; }
+        assert_eq!(client.search_pools.lock().await.pools.len(), 16);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn catalog_stops_at_a_thousand_rows_and_expires_pools() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mock, server) = mock_server().await;
+        for page in 0..10 {
+            let cursor = if page == 0 { String::new() } else { format!("page{page}") };
+            let rows = (page * 100..(page + 1) * 100).map(|n| json!({"id":format!("owner/model{n:04}"), "downloadsAllTime":10000 - n})).collect();
+            search_rows(&mock, "image-to-image", &cursor, rows, Some(&format!("page{}", page + 1)));
+        }
+        let client = client(dir.path(), &origin);
+        let mut cursor = None;
+        let mut all = Vec::new();
+        loop {
+            let result = catalog_page(Some(&client), &TASKS[1], "", 50, None, &SearchOptions { sort: "downloads", cursor: cursor.as_deref(), ..SearchOptions::default() }).await;
+            all.extend(result.list.items);
+            cursor = result.next_cursor;
+            if cursor.is_none() { break }
+        }
+        assert_eq!(all.len(), 1000);
+        assert_eq!(all.iter().map(|row| &row.id).collect::<BTreeSet<_>>().len(), 1000);
+        assert!(all.windows(2).all(|rows| rows[0].downloads >= rows[1].downloads));
+        assert_eq!(mock.calls.lock().unwrap().len(), 30);
+        {
+            let mut cache = client.search_pools.lock().await;
+            let pool = cache.pools.values_mut().next().unwrap();
+            assert_eq!(pool.raw.len(), 1000);
+            pool.created = now() - 901;
+        }
+        let first = catalog_page(Some(&client), &TASKS[1], "", 50, None, &SearchOptions { sort: "downloads", ..SearchOptions::default() }).await;
+        assert_eq!(first.list.items[0].id, all[0].id);
+        assert_eq!(client.search_pools.lock().await.pools.values().next().unwrap().raw.len(), 100);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn catalog_folds_new_quants_under_served_parents_and_keeps_hidden_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mock, server) = mock_server().await;
+        search_rows(&mock, "image-to-image", "", vec![json!({"id":"owner/base", "downloadsAllTime":100}), json!({"id":"owner/hidden"})], Some("next"));
+        search_rows(&mock, "image-to-image", "next", vec![json!({"id":"owner/quant", "downloadsAllTime":1000, "tags":["base_model:quantized:owner/base"]}), json!({"id":"owner/last", "downloadsAllTime":90})], None);
+        let client = client(dir.path(), &origin);
+        let first = catalog_page(Some(&client), &TASKS[1], "", 1, None, &SearchOptions::default()).await;
+        assert_eq!(first.hidden.floors, 1);
+        assert_eq!(ids(&first.list.items), ["hf:owner/base"]);
+        let second = catalog_page(Some(&client), &TASKS[1], "", 1, None, &SearchOptions { cursor: first.next_cursor.as_deref(), ..SearchOptions::default() }).await;
+        assert_eq!(second.hidden.floors, 1);
+        assert_eq!(ids(&second.list.items), ["hf:owner/last"]);
+        assert!(second.next_cursor.is_none());
+        let first_again = catalog_page(Some(&client), &TASKS[1], "", 1, None, &SearchOptions::default()).await;
+        assert_eq!(ids(&first_again.list.items), ids(&first.list.items));
+        assert_eq!(first_again.list.items[0].folded[0].id, "hf:owner/quant");
+        server.abort();
+    }
+
+    #[test]
+    fn catalog_rejects_invalid_options_and_cursors() {
+        for (key, value) in [("sort", "rated"), ("floors", "true"), ("fold", "2"), ("cursor", ""), ("cursor", "bad"), ("cursor", &format!("{}_1001", "a".repeat(64))), ("cursor", &format!("{}_-1", "a".repeat(64)))] {
+            let params = HashMap::from([("task".into(), "make-picture".into()), (key.into(), value.into())]);
+            assert!(search_params(&params).is_none(), "{key}={value}");
+        }
+        assert!(cursor_parts(&format!("{}_50", "a".repeat(64))).is_some());
     }
 
     #[tokio::test]
@@ -1017,7 +1388,7 @@ mod tests {
             url.query_pairs_mut().extend_pairs(pairs.iter().copied());
             url
         };
-        for route in ["tasks", "trending?task=make-picture&window=now", "trending?task=make-picture&window=rising", "trending?task=make-picture&window=new", "picks", "sizes?ids=hf:owner/weights,civitai:42"] {
+        for route in ["tasks", "trending?task=make-picture&window=now", "trending?task=make-picture&window=rising", "trending?task=make-picture&window=new", "search?task=make-picture", "picks", "sizes?ids=hf:owner/weights,civitai:42"] {
             assert_eq!(http.get(format!("{base}/{route}")).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
             let response = http.get(format!("{base}/{route}")).bearer_auth(&key).send().await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
@@ -1030,6 +1401,12 @@ mod tests {
                 assert!(value["sizes"]["civitai:42"]["bytes"].as_u64().is_some());
                 assert!(value["sizes"]["hf:owner/weights"]["bytes"].as_u64().is_some());
                 assert!(value["fetched_at"].as_u64().is_some());
+            }
+            if route.starts_with("search") {
+                assert_eq!(value.as_object().unwrap().keys().map(String::as_str).collect::<BTreeSet<_>>(), ["task", "window", "items", "host", "fetched_at", "sources", "next_cursor", "hidden"].into_iter().collect());
+                assert_eq!(value["window"], "all");
+                assert!(value["next_cursor"].is_null());
+                assert_eq!(value["hidden"]["floors"], 0);
             }
         }
         for host in ["missing-host", expected_host["name"].as_str().unwrap()] {
@@ -1064,6 +1441,13 @@ mod tests {
             assert_eq!(error["error"]["message"], "This trending query is invalid. It needs a listed task, a window (now, rising, or new), and a limit from 1 to 50.");
         }
         let picks_dir = dir.path().join("media").join("models");
+        for query in ["", "?task=unknown", "?task=make-picture&limit=0", "?task=make-picture&limit=51", "?task=make-picture&limit=no", "?task=make-picture&cursor=bad", "?task=make-picture&sort=bad", "?task=make-picture&fold=2", "?task=make-picture&floors=bad"] {
+            let response = http.get(format!("{base}/search{query}")).bearer_auth(&key).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], "source_error");
+        }
+        let mismatch = format!("{}_1", "a".repeat(64));
+        assert_eq!(http.get(url("search", &[("task", "make-picture"), ("cursor", &mismatch)])).bearer_auth(&key).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
         tokio::fs::create_dir_all(&picks_dir).await.unwrap();
         tokio::fs::write(picks_dir.join("picks.json"), include_bytes!("../data/picks.example.json")).await.unwrap();
         let picks: Value = http.get(format!("{base}/picks")).bearer_auth(&key).send().await.unwrap().json().await.unwrap();

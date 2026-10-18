@@ -130,24 +130,44 @@ export const FIXTURE_TRENDING = Object.fromEntries(['make-picture', 'edit-pictur
   }])),
 ]));
 const CATALOG_ITEMS = [...TASK_ITEMS.slice(0, 30)];
-for (let i = 31; i <= 70; i++) {
+for (let i = 31; i <= 185; i++) {
   const source = i % 2 ? 'hf' : 'civitai';
   const id = source === 'hf' ? `hf:catalog/model-${i}` : `civitai:${9000 + i}`;
   CATALOG_ITEMS.push({
     id, source, name: MEDIA_T.fixtureModelName(i), maker: MEDIA_T.fixtureMakerName(i),
     url: source === 'hf' ? `https://huggingface.co/catalog/model-${i}` : `https://civitai.com/models/${9000 + i}`,
-    kind: i % 3 ? 'base' : 'lora', downloads: 90000 - i * 613, likes: 700 - i * 7,
+    kind: i % 3 ? 'base' : 'lora', downloads: i % 17 ? 120000 - i * 513 : 2, likes: i % 17 ? 1500 - i * 7 : 1,
     age_days: i * 3, week_rank: null, month_rank: null, thumbnail: null, size: null,
     tags: ['picture'], description: MEDIA_T.fixtureDescription, also: i % 5 === 0 ? [{ source: source === 'hf' ? 'civitai' : 'hf', id: source === 'hf' ? `civitai:${9000 + i}` : `hf:catalog/model-${i}`, url: source === 'hf' ? `https://civitai.com/models/${9000 + i}` : `https://huggingface.co/catalog/model-${i}`, downloads: 1200 + i, likes: 20 + i, age_days: i * 3 }] : [],
   });
 }
-export const FIXTURE_SEARCH = {
-  'make-picture': (query = '') => {
+for (let i = 1; i <= 3; i++) CATALOG_ITEMS.push({
+  ...TASK_ITEMS[0], id: `hf:catalog/quant-${i}`, name: MEDIA_T.fixtureModelName(185 + i),
+  url: `https://huggingface.co/catalog/quant-${i}`, also: [], quantized_base: TASK_ITEMS[0].id,
+});
+for (const [index, item] of CATALOG_ITEMS.entries()) FIXTURE_SIZES.sizes[item.id] = item.size || (index % 4 ? { bytes: index % 9 ? 4000000000 : 120000000000, build: 'fp16', fit: index % 9 ? 'gpu' : 'no', builds: 1 } : null);
+export const FIXTURE_SEARCH = Object.fromEntries(TASK_MAPPINGS.map(([task]) => [task,
+  (query = '', options = {}) => {
     const words = query.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
-    const items = CATALOG_ITEMS.filter((item) => words.every((word) => `${item.name} ${item.maker}`.toLocaleLowerCase().includes(word)));
-    return { task: 'make-picture', window: 'all', items: items.map((item) => ({ ...item, size: null, also: [...(item.also || [])] })), host: FIXTURE_SIZE_HOST, fetched_at: FIXTURE_TIME, sources: { huggingface: 'ok', civitai: 'ok' } };
+    let items = CATALOG_ITEMS.filter((item) => words.every((word) => `${item.name} ${item.maker}`.toLocaleLowerCase().includes(word))).map((item) => ({ ...item, size: null, also: [...(item.also || [])], folded: [] }));
+    if (options.fold !== false) {
+      const parents = new Map(items.map((item) => [item.id, item]));
+      items = items.filter((item) => {
+        const parent = parents.get(item.quantized_base);
+        if (!parent) return true;
+        parent.folded.push({ id: item.id, name: item.name, downloads: item.downloads, likes: item.likes, relation: 'quantized' });
+        return false;
+      });
+    }
+    const hidden = options.floors === false ? 0 : items.filter((item) => (item.downloads || 0) < 50 && (item.likes || 0) < 5).length;
+    if (options.floors !== false) items = items.filter((item) => (item.downloads || 0) >= 50 || (item.likes || 0) >= 5);
+    const score = (item) => Math.log1p(item.downloads || 0) + 1.2 * Math.log1p(item.likes || 0) + 2 * Math.exp(-(item.age_days ?? 731) / 180) - ((item.age_days ?? 731) > 730 ? 1.5 : 0);
+    const descending = (a, b, key) => a[key] == null || b[key] == null ? a[key] == null ? b[key] == null ? 0 : 1 : -1 : b[key] - a[key];
+    items.sort((a, b) => (options.sort === 'downloads' ? descending(a, b, 'downloads') : options.sort === 'likes' ? descending(a, b, 'likes') : options.sort === 'new' ? (a.age_days ?? Infinity) - (b.age_days ?? Infinity) : score(b) - score(a) || descending(a, b, 'downloads')) || a.id.localeCompare(b.id));
+    const offset = Number(options.cursor?.replace(/^fixture_/, '') || 0), limit = Math.max(1, Math.min(50, options.limit || 50)), end = offset + limit;
+    return { task, window: 'all', items: items.slice(offset, end), next_cursor: end < items.length ? `fixture_${end}` : null, hidden: { floors: hidden }, host: FIXTURE_SIZE_HOST, fetched_at: FIXTURE_TIME, sources: { huggingface: 'ok', civitai: task === 'make-picture' ? 'ok' : 'off' } };
   },
-};
+]));
 export const FIXTURE_PICKS = {
   version: 1, updated: FIXTURE_TIME,
   tasks: { 'make-picture': {

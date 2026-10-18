@@ -323,6 +323,8 @@ class CabMedia extends HTMLElement {
 customElements.define('cab-media', CabMedia);
 
 class CabMediaTask extends CabMedia {
+  disconnectedCallback() { super.disconnectedCallback(); this.catalogRequest?.abort(); this.sizeObserver?.disconnect(); }
+
   connectedCallback() {
     this.taskId = decodeURIComponent(location.hash.split('?')[0].replace(/^#\/media\/task\//, ''));
     this.profiles = new Map();
@@ -330,8 +332,8 @@ class CabMediaTask extends CabMedia {
     this.models = [];
     this.sizes = null;
     this.catalog = null;
-    this.catalogCache = new Map();
     this.catalogSeq = 0;
+    this.catalogOptions = { sort: 'best', floors: true, fold: true };
     this.pickCollapsed = false;
     this.pickExpanded = false;
     this.body = h('div', { class: 'stack', 'aria-live': 'polite' });
@@ -391,6 +393,7 @@ class CabMediaTask extends CabMedia {
     const columns = [
       { key: 'name', label: SEARCH_T.model, render: (row, context) => h('div', null,
         h('a', { class: 'mp-name', href: modelAddress(row.id) }, markedText(row.name || row.id, context.query, 'name')),
+        row.folded?.length ? h('span', { class: 'chip quiet' }, SEARCH_T.quants(row.folded.length)) : null,
         h('div', { class: 'muted mono mp-sub' }, markedText(row.maker || T.unknown, context.query, 'maker')),
         context.why.length ? h('div', { class: 'muted mp-sub st-why' }, context.why.join(' ')) : null,
         (row.also || []).map((item) => h('div', { class: 'muted mp-sub' }, h('a', { href: item.url, ...EXTERNAL }, T.alsoOn(SEARCH_T.sourceNames[item.source] || T.unknown)), item.size_bytes != null ? ' ' + bytes(item.size_bytes) : null))) },
@@ -403,19 +406,27 @@ class CabMediaTask extends CabMedia {
       { key: 'action', label: SEARCH_T.action, render: (row) => modelAction(this.models, row.id, this.task.runnable) },
     ];
     const presets = Object.keys(T.windows).map((window) => ({ id: window, label: { now: SEARCH_T.trending, rising: SEARCH_T.rising, new: SEARCH_T.newReleases }[window], window, sort: { key: 'window_order', dir: 'asc' } }));
-    presets.push({ id: 'all', label: SEARCH_T.all, window: 'all', sort: { key: 'downloads', dir: 'desc' } });
+    presets.push({ id: 'all', label: SEARCH_T.all, window: 'all', sort: { key: 'server_order', dir: 'asc' }, filters: { fit: ['gpu', 'split', 'cpu', 'unknown'] } });
     const table = this.searchTable || (this.searchTable = h('cab-search-table'));
     table.columns = columns;
     table.rows = rows.map((row) => ({ ...row, size_bytes: row.size?.bytes, source_label: SEARCH_T.sourceNames[row.source] || row.source }));
     table.facets = [
       { key: 'source', label: SEARCH_T.facetSource, values: [...new Set(rows.map((row) => row.source))].map((value) => ({ value, key: 'source', label: SEARCH_T.sourceNames[value] || value })) },
       { key: 'kind', label: SEARCH_T.facetKind, values: [...new Set(rows.map((row) => row.kind))].map((value) => ({ value, key: 'kind', label: SEARCH_T.kindNames[value] || value })) },
-      { key: 'fit', label: SEARCH_T.facetFit, values: [...new Set(rows.map((row) => row.size?.fit || 'unknown'))].map((value) => ({ value, key: 'fit', label: SEARCH_T.fitNames[value] || value })) },
+      { key: 'fit', label: SEARCH_T.facetFit, values: ['gpu', 'split', 'cpu', 'no', 'unknown'].map((value) => ({ value, key: 'fit', label: SEARCH_T.fitNames[value] })) },
       { key: 'age_days', label: SEARCH_T.facetAge, values: [{ id: 'under', key: 'age_days', exact: false, label: SEARCH_T.ageUnder30, max: 30 }, { id: 'middle', key: 'age_days', exact: false, label: SEARCH_T.age30to90, min: 30, max: 91 }, { id: 'over', key: 'age_days', exact: false, label: SEARCH_T.ageOver90, min: 91 }] },
     ];
     table.presets = presets;
     table.catalogLoading = this.catalogLoading;
     table.catalogUnavailable = this.catalogUnavailable;
+    table.catalogMoreLoading = this.catalogMoreLoading;
+    table.nextCursor = this.catalog?.next_cursor;
+    table.catalogHidden = this.catalog?.hidden?.floors || 0;
+    table.catalogSort = this.catalogOptions.sort;
+    table.catalogFloors = this.catalogOptions.floors;
+    table.catalogFold = this.catalogOptions.fold;
+    table.oncatalogoptions = (options) => { Object.assign(this.catalogOptions, options); this.catalogQuery(this.catalogText || ''); };
+    table.onloadmore = () => this.catalogNextPage();
     table.onquerychange = (query, searching) => this.catalogQuery(query, searching);
     table.onsearchactivity = (active) => this.searchActivity(active);
     table.semanticHook = (query, candidates) => mediaSimilar(query.slice(0, 200), candidates.map((row) => ({ id: row.id, text: Array.from([row.name, row.maker, ...(row.tags || []), row.base_model, row.description].filter(Boolean).join(' ')).slice(0, 800).join('') })));
@@ -428,6 +439,9 @@ class CabMediaTask extends CabMedia {
       row.license ? h('p', null, h('strong', null, SEARCH_T.license + ': '), row.license) : null,
       row.base_model ? h('p', null, h('strong', null, SEARCH_T.baseModel + ': '), row.base_model) : null,
       row.description ? h('p', null, h('strong', null, SEARCH_T.description + ': '), row.description) : null,
+      row.folded?.length ? h('div', null, h('h3', null, SEARCH_T.quantizedCopies), h('ul', null, row.folded.map((item) => h('li', null,
+        h('a', { href: 'https://huggingface.co/' + plainId(item.id), ...EXTERNAL }, item.name),
+        h('span', null, ' ', SEARCH_T.downloads, ': ', fmtN(item.downloads), ', ', SEARCH_T.likes, ': ', fmtN(item.likes), ', ', SEARCH_T.size, ': ', item.size ? bytes(item.size.bytes) : T.sizeUnknown))))) : null,
       h('div', { class: 'row' }, modelAction(this.models, row.id, this.task.runnable), h('a', { class: 'btn', href: row.url, ...EXTERNAL }, SEARCH_T.sourcePage)));
     const tableScroll = table.querySelector('.st-table-scroll')?.scrollTop || 0;
     table.render();
@@ -438,22 +452,40 @@ class CabMediaTask extends CabMedia {
 
   async catalogQuery(query) {
     const seq = ++this.catalogSeq;
+    this.catalogRequest?.abort();
+    this.catalogMoreLoading = false;
     if (query == null) { this.catalogLoading = false; if (this.searchTable) this.searchTable.catalogLoading = false; return; }
-    const key = `${this.taskId}|${query}`;
-    if (this.catalogCache.has(key)) { this.catalog = this.catalogCache.get(key); this.catalogLoading = false; this.catalogUnavailable = false; this.drawTask(); return; }
+    this.catalogText = query;
+    this.catalog = { items: [], next_cursor: null, hidden: { floors: 0 } };
     this.catalogLoading = true;
-    this.searchTable.catalogLoading = true;
-    this.searchTable.render();
+    this.drawTask();
     await new Promise((resolve) => setTimeout(resolve, 300));
     if (seq !== this.catalogSeq) return;
-    const result = await mediaSearch(this.taskId, query);
+    this.catalogRequest = new AbortController();
+    const result = await mediaSearch(this.taskId, query, { ...this.catalogOptions, signal: this.catalogRequest.signal });
     if (seq !== this.catalogSeq || this.gone) return;
     this.catalogLoading = false;
     this.catalogUnavailable = !result || Object.values(result.sources || {}).every((status) => status === 'error' || status === 'off');
-    this.catalog = result || { items: [] };
-    this.catalogCache.set(key, this.catalog);
+    this.catalog = result || { items: [], next_cursor: null, hidden: { floors: 0 } };
     this.drawTask();
     this.loadCatalogSizes(this.catalog.items.slice(0, 24));
+  }
+
+  async catalogNextPage() {
+    if (this.catalogLoading || this.catalogMoreLoading || !this.catalog?.next_cursor || this.searchTable?.activePreset !== 'all') return;
+    const seq = this.catalogSeq, cursor = this.catalog.next_cursor;
+    this.catalogMoreLoading = true;
+    this.drawTask();
+    this.catalogRequest = new AbortController();
+    const result = await mediaSearch(this.taskId, this.catalogText || '', { ...this.catalogOptions, cursor, signal: this.catalogRequest.signal });
+    if (seq !== this.catalogSeq || this.gone) return;
+    this.catalogMoreLoading = false;
+    if (result) {
+      const known = new Set(this.catalog.items.map((row) => row.id));
+      this.catalog.items.push(...result.items.filter((row) => !known.has(row.id)));
+      Object.assign(this.catalog, { next_cursor: result.next_cursor, hidden: result.hidden, sources: result.sources });
+    }
+    this.drawTask();
   }
 
   searchActivity(active) {

@@ -11,6 +11,7 @@ class Element {
     this.listeners = {};
     this.dataset = {};
     this.text = text;
+    this.style = {};
     this.classList = { toggle: (name, on) => {
       const names = new Set(this.className.split(' ').filter(Boolean));
       if (on ?? !names.has(name)) names.add(name); else names.delete(name);
@@ -40,7 +41,7 @@ class Element {
     return find(this, (node) => selector.startsWith('.') ? node.className.split(' ').includes(selector.slice(1)) : node.localName === selector);
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
-  click() { for (const fn of this.listeners.click || []) fn({ target: this, preventDefault() {} }); }
+  click() { const event = { target: this, preventDefault() {} }; this.onclick?.(event); for (const fn of this.listeners.click || []) fn(event); }
   scrollIntoView() {}
   focus() { document.activeElement = this; }
 }
@@ -67,14 +68,21 @@ const document = {
 const localStorage = { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) };
 let respond = () => new Response('{}', { status: 404 });
 const requests = [];
+const observers = [];
 const context = vm.createContext({
   HTMLElement: Element, document, location, localStorage, sessionStorage: localStorage,
   customElements: { define: (tag, Constructor) => definitions.set(tag, Constructor) },
   matchMedia: () => ({ matches: true, addEventListener() {} }),
-  IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
+  IntersectionObserver: class {
+    constructor(callback, options) { this.callback = callback; this.options = options; this.targets = []; observers.push(this); }
+    observe(target) { this.targets.push(target); }
+    unobserve(target) { this.targets = this.targets.filter((node) => node !== target); }
+    disconnect() { this.targets = []; }
+    trigger() { this.callback(this.targets.map((target) => ({ target, isIntersecting: true }))); }
+  },
   window: { scrollY: 0, scrollTo() {} }, history: { replaceState() {} },
   requestAnimationFrame: (fn) => fn(),
-  URLSearchParams, URL, EventTarget, Event, CustomEvent, setTimeout: () => 0, clearTimeout() {},
+  URLSearchParams, URL, EventTarget, Event, CustomEvent, AbortController, setTimeout: () => 0, clearTimeout() {},
   fetch: async (path, opts) => { requests.push({ path, opts }); return respond(path); },
 });
 const modules = new Map();
@@ -120,9 +128,28 @@ assert.equal(new Set(demoRows.map((row) => row.source)).size, 2);
 assert.equal(new Set(demoRows.map((row) => row.size?.fit).filter(Boolean)).size, 5);
 assert.ok(demoRows.some((row) => row.also.length && row.tags?.length && row.base_model));
 assert.ok(demoRows.some((row) => row.license && row.description));
-assert.ok(fixtures.FIXTURE_SEARCH['make-picture']('').items.length >= 60);
+assert.equal(fixtures.FIXTURE_SEARCH['make-picture']('').items.length, 50);
 assert.ok(new Set(fixtures.FIXTURE_SEARCH['make-picture']('').items.map((row) => row.source)).size === 2);
 assert.ok(fixtures.FIXTURE_SEARCH['make-picture']('').items.some((row) => row.also.length));
+const fixturePages = [];
+let fixtureCursor;
+do {
+  const page = fixtures.FIXTURE_SEARCH['make-picture']('', { cursor: fixtureCursor });
+  fixturePages.push(page); fixtureCursor = page.next_cursor;
+} while (fixtureCursor);
+assert.equal(fixturePages.length, 4);
+const fixtureRows = fixturePages.flatMap((page) => page.items);
+assert.ok(fixtureRows.length > 150);
+assert.equal(new Set(fixtureRows.map((row) => row.id)).size, fixtureRows.length);
+assert.ok(fixtureRows.some((row) => row.folded.length === 3));
+assert.ok(Object.values(fixtures.FIXTURE_SIZES.sizes).some((size) => size?.fit === 'no'));
+assert.ok(fixturePages[0].hidden.floors > 0);
+assert.equal(fixtures.FIXTURE_SEARCH['make-picture']('', { floors: false }).hidden.floors, 0);
+assert.ok(fixtures.FIXTURE_SEARCH['make-picture']('', { fold: false }).items.every((row) => !row.folded.length));
+for (const [sort, key] of [['downloads', 'downloads'], ['likes', 'likes'], ['new', 'age_days']]) {
+  const items = fixtures.FIXTURE_SEARCH['make-picture']('', { sort }).items;
+  assert.ok(items.every((row, index) => !index || (sort === 'new' ? items[index - 1][key] <= row[key] : items[index - 1][key] >= row[key])));
+}
 assert.ok(demoRows.some((row) => search.matchRow(row, 'pixel') && !row.name.toLowerCase().includes('pixel') && !row.maker.toLowerCase().includes('pixel')));
 for (const windows of Object.values(fixtures.FIXTURE_TRENDING)) {
   assert.deepEqual(Object.keys(windows), ['now', 'rising', 'new']);
@@ -229,7 +256,7 @@ location.search = '';
 respond = () => json({ task: 'make-picture', window: 'all', items: [], sources: { huggingface: 'ok', civitai: 'ok' } });
 await cabinet.namespace.mediaSearch('make-picture', 'line art');
 assert.ok(requests.at(-1).path.startsWith('/api/v1/media/search?'));
-assert.ok(requests.at(-1).path.includes('task=make-picture&q=line+art&limit=24'));
+assert.ok(requests.at(-1).path.includes('task=make-picture&q=line+art&limit=50&sort=best&floors=1&fold=1'));
 location.search = '?fixture=1';
 home = await render('cab-media', '#/media');
 assert.ok(home.textContent.includes(T.fixtureNote));
@@ -288,7 +315,10 @@ respond = (path) => {
     const secondary = primary.also[0];
     return json({ items: [{ ...primary, ...secondary, also: [primary] }], sources: { huggingface: 'ok', civitai: 'ok' } });
   }
-  if (path.startsWith('/api/v1/media/search')) return json(fixtures.FIXTURE_SEARCH['make-picture'](new URL('http://local' + path).searchParams.get('q') || ''));
+  if (path.startsWith('/api/v1/media/search')) {
+    const params = new URL('http://local' + path).searchParams;
+    return json(fixtures.FIXTURE_SEARCH['make-picture'](params.get('q') || '', { cursor: params.get('cursor'), sort: params.get('sort'), floors: params.get('floors') !== '0', fold: params.get('fold') !== '0' }));
+  }
   if (path.startsWith('/api/v1/media/sizes')) {
     const ids = new URL('http://local' + path).searchParams.get('ids').split(',');
     return json({ host: fixtures.FIXTURE_SIZES.host, sizes: Object.fromEntries(ids.map((id) => [id, { bytes: 1000, build: 'fixture', fit: 'unknown', builds: 1 }])) });
@@ -329,12 +359,76 @@ taskTable.lastNotifiedQuery = undefined;
 taskTable.connectedCallback();
 taskTable.selectPreset('all');
 await settle();
-assert.equal(task.catalog.items.length, 70);
-assert.equal(taskTable.rows.length, 70);
+assert.equal(task.catalog.items.length, 50);
+assert.equal(taskTable.rows.length, 50);
 const sizeRequests = requests.filter(({ path }) => path.startsWith('/api/v1/media/sizes?ids='));
 const catalogSizeRequests = sizeRequests.slice(-2).map(({ path }) => new URL('http://local' + path).searchParams.get('ids').split(','));
 assert.deepEqual(catalogSizeRequests.map((ids) => ids.length), [20, 4]);
 assert.ok(task.catalog.items.slice(0, 24).every((row) => row.size));
+const firstPageIds = task.catalog.items.map((row) => row.id);
+taskTable.searchInput.focus();
+const pagingObserver = taskTable.pageObserver, sentinel = pagingObserver.targets[0];
+assert.equal(pagingObserver.options.rootMargin, '400px');
+assert.equal(pagingObserver.options.root, undefined);
+const beforePaging = requests.filter(({ path }) => path.startsWith('/api/v1/media/search')).length;
+pagingObserver.callback([{ target: sentinel, isIntersecting: true }]);
+assert.ok(taskTable.textContent.includes(search.SEARCH_T.loadingMore));
+pagingObserver.callback([{ target: sentinel, isIntersecting: true }]);
+await settle();
+assert.equal(requests.filter(({ path }) => path.startsWith('/api/v1/media/search')).length, beforePaging + 1);
+assert.equal(task.catalog.items.length, 100);
+assert.deepEqual(task.catalog.items.slice(0, 50).map((row) => row.id), firstPageIds);
+assert.equal(document.activeElement, taskTable.searchInput);
+assert.equal(find(task, (node) => node.localName === 'cab-search-table')[0], taskTable);
+assert.ok(taskTable.textContent.includes(search.SEARCH_T.loadedMore(100)));
+while (task.catalog.next_cursor) { taskTable.pageObserver.trigger(); await settle(); }
+assert.equal(task.catalog.items.length, fixtureRows.length);
+assert.equal(task.catalog.next_cursor, null);
+assert.ok(taskTable.textContent.includes(search.SEARCH_T.loadedEnd(fixtureRows.length)));
+const afterPaging = requests.length;
+await task.catalogNextPage();
+assert.equal(requests.length, afterPaging);
+assert.equal(document.activeElement, taskTable.searchInput);
+const fitRow = task.catalog.items[0], unsizedRow = task.catalog.items[30];
+fitRow.size = { bytes: 120000000000, fit: 'no', build: 'fp32', builds: 1 };
+unsizedRow.size = null;
+task.drawTask();
+assert.ok(!taskTable.rowElements.some((row) => row.getAttribute('data-row-id') === fitRow.id));
+assert.ok(taskTable.rowElements.some((row) => row.getAttribute('data-row-id') === unsizedRow.id));
+assert.ok(taskTable.textContent.includes(search.SEARCH_T.loadedMatchEnd(fixtureRows.length - 1, fixtureRows.length)));
+buttons(taskTable, search.SEARCH_T.wontFit(1))[0].click();
+assert.ok(taskTable.rowElements.some((row) => row.getAttribute('data-row-id') === fitRow.id));
+buttons(taskTable, search.SEARCH_T.wontFit(1))[0].click();
+assert.ok(!taskTable.rowElements.some((row) => row.getAttribute('data-row-id') === fitRow.id));
+taskTable.sortColumn('downloads');
+const catalogOrder = taskTable.querySelector('select');
+catalogOrder.value = 'likes'; catalogOrder.onchange();
+assert.equal(task.catalog.items.length, 0);
+assert.equal(task.catalog.next_cursor, null);
+await settle();
+assert.equal(taskTable.sort.key, 'server_order');
+assert.equal(taskTable.headerCycle, null);
+assert.equal(task.catalog.items.length, 50);
+assert.ok(requests.filter(({ path }) => path.startsWith('/api/v1/media/search')).at(-1).path.includes('sort=likes'));
+const hidden = task.catalog.hidden.floors;
+buttons(taskTable, search.SEARCH_T.hiddenFloors(hidden))[0].click(); await settle();
+assert.equal(task.catalogOptions.floors, false);
+assert.equal(task.catalog.hidden.floors, 0);
+assert.ok(requests.filter(({ path }) => path.startsWith('/api/v1/media/search')).at(-1).path.includes('floors=0'));
+buttons(taskTable, search.SEARCH_T.hiddenFloors(0))[0].click(); await settle();
+assert.equal(task.catalogOptions.floors, true);
+buttons(taskTable, search.SEARCH_T.separateQuants)[0].click(); await settle();
+assert.equal(task.catalogOptions.fold, false);
+assert.ok(task.catalog.items.every((row) => !row.folded.length));
+assert.ok(requests.filter(({ path }) => path.startsWith('/api/v1/media/search')).at(-1).path.includes('fold=0'));
+buttons(taskTable, search.SEARCH_T.separateQuants)[0].click(); await settle();
+const bestOrder = taskTable.querySelector('select'); bestOrder.value = 'best'; bestOrder.onchange(); await settle();
+const foldedParent = task.catalog.items.find((row) => row.folded.length === 3);
+assert.ok(foldedParent);
+assert.ok(taskTable.textContent.includes(search.SEARCH_T.quants(3)));
+const quantDetail = taskTable.detail(foldedParent);
+assert.ok(quantDetail.textContent.includes(search.SEARCH_T.quantizedCopies));
+for (const quant of foldedParent.folded) assert.ok(links(quantDetail).some((link) => link.getAttribute('href') === 'https://huggingface.co/' + quant.id.replace(/^hf:/, '')));
 const pendingSearches = new Map();
 respond = (path) => {
   if (path.startsWith('/api/v1/media/search')) {
@@ -353,6 +447,32 @@ assert.equal(task.catalog.items[0].maker, 'fixture-maker-70');
 pendingSearches.get('fixture-maker-69')();
 await staleSearch;
 assert.equal(task.catalog.items[0].maker, 'fixture-maker-70');
+
+const pendingPages = [];
+respond = (path) => {
+  if (!path.startsWith('/api/v1/media/search')) return new Response('{}', { status: 503 });
+  const params = new URL('http://local' + path).searchParams;
+  return new Promise((resolve) => pendingPages.push(() => resolve(json(fixtures.FIXTURE_SEARCH['make-picture'](params.get('q') || '', { cursor: params.get('cursor'), sort: params.get('sort'), floors: params.get('floors') !== '0', fold: params.get('fold') !== '0' })))));
+};
+const initialPages = task.catalogQuery(''); await settle(); pendingPages.shift()(); await initialPages;
+const stalePage = task.catalogNextPage(); await settle();
+const staleSignal = requests.filter(({ path }) => path.startsWith('/api/v1/media/search')).at(-1).opts.signal;
+task.catalogOptions.sort = 'new';
+const resetPages = task.catalogQuery(''); await settle();
+assert.equal(staleSignal.aborted, true);
+assert.equal(pendingPages.length, 2);
+pendingPages.pop()(); await resetPages;
+const newestIds = task.catalog.items.map((row) => row.id);
+pendingPages.shift()(); await stalePage;
+assert.deepEqual(task.catalog.items.map((row) => row.id), newestIds);
+const staleFloors = task.catalogNextPage(); await settle();
+task.catalogOptions.floors = false;
+const resetFloors = task.catalogQuery(''); await settle();
+pendingPages.pop()(); await resetFloors;
+const unfilteredIds = task.catalog.items.map((row) => row.id);
+pendingPages.shift()(); await staleFloors;
+assert.deepEqual(task.catalog.items.map((row) => row.id), unfilteredIds);
+assert.equal(task.catalog.hidden.floors, 0);
 
 const sampleRows = [
   { id: 'first', name: 'Café art model', maker: 'Ada', tags: ['line art'], description: 'portrait study', kind: 'lora', source: 'hf', downloads: 20, windows: ['now'] },

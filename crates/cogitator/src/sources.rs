@@ -78,7 +78,7 @@ pub struct ModelCard {
     pub fetched_at: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceStatus {
     pub huggingface: String,
     pub civitai: String,
@@ -114,12 +114,15 @@ struct CachedResponse {
     etag: Option<String>,
     last_modified: Option<String>,
     body: String,
+    #[serde(default)]
+    next_cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     builds: Option<BTreeMap<String, Vec<crate::media_sizes::Build>>>,
 }
 
 pub struct SourceClient {
-    config: SourceConfig,
+    pub(crate) config: SourceConfig,
+    pub(crate) search_pools: tokio::sync::Mutex<crate::trending::CatalogCache>,
     cache_dir: PathBuf,
     http: reqwest::Client,
     permits: Semaphore,
@@ -357,7 +360,7 @@ impl SourceClient {
             .or_else(|| std::env::var("CIVITAI_TOKEN").ok().filter(|s| !s.trim().is_empty()))
             .or_else(|| config.civitai_env_file.as_ref().and_then(|p| token_from_file(p, &config.civitai_token_env).or_else(|| token_from_file(p, "CIVITAI_TOKEN"))));
         let http = reqwest::Client::builder().user_agent("cogitator").timeout(Duration::from_secs(config.source_timeout_secs)).build().map_err(|_| SourceError::Request)?;
-        Ok(Self { permits: Semaphore::new(config.source_concurrency), size_permits: Semaphore::new(4), config, cache_dir, http, hf: "https://huggingface.co".into(), civitai: "https://civitai.com".into(), token, backoff_until: Default::default() })
+        Ok(Self { permits: Semaphore::new(config.source_concurrency), size_permits: Semaphore::new(4), config, cache_dir, http, hf: "https://huggingface.co".into(), civitai: "https://civitai.com".into(), token, backoff_until: Default::default(), search_pools: Default::default() })
     }
 
     /// The most card text handed to the profile reader.
@@ -463,6 +466,11 @@ impl SourceClient {
             if !response.status().is_success() { return Err(SourceError::Http(response.status().as_u16())) }
             if response.content_length().is_some_and(|n| n > self.config.source_max_response_bytes as u64) { return Err(SourceError::Data) }
             let etag = response.headers().get(ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
+            let next_cursor = response.headers().get("link").and_then(|v| v.to_str().ok()).and_then(|link| link.split(',').find_map(|part| {
+                let (url, rel) = part.trim().split_once('>')?;
+                if !rel.split(';').any(|value| value.trim() == "rel=\"next\"") { return None }
+                reqwest::Url::parse(url.strip_prefix('<')?).ok()?.query_pairs().find(|(key, _)| key == "cursor").map(|(_, value)| value.into_owned())
+            }));
             let last_modified = response.headers().get(LAST_MODIFIED).and_then(|v| v.to_str().ok()).map(str::to_string);
             let mut bytes = Vec::new();
             let mut chunks = response.bytes_stream();
@@ -471,7 +479,7 @@ impl SourceClient {
                 if chunk.len() > self.config.source_max_response_bytes.saturating_sub(bytes.len()) { return Err(SourceError::Data) }
                 bytes.extend_from_slice(&chunk);
             }
-            let cached = CachedResponse { fetched_at: now(), etag, last_modified, body: String::from_utf8(bytes).map_err(|_| SourceError::Data)?, builds: None };
+            let cached = CachedResponse { fetched_at: now(), etag, last_modified, body: String::from_utf8(bytes).map_err(|_| SourceError::Data)?, builds: None, next_cursor };
             self.store(&path, &cached).await?;
             return Ok(cached);
         }
@@ -545,34 +553,29 @@ impl SourceClient {
         }).collect())
     }
 
-    pub(crate) async fn search_query(&self, tag: &str, civitai: bool, query_text: &str, limit: usize) -> Result<Vec<(Value, Vec<crate::media_sizes::Build>)>, SourceError> {
+    pub(crate) async fn search_page(&self, tag: &str, civitai: bool, query_text: &str, order: &str, cursor: Option<&str>) -> Result<(Vec<Value>, Option<String>), SourceError> {
         if self.backing_off(civitai) { return Err(SourceError::Request) }
-        let limit = limit.clamp(1, 50);
+        let sort = if civitai { match order { "likes" => "Most Liked", "trending" => "Highest Rated", _ => "Most Downloaded" } } else { match order { "likes" => "likes", "trending" => "trendingScore", _ => "downloads" } };
         let mut query = if civitai {
-            let mut query = vec![("types", tag.into()), ("sort", "Most Downloaded".into())];
+            let mut query = vec![("types", tag.into()), ("sort", sort.into())];
             if !query_text.is_empty() { query.push(("query", query_text.into())); }
             query
         } else {
-            vec![("search", query_text.into()), ("pipeline_tag", tag.into()), ("sort", "downloads".into()), ("direction", "-1".into())]
+            vec![("search", query_text.into()), ("pipeline_tag", tag.into()), ("sort", sort.into()), ("direction", "-1".into())]
         };
-        query.push(("limit", limit.to_string()));
+        query.push(("limit", "100".into()));
+        if let Some(cursor) = cursor { query.push(("cursor", cursor.into())); }
         if !civitai {
-            for field in ["downloadsAllTime", "likes", "createdAt", "tags", "cardData"] {
+            for field in ["lastModified", "downloadsAllTime", "likes", "createdAt", "tags", "cardData"] {
                 query.push(("expand[]", field.into()));
             }
         }
         let url = self.url(if civitai { "/api/v1/models" } else { "/api/models" }, civitai, &query)?;
-        let mut cached = self.get_with_ttl(url.clone(), civitai, self.config.trending_cache_ttl_secs.min(86400)).await?;
+        let cached = self.get_with_ttl(url, civitai, self.config.search_cache_ttl_secs.min(900)).await?;
         let value: Value = serde_json::from_str(&cached.body).map_err(|_| SourceError::Data)?;
         let rows = (if civitai { &value["items"] } else { &value }).as_array().ok_or(SourceError::Data)?;
-        if civitai && cached.builds.is_none() {
-            cached.builds = Some(rows.iter().filter_map(|row| Some((format!("civitai:{}", row["id"].as_u64()?), crate::media_sizes::civitai(row)))).collect());
-            let _ = self.store(&self.cache_path(url.as_str(), self.token.is_some()), &cached).await;
-        }
-        Ok(rows.iter().take(limit).map(|row| {
-            let builds = cached.builds.as_ref().and_then(|b| b.get(&format!("civitai:{}", row["id"]))).cloned().unwrap_or_default();
-            (row.clone(), builds)
-        }).collect())
+        let next = if civitai { value["metadata"]["nextCursor"].as_str().map(str::to_string).or_else(|| value["metadata"]["nextCursor"].as_u64().map(|n| n.to_string())) } else { cached.next_cursor };
+        Ok((rows.iter().take(100).cloned().collect(), next))
     }
 
     pub async fn huggingface_relations(&self, repo: &str, relation: &str) -> Result<Vec<Value>, SourceError> {

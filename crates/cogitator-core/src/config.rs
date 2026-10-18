@@ -88,6 +88,9 @@ pub struct MediaConfig {
 #[serde(default)]
 pub struct SourceConfig {
     pub trending_cache_ttl_secs: u64,
+    pub search_cache_ttl_secs: u64,
+    pub search_floor_downloads: u64,
+    pub search_floor_likes: u64,
     pub source_cache_ttl_secs: u64,
     pub source_cache_ttl_ceiling_secs: u64,
     pub source_relation_limit: usize,
@@ -107,6 +110,9 @@ impl Default for SourceConfig {
     fn default() -> Self {
         Self {
             trending_cache_ttl_secs: 900,
+            search_cache_ttl_secs: 900,
+            search_floor_downloads: 50,
+            search_floor_likes: 5,
             source_cache_ttl_secs: 6 * 3600,
             source_cache_ttl_ceiling_secs: 24 * 3600,
             source_relation_limit: 20,
@@ -650,6 +656,11 @@ comfyui_dir = \"comfy\"
         assert_eq!(sources.source_cache_ttl_secs, 90000);
         assert_eq!(sources.source_cache_ttl_ceiling_secs, 3600);
         assert_eq!(sources.source_concurrency, 2);
+        assert_eq!(sources.search_cache_ttl_secs, 900);
+        assert_eq!(sources.search_floor_downloads, 50);
+        assert_eq!(sources.search_floor_likes, 5);
+        let search = media_config("search_cache_ttl_secs = 60\nsearch_floor_downloads = 20\nsearch_floor_likes = 2\n").media.unwrap().sources;
+        assert_eq!((search.search_cache_ttl_secs, search.search_floor_downloads, search.search_floor_likes), (60, 20, 2));
         assert_eq!(sources.civitai_token_env, "PRIVATE_CIVITAI_TOKEN");
         assert_eq!(media_config("").media.unwrap().sources.source_cache_ttl_secs, 21600);
     }

@@ -1,19 +1,108 @@
 # Search table
 
-`<cab-search-table>` receives `columns`, `rows`, `presets`, and optional `facets` as JavaScript properties before connection or the first `render()` call. A column has `key`, `label`, and optional `render(row, context)`; context contains `query`, `approximate`, and `why`. Rows are plain objects keyed by `id`. Window presets use each row's `windows` list and `window_order` map. Facets contain `key`, `label`, and `values`; each value has `value` or `id`, a label, an optional row key, and optional inclusive `min` and exclusive `max` bounds. `exact: false` selects a range. The optional `detail(row, anchor)` callback supplies a DOM node for the dialog; missing details fall back to the row name. `semanticHook(query, rows)` returns a promise of `{available, scores: {id: number}}`. `why(row)` supplies the same reasons as the table. A `presetchange` event carries the selected preset in `detail`. All component copy resides in `SEARCH_T`.
+`<cab-search-table>` takes its configuration as JavaScript properties. Set `columns`, `rows`, `presets`, and optionally `facets` before the element connects or before the first `render()` call.
 
-The chip grammar uses plain words for included terms, a leading minus for excluded terms, double quotes for exact phrases, and `field:value` for field filters. Examples include `portrait`, `-anime`, `"line art"`, `-"oil paint"`, and `tag:"pixel art"`. Fields are `kind`, `source`, `maker`, `tag`, `base`, `license`, `fit`, `age`, `size`, `downloads`, and `likes`. Numeric fields accept `<`, `<=`, `>`, `>=`, and `=`; omitted comparisons mean equality. Age uses days, and size uses decimal `b`, `kb`, `mb`, `gb`, or `tb` units, with bytes as the default. Enter commits input, and a space commits a complete term; spaces inside unfinished quotes remain input. Empty operands, unknown fields, malformed comparisons, and unfinished quotes display a short message. Typing updates results after 150 ms.
+## Inputs
 
-Every include term must match a searchable field, and no exclude term may match. Matching ignores case and accents and accepts substrings, including word starts. Names, makers, kinds, sources, alternate source names, and build names remain searchable. Tags, descriptions, base models, and licenses are searchable by default and have separate toggles; explicit field chips remain effective when a toggle is off. Visible names and makers use text nodes and `mark` elements for matching pieces. Reasons list the matching fields. Facets combine with AND across groups and OR within a group. Each inactive chip counts the results after adding its value to that group; each active chip counts its own value's results. Counts respect the query, preset window, and other groups. Zero counts remain clickable.
+- A column has a `key`, a `label`, and an optional `render(row, context)`. The context object holds `query`, `approximate`, and `why`.
+- Rows are plain objects keyed by `id`. Window presets read each row's `windows` list and `window_order` map.
+- A facet has a `key`, a `label`, and `values`. Each value carries `value` or `id`, a label, an optional row key, and optional bounds, where `min` is inclusive and `max` is exclusive. A value with `exact: false` selects a range.
+- The optional `detail(row, anchor)` callback returns a DOM node for the details dialog. Without one, the dialog shows the row name.
+- `semanticHook(query, rows)` returns a promise of `{available, scores: {id: number}}`.
+- `why(row)` returns the same reasons the table shows.
 
-Exact matches retain the selected sort. With no exact results and at least one plain include term that matches no eligible row, the optional hook runs once per distinct joined include query for up to 200 rows. Field filters, excluded terms, window membership, and facets still restrict approximate results. Cached scores of at least `APPROXIMATE_MIN_SCORE` (0.30) sort best first. The approximate note and each row's reason identify that mode, and Hide approximate matches restores the empty state. Unavailable or rejected hooks use the empty state. Responses for an inactive query do not update its current results.
+The element fires a `presetchange` event with the selected preset in `detail`. All of the component's text lives in `SEARCH_T`.
 
-Presets contain `{id, label, query, filters, sort, columns, builtin}` with optional `window` and `pinned`. Query is a list of `{type, value, phrase}` chips; field chips also carry `field`. Filters map facet keys to string lists, with `$searchAlso` holding the enabled hidden fields. Sort is `{key, dir}` with `asc` or `desc`, or null for the downloads default. The `window_order` key uses the selected window's order. Columns is the ordered list of visible column keys. Clicking a header cycles ascending, descending, and preset order. The Columns menu changes visibility and order with checkboxes and up/down buttons.
+## Query chips
 
-Preset exports use `{"version":1,"presets":[...]}` and include user presets only. Import validates the whole document, drops unknown preset, chip, and sort properties, rejects duplicate ids and malformed state, and accepts up to 200 presets with names of 1 to 100 characters. Colliding imported ids receive new ids. Built-ins cannot be renamed or deleted. Pinned user presets precede other tabs. Inline name fields save, rename, and duplicate views. A dot marks modified state; Reset reapplies the saved state, and Save changes updates a user preset. Save changes on a built-in opens the inline name field to save a user view. User presets and the active id persist under `cab.search.<hash path>` in localStorage; blocked or malformed storage leaves in-memory controls available. No server stores presets.
+In the chip grammar, a plain word is an included term and a leading minus marks an excluded one. Double quotes make an exact phrase, and `field:value` filters on a field. Examples are `portrait`, `-anime`, `"line art"`, `-"oil paint"`, and `tag:"pixel art"`.
 
-URL state uses hash query keys `q`, `f`, `s`, `p`, and `c` for JSON query chips, JSON filters, JSON sort, active preset id, and JSON hidden column keys. Optional `o` contains ordered visible columns, and `w` contains window membership so a shared user view works without the sender's local presets. State restores at initialization, with malformed values falling back to empty defaults. URL state takes precedence over local storage. Changes replace the current history entry, and Copy link copies the full address. A hash or page query `fixture=1` remains intact. Download views as JSON exports all user views in one file; Import views from JSON reads a local file and reports invalid files inline.
+The fields are `kind`, `source`, `maker`, `tag`, `base`, `license`, `fit`, `age`, `size`, `downloads`, and `likes`. Numeric fields take `<`, `<=`, `>`, `>=`, or `=`, and a value with no comparison means equality. Age is counted in days. Size takes decimal units (`b`, `kb`, `mb`, `gb`, or `tb`) and defaults to bytes.
 
-Keyboard map: `/` focuses search when another editable control has no focus; Enter or a space commits complete input; Backspace edits the last chip when input is empty; Escape in search clears input, then chips, then details; `j` and `k` move row focus; Enter on a row opens details; `s` opens sort choices; Escape in a dialog closes it; Tab and Shift+Tab cycle inside the dialog. Clicking a chip body edits it, and its remove button deletes it. Links and action controls retain their own behavior. A dialog moves focus inside on open and returns focus to its row on close. Outside clicks close it. Wide pointer screens anchor the card near the row; narrow screens center it, and touch screens use a bottom sheet. The table scrolls within its own container, tabs scroll horizontally, and facets wrap. Controls use 44px targets, and reduced motion has no animation.
+Enter commits the input. A space commits a term once it is complete, but a space inside an unfinished quote stays part of the input. A short message appears for an empty operand, an unknown field, a malformed comparison, or an unfinished quote. Results update 150 ms after typing.
 
-Verification uses `node --experimental-vm-modules crates/cogitator/tests/search_ui.mjs` for pure logic and DOM event checks, alongside the task integration checks in `media_ui.mjs`. Layout in an actual browser remains outside the Node harness.
+## Matching
+
+A row matches when every include term matches one of its searchable fields and no exclude term matches any of them. Matching ignores case and accents and accepts substrings, word starts included.
+
+Names, makers, kinds, sources, alternate source names, and build names are always searchable. Tags, descriptions, base models, and licenses are searchable by default, and each has its own toggle. An explicit field chip still works when its toggle is off.
+
+Visible names and makers are built from text nodes, with `mark` elements around the matching pieces. A row's reasons list the fields that matched.
+
+Facets combine with AND across groups and OR within a group. An inactive chip shows how many results there would be with its value added to that group. An active chip shows the results for its own value. Counts take the query, the preset window, and the other groups into account. A chip with a zero count can still be clicked.
+
+## Approximate matches
+
+Exact matches keep the selected sort. The optional hook runs only when there are no exact results and at least one plain include term matches no eligible row. It runs once per distinct joined include query, for up to 200 rows.
+
+Field filters, excluded terms, window membership, and facets still restrict approximate results. Rows with a cached score of at least `APPROXIMATE_MIN_SCORE` (0.30) sort best first. The approximate note and each row's reason show that the results are approximate. Hide approximate matches goes back to the empty state, and an unavailable or rejected hook shows the empty state too. A response for a query that is no longer active leaves the current results unchanged.
+
+## Presets
+
+A preset is `{id, label, query, filters, sort, columns, builtin}`, with optional `window` and `pinned`.
+
+- `query` is a list of `{type, value, phrase}` chips. Field chips also carry `field`.
+- `filters` maps facet keys to lists of strings. `$searchAlso` holds the hidden fields that are turned on.
+- `sort` is `{key, dir}` with `dir` set to `asc` or `desc`. A null sort means the downloads default. With the `window_order` key, rows follow the selected window's order.
+- `columns` is the ordered list of visible column keys.
+
+Clicking a column header cycles through ascending, descending, and preset order. The Columns menu shows or hides columns with checkboxes and reorders them with up and down buttons.
+
+Built-in presets cannot be renamed or deleted. Pinned user presets come before the other tabs. Saving, renaming, and duplicating a view all happen in an inline name field.
+
+A dot marks a modified view. Reset brings back the saved state, and Save changes writes the current state into a user preset. On a built-in, Save changes opens the inline name field so the view can be saved as a user view.
+
+User presets and the active preset id are kept in localStorage under `cab.search.<hash path>`. If storage is blocked or holds malformed data, the controls keep working in memory. No server stores presets.
+
+## Import and export
+
+An export is `{"version":1,"presets":[...]}` and contains user presets only. Download views as JSON writes every user view to one file. Import views from JSON reads a local file and reports an invalid file inline.
+
+Import validates the whole document:
+
+- Unknown preset, chip, and sort properties are dropped.
+- Duplicate ids and malformed state are rejected.
+- Up to 200 presets are accepted, and each name must be 1 to 100 characters long.
+- An imported id that collides with an existing one gets a new id.
+
+## URL state
+
+The view state is stored in hash query keys.
+
+| Key | Holds |
+| --- | --- |
+| `q` | query chips, as JSON |
+| `f` | filters, as JSON |
+| `s` | sort, as JSON |
+| `p` | active preset id |
+| `c` | hidden column keys, as JSON |
+| `o` | ordered visible columns (optional) |
+| `w` | window membership (optional) |
+
+With `w` present, a shared user view works without the sender's local presets. State is restored at initialization, and a malformed value falls back to an empty default. URL state takes precedence over localStorage. Each change replaces the current history entry, and Copy link copies the full address. A `fixture=1` parameter in the hash or the page query is left intact.
+
+## Keyboard
+
+| Key | Action |
+| --- | --- |
+| `/` | Focus search, unless another editable control has focus |
+| Enter or space | Commit complete input |
+| Backspace | Edit the last chip when the input is empty |
+| Escape in search | Clear the input, then the chips, then the details |
+| `j`, `k` | Move row focus |
+| Enter on a row | Open details |
+| `s` | Open sort choices |
+| Escape in a dialog | Close the dialog |
+| Tab, Shift+Tab | Cycle focus inside the dialog |
+
+Clicking a chip's body edits it, and its remove button deletes it. Links and action controls keep their own behavior.
+
+## Dialog and layout
+
+Opening the dialog moves focus inside it, and closing it returns focus to its row. A click outside closes it. On wide screens with a pointer, the card is anchored near the row. Narrow screens center it, and touch screens show it as a bottom sheet.
+
+The table scrolls inside its own container. Tabs scroll horizontally, and facets wrap. Controls have 44px targets, and nothing animates when reduced motion is on.
+
+## Tests
+
+`node --experimental-vm-modules crates/cogitator/tests/search_ui.mjs` runs the pure logic and DOM event checks. The task integration checks live in `media_ui.mjs`. Layout in a real browser is outside what the Node harness covers.

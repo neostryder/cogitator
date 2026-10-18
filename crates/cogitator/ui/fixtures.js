@@ -114,7 +114,7 @@ for (let i = 1; i <= 30; i++) {
     size: { bytes: [1200000000, 5200000000, 8800000000][i % 3], build: ['fp8', 'Q5_K_M', 'bf16'][i % 3], fit: ['gpu', 'split', 'cpu', 'no', 'unknown'][i % 5], builds: 1 },
     tags: i % 3 ? ['anime', 'portrait'] : ['pixel art'], description: MEDIA_T.fixtureDescription,
     base_model: 'FLUX.2-klein-4B', license: i % 2 ? 'apache-2.0' : null,
-    also: i % 4 === 0 ? [{ source: alternate, id: otherId, name: MEDIA_T.fixtureModelName(i), url: `https://civitai.com/models/${8000 + i}`, downloads: 1200 + i, likes: 20 + i, age_days: i * 7 }] : [],
+    also: i % 4 === 0 ? [{ source: alternate, id: otherId, name: MEDIA_T.fixtureModelName(i), url: alternate === 'hf' ? `https://huggingface.co/fixture/model-${i}` : `https://civitai.com/models/${8000 + i}`, downloads: 1200 + i, likes: 20 + i, age_days: i * 7 }] : [],
   });
 }
 const FIXTURE_SIZE_HOST = { name: 'fixture-host', budget_mb: 12000 };

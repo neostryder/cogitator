@@ -1,6 +1,6 @@
 // Cogitator service worker. The shell loads from cache and refreshes behind the scenes; the fleet views fall back to the last
 // answer when the gateway cannot be reached. Inference traffic (/v1/) is never touched.
-const BUILD = 'c7f-search-1';
+const BUILD = 'c7f-search-2';
 const SHELL = 'cogitator-shell-c7e-' + BUILD;
 const DATA = 'cogitator-data';
 const SHELL_FILES = ['/', '/ui/cabinet.css', '/ui/cabinet.js', '/ui/views.js', '/ui/browse.js', '/ui/media.js', '/ui/search-table.js', '/ui/modelpage.js', '/ui/fixtures.js', '/ui/manifest.webmanifest', '/ui/icon-192.png', '/ui/fonts/fonts.css', '/ui/fonts/ibm-plex-sans.woff2', '/ui/fonts/ibm-plex-mono-400.woff2', '/ui/fonts/ibm-plex-mono-500.woff2', '/ui/fonts/marcellus-sc-400.woff2'];

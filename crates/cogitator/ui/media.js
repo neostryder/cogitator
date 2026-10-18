@@ -2,7 +2,7 @@
 // Everything is built with h(), so nothing from a model's own metadata is parsed as HTML.
 
 import { h, api, apiBlob, bytes, toast, mediaTasks, mediaTrending, mediaPicks, mediaSizes, mediaSimilar, mediaFixture } from '/ui/cabinet.js';
-import { SEARCH_T, whyMatched, decodeUrlState } from '/ui/search-table.js';
+import { SEARCH_T, markedText } from '/ui/search-table.js';
 import { MEDIA_T } from '/ui/fixtures.js';
 
 const EXTERNAL = { target: '_blank', rel: 'noopener noreferrer' };
@@ -372,48 +372,44 @@ class CabMediaTask extends CabMedia {
       const row = merged.get(item.id) || { ...item, windows: [], window_order: {} };
       row.windows.push(window);
       row.window_order[window] = index + 1;
+      if (item.week_rank != null) row.week_rank = item.week_rank;
+      if (item.month_rank != null) row.month_rank = item.month_rank;
       merged.set(item.id, row);
     }
     const rows = [...merged.values()];
     if (!rows.length) return h('div', { class: 'note' }, T.windowUnavailable, ' ', h('button', { type: 'button', onclick: () => this.loadTask() }, T.retry));
     const columns = [
-      { key: 'name', label: SEARCH_T.model, render: (row) => h('div', null,
-        h('a', { class: 'mp-name', href: modelAddress(row.id) }, row.name || row.id),
-        h('div', { class: 'muted mono mp-sub' }, row.maker || T.unknown),
-        whyMatched(row, table.query || state.query).length ? h('div', { class: 'muted mp-sub' }, whyMatched(row, table.query || state.query).join(' ')) : null,
-        (row.also || []).map((item) => h('div', { class: 'muted mp-sub' }, h('a', { href: item.url, ...EXTERNAL }, T.alsoOn(T.sources[item.source] || T.unknown))))) },
+      { key: 'name', label: SEARCH_T.model, render: (row, context) => h('div', null,
+        h('a', { class: 'mp-name', href: modelAddress(row.id) }, markedText(row.name || row.id, context.query, 'name')),
+        h('div', { class: 'muted mono mp-sub' }, markedText(row.maker || T.unknown, context.query, 'maker')),
+        context.why.length ? h('div', { class: 'muted mp-sub st-why' }, context.why.join(' ')) : null,
+        (row.also || []).map((item) => h('div', { class: 'muted mp-sub' }, h('a', { href: item.url, ...EXTERNAL }, T.alsoOn(SEARCH_T.sourceNames[item.source] || T.unknown)), item.size_bytes != null ? ' ' + bytes(item.size_bytes) : null))) },
       { key: 'source_label', label: SEARCH_T.source },
-      { key: 'kind', label: SEARCH_T.kind, render: (row) => h('span', { class: 'chip quiet' }, T.taskKinds[row.kind] || row.kind) },
-      { key: 'downloads', label: SEARCH_T.downloads, render: (row) => h('div', null, h('span', { class: 'mono' }, fmtN(row.downloads)), row.week_rank != null ? h('div', { class: 'muted mp-sub' }, T.weekRank(row.week_rank)) : null, row.month_rank != null ? h('div', { class: 'muted mp-sub' }, T.monthRank(row.month_rank)) : null) },
+      { key: 'kind', label: SEARCH_T.kind, render: (row) => h('span', { class: 'chip quiet' }, SEARCH_T.kindNames[row.kind] || row.kind) },
+      { key: 'downloads', label: SEARCH_T.downloads, render: (row) => h('div', null, h('span', { class: 'mono' }, fmtN(row.downloads)), row.week_rank != null ? h('div', { class: 'muted mp-sub' }, T.weekRank(row.week_rank)) : null, row.month_rank != null ? h('div', { class: 'muted mp-sub' }, T.monthRank(row.month_rank)) : null, (row.also || []).map((item) => h('div', { class: 'muted mp-sub' }, T.alsoOn(SEARCH_T.sourceNames[item.source] || T.unknown), ': ', fmtN(item.downloads), item.week_rank != null ? h('div', null, T.weekRank(item.week_rank)) : null, item.month_rank != null ? h('div', null, T.monthRank(item.month_rank)) : null))) },
       { key: 'size_bytes', label: SEARCH_T.size, render: (row) => modelSize(row.size) },
-      { key: 'likes', label: SEARCH_T.likes, render: (row) => h('span', { class: 'mono' }, fmtN(row.likes)) },
+      { key: 'likes', label: SEARCH_T.likes, render: (row) => h('div', null, h('span', { class: 'mono' }, fmtN(row.likes)), (row.also || []).map((item) => h('div', { class: 'muted mp-sub' }, T.alsoOn(SEARCH_T.sourceNames[item.source] || T.unknown), ': ', fmtN(item.likes)))) },
       { key: 'age_days', label: SEARCH_T.age, render: (row) => row.age_days == null ? T.unknown : T.ageDays(row.age_days) },
       { key: 'action', label: SEARCH_T.action, render: (row) => modelAction(this.models, row.id, this.task.runnable) },
     ];
-    const presets = Object.keys(T.windows).map((window) => ({ id: window, label: T.windows[window], window, sort: { key: 'window_order', dir: 'asc' } }));
+    const presets = Object.keys(T.windows).map((window) => ({ id: window, label: { now: SEARCH_T.trending, rising: SEARCH_T.rising, new: SEARCH_T.newReleases }[window], window, sort: { key: 'window_order', dir: 'asc' } }));
     presets.push({ id: 'all', label: SEARCH_T.all, window: 'all', sort: { key: 'downloads', dir: 'desc' } });
     const table = h('cab-search-table');
-    const state = decodeUrlState(location.hash.split('?')[1] || '');
     table.columns = columns;
-    table.rows = rows.map((row) => ({ ...row, size_bytes: row.size?.bytes, source_label: T.sources[row.source] || row.source }));
+    table.rows = rows.map((row) => ({ ...row, size_bytes: row.size?.bytes, source_label: SEARCH_T.sourceNames[row.source] || row.source }));
     table.facets = [
-      { key: 'source', label: SEARCH_T.facetSource, values: [...new Set(rows.map((row) => row.source))].map((value) => ({ value, key: 'source', label: T.sources[value] || value })) },
-      { key: 'kind', label: SEARCH_T.facetKind, values: [...new Set(rows.map((row) => row.kind))].map((value) => ({ value, key: 'kind', label: T.taskKinds[value] || value })) },
-      { key: 'fit', label: SEARCH_T.facetFit, values: [...new Set(rows.map((row) => row.size?.fit).filter(Boolean))].map((value) => ({ value, key: 'fit', label: T.fitPhrases[value] || value })) },
+      { key: 'source', label: SEARCH_T.facetSource, values: [...new Set(rows.map((row) => row.source))].map((value) => ({ value, key: 'source', label: SEARCH_T.sourceNames[value] || value })) },
+      { key: 'kind', label: SEARCH_T.facetKind, values: [...new Set(rows.map((row) => row.kind))].map((value) => ({ value, key: 'kind', label: SEARCH_T.kindNames[value] || value })) },
+      { key: 'fit', label: SEARCH_T.facetFit, values: [...new Set(rows.map((row) => row.size?.fit || 'unknown'))].map((value) => ({ value, key: 'fit', label: SEARCH_T.fitNames[value] || value })) },
       { key: 'age_days', label: SEARCH_T.facetAge, values: [{ id: 'under', key: 'age_days', exact: false, label: SEARCH_T.ageUnder30, max: 30 }, { id: 'middle', key: 'age_days', exact: false, label: SEARCH_T.age30to90, min: 30, max: 91 }, { id: 'over', key: 'age_days', exact: false, label: SEARCH_T.ageOver90, min: 91 }] },
     ];
     table.presets = presets;
-    table.query = state.query;
-    table.filters = state.filters;
-    table.activePreset = state.preset || 'now';
-    table.sort = state.sort || { key: 'window_order', dir: 'asc' };
-    table.hiddenColumns = state.hiddenColumns;
     table.semanticHook = (query, candidates) => mediaSimilar(query.slice(0, 200), candidates.map((row) => ({ id: row.id, text: Array.from([row.name, row.maker, ...(row.tags || []), row.base_model, row.description].filter(Boolean).join(' ')).slice(0, 800).join('') })));
     table.detail = (row) => h('section', { class: 'st-detail stack' },
-      h('h2', null, row.name), h('p', { class: 'muted' }, [row.maker, T.sources[row.source], T.taskKinds[row.kind] || row.kind, row.age_days == null ? T.unknown : T.ageDays(row.age_days), row.likes == null ? T.unknown : fmtN(row.likes), row.downloads == null ? T.unknown : fmtN(row.downloads)].filter(Boolean).join(', ')),
+      h('h2', null, row.name), h('p', { class: 'muted' }, [row.maker, SEARCH_T.sourceNames[row.source], SEARCH_T.kindNames[row.kind] || row.kind, row.age_days == null ? T.unknown : T.ageDays(row.age_days), SEARCH_T.likes + ': ' + fmtN(row.likes), SEARCH_T.downloads + ': ' + fmtN(row.downloads), row.window_order?.[table.window] == null ? null : SEARCH_T.rank(row.window_order[table.window])].filter(Boolean).join(', ')),
       row.thumbnail ? h('img', { src: row.thumbnail, alt: '', loading: 'lazy' }) : null,
-      h('div', null, h('h3', null, SEARCH_T.why), h('p', null, whyMatched(row, table.query || []).join(' '))),
-      h('div', null, h('h3', null, SEARCH_T.buildsFit(host?.name || T.unknown)), row.size ? h('p', null, `${row.size.build}: ${bytes(row.size.bytes)}. ${T.fitPhrases[row.size.fit] || T.fitPhrases.unknown}.`) : h('p', null, T.sizeUnknown), h('small', null, SEARCH_T.estimate)),
+      h('div', null, h('h3', null, SEARCH_T.why), table.why(row).map((reason) => h('p', null, reason))),
+      h('div', null, h('h3', null, SEARCH_T.buildsFit(host?.name || T.unknown)), row.size ? h('table', { class: 'st-builds' }, h('thead', null, h('tr', null, [SEARCH_T.build, SEARCH_T.size, SEARCH_T.fit].map((label) => h('th', { scope: 'col' }, label)))), h('tbody', null, h('tr', null, h('td', null, row.size.build), h('td', null, bytes(row.size.bytes)), h('td', null, SEARCH_T.fitNames[row.size.fit] || SEARCH_T.fitNames.unknown)))) : h('p', null, T.sizeUnknown), h('small', null, SEARCH_T.estimate)),
       row.tags?.length ? h('p', null, h('strong', null, SEARCH_T.tags + ': '), row.tags.join(', ')) : null,
       row.license ? h('p', null, h('strong', null, SEARCH_T.license + ': '), row.license) : null,
       row.base_model ? h('p', null, h('strong', null, SEARCH_T.baseModel + ': '), row.base_model) : null,
@@ -435,36 +431,6 @@ class CabMediaTask extends CabMedia {
       pick.machine_note ? h('div', null, h('h3', null, T.machineNote), h('p', { class: 'muted' }, pick.machine_note)) : null,
       selection.license_note ? h('div', null, h('h3', null, T.licenseNote), h('p', { class: 'muted' }, selection.license_note)) : null,
       h('div', { class: 'row' }, modelAction(this.models, pick.id, this.task.runnable)), contenders('alternatives', T.alternatives), contenders('newest', T.newest));
-  }
-
-  trendingSection(window) {
-    const list = this.now.get(window);
-    const rows = list?.items || [];
-    const available = Object.values(list?.sources || {}).some((state) => state === 'ok' || state === 'no-token');
-    const label = T.windows[window];
-    const table = rows.length ? h('div', { class: 'plate mp-scroll', tabindex: '0', role: 'region', 'aria-label': label },
-      h('table', { class: 'media-trending' },
-        h('thead', null, h('tr', null, Object.values(T.taskCols).map((text) => h('th', { scope: 'col' }, text)))),
-        h('tbody', null, rows.map((item) => {
-          const rank = (row) => {
-            const n = window === 'now' ? row.week_rank : row.month_rank;
-            return n == null ? null : h('div', { class: 'muted mp-sub' }, window === 'now' ? T.weekRank(n) : T.monthRank(n));
-          };
-          const others = item.also || [];
-          return h('tr', null,
-            h('td', null, h('a', { class: 'mp-name', href: modelAddress(item.id) }, item.name || item.id), h('div', { class: 'muted mono mp-sub' }, item.maker || T.unknown),
-              others.map((row) => h('div', { class: 'muted mp-sub' }, h('a', { href: row.url, ...EXTERNAL }, T.alsoOn(T.sources[row.source] || T.unknown)), row.size_bytes != null ? ' ' + bytes(row.size_bytes) : null))),
-            h('td', null, h('span', { class: 'chip quiet' }, T.sources[item.source] || T.unknown)),
-            h('td', null, h('span', { class: 'chip quiet' }, T.taskKinds[item.kind] || T.taskKinds.other)),
-            h('td', null, h('div', { style: others.length ? 'min-height:3em' : null }, h('span', { class: 'mono' }, fmtN(item.downloads)), rank(item)),
-              others.map((row) => h('div', { class: 'muted mp-sub', role: 'group', 'aria-label': T.alsoOn(T.sources[row.source] || T.unknown) }, h('span', { class: 'mono' }, fmtN(row.downloads)), rank(row)))),
-            h('td', null, modelSize(item.size)),
-            h('td', null, h('div', { class: 'mono', style: others.length ? 'min-height:3em' : null }, fmtN(item.likes)), others.map((row) => h('div', { class: 'muted mono mp-sub', role: 'group', 'aria-label': T.alsoOn(T.sources[row.source] || T.unknown) }, fmtN(row.likes)))),
-            h('td', { class: 'muted' }, item.age_days == null ? T.unknown : T.ageDays(item.age_days)),
-            h('td', null, modelAction(this.models, item.id, this.task.runnable)));
-        })))) : h('div', { class: 'note' }, T.noItems);
-    return h('section', { class: 'stack' }, h('h2', null, label),
-      !available ? h('div', { class: 'note' }, T.windowUnavailable, ' ', h('button', { type: 'button', onclick: () => this.loadTask() }, T.retry)) : null, table);
   }
 
   sourcesNote() {

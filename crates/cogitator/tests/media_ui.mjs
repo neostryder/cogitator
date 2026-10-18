@@ -110,6 +110,13 @@ const buttons = (root, label) => find(root, (node) => node.localName === 'button
 
 assert.equal(fixtures.FIXTURE_TASKS.tasks.length, 10);
 assert.equal(fixtures.FIXTURE_PICKS.version, 1);
+const demoRows = fixtures.FIXTURE_TRENDING['make-picture'].now.items;
+assert.ok(demoRows.length >= 30);
+assert.equal(new Set(demoRows.map((row) => row.source)).size, 2);
+assert.equal(new Set(demoRows.map((row) => row.size?.fit).filter(Boolean)).size, 5);
+assert.ok(demoRows.some((row) => row.also.length && row.tags?.length && row.base_model));
+assert.ok(demoRows.some((row) => row.license && row.description));
+assert.ok(demoRows.some((row) => search.matchRow(row, 'pixel') && !row.name.toLowerCase().includes('pixel') && !row.maker.toLowerCase().includes('pixel')));
 for (const windows of Object.values(fixtures.FIXTURE_TRENDING)) {
   assert.deepEqual(Object.keys(windows), ['now', 'rising', 'new']);
   assert.ok(Object.values(windows).every((list) => list.sources.huggingface === 'ok'));

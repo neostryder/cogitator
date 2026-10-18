@@ -133,7 +133,7 @@ fn from_disk(name: &str) -> Option<Asset> {
     let mime = match name {
         "index.html" => "text/html; charset=utf-8",
         "cabinet.css" => "text/css; charset=utf-8",
-        "cabinet.js" | "views.js" | "browse.js" | "media.js" | "modelpage.js" | "fixtures.js" | "sw.js" => "text/javascript; charset=utf-8",
+        "cabinet.js" | "views.js" | "browse.js" | "media.js" | "search-table.js" | "modelpage.js" | "fixtures.js" | "sw.js" => "text/javascript; charset=utf-8",
         "manifest.webmanifest" => "application/manifest+json",
         _ => return None,
     };

@@ -151,14 +151,15 @@ fn huggingface(record: &Value, at: u64) -> Result<Item, SourceError> {
     let tags: Vec<String> = record["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|tag| !["base_model:", "license:", "region:"].iter().any(|prefix| tag.starts_with(prefix)) && *tag != "endpoints_compatible").map(str::to_string).collect();
     let base_model = record["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).find_map(|tag| tag.strip_prefix("base_model:").filter(|value| !value.is_empty()).map(str::to_string)).or_else(|| record["cardData"]["base_model"].as_str().map(str::to_string)).or_else(|| record["cardData"]["base_model"].as_array().and_then(|items| items.first()).and_then(Value::as_str).map(str::to_string));
     let license = string(&record["cardData"], "license").or_else(|| record["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).find_map(|tag| tag.strip_prefix("license:").map(str::to_string)));
-    Ok(Item { id: variant.id, source: "hf".into(), name: variant.name, maker: variant.maker, url: variant.url, kind: kind.into(), downloads: record["downloadsAllTime"].as_u64(), likes: variant.likes, age_days: age(record["createdAt"].as_str(), at), week_rank: None, month_rank: None, thumbnail: None, size: None, also: Vec::new(), tags, description: None, base_model, license })
+    let description = string(record, "description").map(|value| clean_description(&value)).filter(|value| !value.is_empty());
+    Ok(Item { id: variant.id, source: "hf".into(), name: variant.name, maker: variant.maker, url: variant.url, kind: kind.into(), downloads: record["downloadsAllTime"].as_u64(), likes: variant.likes, age_days: age(record["createdAt"].as_str(), at), week_rank: None, month_rank: None, thumbnail: None, size: None, also: Vec::new(), tags, description, base_model, license })
 }
 
 fn clean_description(value: &str) -> String {
     let mut text = String::new();
     let mut in_tag = false;
     for ch in value.chars() {
-        match ch { '<' => in_tag = true, '>' => in_tag = false, _ if !in_tag => text.push(ch), _ => {} }
+        match ch { '<' => { in_tag = true; text.push(' '); }, '>' => in_tag = false, _ if !in_tag => text.push(ch), _ => {} }
     }
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.chars().count() <= 400 { return text }
@@ -383,6 +384,10 @@ mod tests {
         assert!(hf_row.tags.contains(&"text-to-image".to_string()));
         assert_eq!(hf_row.base_model.as_deref(), Some("Qwen/Qwen-Image-2.1"));
         assert_eq!(hf_row.license.as_deref(), Some("apache-2.0"));
+        assert!(hf_row.description.is_none());
+        let mut hf_prose = hf();
+        hf_prose["description"] = json!("<p>One paragraph.</p><p>Another paragraph.</p>");
+        assert_eq!(huggingface(&hf_prose, now()).unwrap().description.as_deref(), Some("One paragraph. Another paragraph."));
         let hf_empty = huggingface(&json!({"id": "owner/empty"}), now()).unwrap();
         assert!(hf_empty.tags.is_empty() && hf_empty.description.is_none() && hf_empty.base_model.is_none() && hf_empty.license.is_none());
 
@@ -393,6 +398,7 @@ mod tests {
         let civ_empty = civitai(&json!({"id": 1, "name": "Empty"}), now()).unwrap();
         assert!(civ_empty.tags.is_empty() && civ_empty.description.is_none() && civ_empty.base_model.is_none() && civ_empty.license.is_none());
         assert_eq!(clean_description("<p>two words</p>"), "two words");
+        assert_eq!(clean_description("<p>two</p><p>words</p>"), "two words");
         assert!(clean_description(&"word ".repeat(100)).chars().count() <= 400);
     }
 

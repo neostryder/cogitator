@@ -131,7 +131,15 @@ async fn transcribe(State(Fake { name, .. }): State<Fake>, body: axum::body::Byt
 }
 
 async fn embeddings(State(Fake { name, .. }): State<Fake>, Json(body): Json<Value>) -> Json<Value> {
-    Json(json!({"model": body.get("model"), "served_by": name, "data": [{"embedding": [0.1, 0.2, 0.3]}]}))
+    let inputs = body["input"].as_array().cloned().unwrap_or_else(|| vec![body["input"].clone()]);
+    let data: Vec<_> = inputs.iter().enumerate().map(|(index, input)| {
+        let mut vector = [0_u32; 26];
+        for byte in input.as_str().unwrap_or_default().to_ascii_lowercase().bytes().filter(u8::is_ascii_lowercase) {
+            vector[(byte - b'a') as usize] += 1;
+        }
+        json!({"index": index, "embedding": vector})
+    }).collect();
+    Json(json!({"model": body.get("model"), "served_by": name, "data": data}))
 }
 
 /// One job in the pretend ComfyUI. A prompt containing "slow" takes three seconds (long enough to cancel), one containing

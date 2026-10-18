@@ -54,6 +54,49 @@ fn role(name: &str, chain: &[&str]) -> RoleConfig {
     RoleConfig { name: name.into(), chain: chain.iter().map(|c| c.to_string()).collect(), degrade: Default::default(), spread: false }
 }
 
+#[tokio::test]
+async fn media_similar_ranks_with_the_embed_role_and_validates_requests() {
+    let h = start_with("similar-embed", vec![engine("vectors", 1000, 1, 600)], vec![role("embed", &["vectors"])]).await;
+    let path = format!("{}/api/v1/media/similar", h.base);
+    let body = json!({"query": "portrait", "items": [{"id": "same", "text": "portrait"}, {"id": "near", "text": "portrait art"}, {"id": "far", "text": "zzz"}]});
+    assert_eq!(h.client.post(&path).json(&body).send().await.unwrap().status(), 401);
+    assert_eq!(h.client.post(&path).bearer_auth("invalid").json(&body).send().await.unwrap().status(), 401);
+    for _ in 0..2 {
+        let response = h.client.post(&path).bearer_auth(&h.infer).json(&body).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let value: Value = response.json().await.unwrap();
+        assert_eq!(value["available"], true);
+        let scores = &value["scores"];
+        assert_eq!(scores["same"], 1.0);
+        assert!(scores["same"].as_f64().unwrap() > scores["near"].as_f64().unwrap());
+        assert!(scores["near"].as_f64().unwrap() > scores["far"].as_f64().unwrap());
+        assert_eq!(scores["far"], 0.0);
+    }
+    for invalid in [json!({}), json!({"query": "", "items": []}), json!({"query": "q".repeat(201), "items": [{"id": "a", "text": "a"}]}), json!({"query": "q", "items": vec![json!({"id": "a", "text": "a"}); 201]}), json!({"query": "q", "items": [{"id": "a", "text": "x".repeat(801)}]}), json!({"query": 1, "items": []})] {
+        let response = h.client.post(&path).bearer_auth(&h.infer).json(&invalid).send().await.unwrap();
+        assert_eq!(response.status(), 400);
+        let error: Value = response.json().await.unwrap();
+        assert!(error["error"]["message"].is_string());
+        assert!(error["error"]["code"].is_string());
+    }
+    let malformed = h.client.post(&path).bearer_auth(&h.infer).header("content-type", "application/json").body("{").send().await.unwrap();
+    assert_eq!(malformed.status(), 400);
+    let asset = h.client.get(format!("{}/ui/search-table.js", h.base)).send().await.unwrap();
+    assert_eq!(asset.status(), 200);
+    assert!(asset.text().await.unwrap().contains("export class CabSearchTable"));
+    h.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn media_similar_reports_unreachable_embeddings_without_an_error() {
+    let mut broken = engine("unreachable", 1000, 1, 600);
+    broken.command = "./missing-embedding-engine".into();
+    let h = start_with("similar-unreachable", vec![broken], vec![role("embed", &["unreachable"])]).await;
+    let response = h.client.post(format!("{}/api/v1/media/similar", h.base)).bearer_auth(&h.infer).json(&json!({"query": "portrait", "items": [{"id": "a", "text": "portrait"}]})).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.json::<Value>().await.unwrap(), json!({"available": false, "scores": {}}));
+}
+
 async fn start_with(tag: &str, engines: Vec<EngineConfig>, roles: Vec<RoleConfig>) -> Harness {
     start_full(tag, engines, roles, Default::default()).await
 }

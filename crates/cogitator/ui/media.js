@@ -365,10 +365,13 @@ class CabMediaTask extends CabMedia {
   drawTask() {
     if (!this.task) return this.body.replaceChildren(h('div', { class: 'note' }, T.taskMissing), retryNote(() => this.loadTask()));
     const host = [...this.now.values()].find((list) => list?.host)?.host || this.sizes?.host;
+    const field = this.searchTable?.searchInput, typing = field && document.activeElement === field, caret = typing ? [field.selectionStart, field.selectionEnd] : null;
     this.body.replaceChildren(...[
       h('div', null, h('h1', null, this.task.label), h('p', { class: 'muted' }, this.task.blurb), !this.task.runnable ? h('span', { class: 'chip quiet' }, T.browseOnly) : null),
       this.fixtureNote(), this.pickSection(), host ? h('p', { class: 'muted' }, T.sizedFor(host.name)) : null, this.searchSection(),
       this.sourcesNote()].filter(Boolean));
+    const next = this.searchTable?.searchInput;
+    if (typing && next) { next.focus({ preventScroll: true }); next.setSelectionRange?.(...caret); }
   }
 
   searchSection() {

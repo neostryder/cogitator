@@ -42,6 +42,7 @@ class Element {
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   click() { for (const fn of this.listeners.click || []) fn({ target: this, preventDefault() {} }); }
   scrollIntoView() {}
+  focus() { document.activeElement = this; }
 }
 
 function find(root, predicate) {
@@ -308,6 +309,9 @@ taskTable.draft = 'por';
 task.drawTask();
 assert.equal(find(task, (node) => node.localName === 'cab-search-table')[0], taskTable);
 assert.equal(taskTable.query[0].value, 'portrait');
+taskTable.searchInput.focus();
+task.drawTask();
+assert.equal(document.activeElement, taskTable.searchInput);
 task.searchActivity(true);
 assert.ok(find(task, (node) => node.className.includes('media-pick-bar')).length);
 assert.ok(buttons(task, T.showPicks).length);

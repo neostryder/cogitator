@@ -7,6 +7,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -57,6 +58,8 @@ pub struct Item {
     pub url: String,
     pub kind: String,
     pub downloads: Option<u64>,
+    pub downloads_total: Option<u64>,
+    pub momentum: Option<f64>,
     pub likes: Option<u64>,
     pub trend_score: Option<f64>,
     pub age_days: Option<u64>,
@@ -83,7 +86,7 @@ pub struct TrendingResponse {
 
 struct Activity {
     item: Item,
-    cumulative: Option<u64>,
+    signal: Option<u64>,
     updated_days: Option<u64>,
 }
 
@@ -151,6 +154,13 @@ fn age(value: Option<&str>, at: u64) -> Option<u64> {
     value.and_then(timestamp).map(|t| at.saturating_sub(t) / DAY)
 }
 
+fn momentum(downloads: Option<u64>, total: Option<u64>) -> Option<f64> {
+    let total = total?;
+    let downloads = downloads?;
+    if total == 0 { return None }
+    Some((downloads as f64 / total as f64).clamp(0.0, 1.0))
+}
+
 fn huggingface(record: &Value, at: u64) -> Result<Activity, SourceError> {
     let variant = crate::sources::normalize_huggingface(record, None, "")?;
     let relation = record["cardData"]["base_model_relation"].as_str();
@@ -158,9 +168,9 @@ fn huggingface(record: &Value, at: u64) -> Result<Activity, SourceError> {
     let derivative = variant.base.as_deref().is_some_and(|base| Some(base) != record["id"].as_str()) || record["base_model"].as_str().is_some_and(|base| Some(base) != record["id"].as_str()) || record["base_model"].as_array().is_some_and(|parents| parents.iter().filter_map(Value::as_str).any(|base| Some(base) != record["id"].as_str())) || relation.is_some_and(|r| ["finetune", "merge", "adapter", "quantized"].contains(&r)) || variant.tags.iter().any(|t| ["finetune", "merge", "adapter", "quantized"].iter().any(|r| t.starts_with(&format!("base_model:{r}:"))));
     let kind = if derivative { "finetune" } else if carries_base || relation == Some("base") { "base" } else { "other" };
     Ok(Activity {
-        cumulative: record["downloadsAllTime"].as_u64(),
+        signal: None,
         updated_days: age(record["lastModified"].as_str(), at),
-        item: Item { id: variant.id, source: "hf".into(), name: variant.name, maker: variant.maker, url: variant.url, kind: kind.into(), downloads: variant.downloads, likes: variant.likes, trend_score: record["trendingScore"].as_f64().filter(|n| n.is_finite()), age_days: age(record["createdAt"].as_str(), at), change: Change::default(), thumbnail: None },
+        item: Item { id: variant.id, source: "hf".into(), name: variant.name, maker: variant.maker, url: variant.url, kind: kind.into(), downloads: variant.downloads, downloads_total: record["downloadsAllTime"].as_u64(), momentum: momentum(variant.downloads, record["downloadsAllTime"].as_u64()), likes: variant.likes, trend_score: record["trendingScore"].as_f64().filter(|n| n.is_finite()), age_days: age(record["createdAt"].as_str(), at), change: Change::default(), thumbnail: None },
     })
 }
 
@@ -168,55 +178,106 @@ fn civitai(record: &Value, at: u64) -> Result<Activity, SourceError> {
     let id = record["id"].as_u64().ok_or(SourceError::Data)?;
     let name = string(record, "name").ok_or(SourceError::Data)?;
     let newest = record["modelVersions"].as_array().into_iter().flatten().max_by_key(|v| v["publishedAt"].as_str().and_then(timestamp));
-    let created = newest.and_then(|v| v["publishedAt"].as_str());
+    let created = record["modelVersions"].as_array().into_iter().flatten().filter_map(|v| v["publishedAt"].as_str().and_then(timestamp)).min();
     Ok(Activity {
-        cumulative: None,
-        updated_days: age(created, at),
-        item: Item { id: format!("civitai:{id}"), source: "civitai".into(), name, maker: string(&record["creator"], "username"), url: format!("https://civitai.com/models/{id}"), kind: if record["type"].as_str() == Some("LORA") { "lora" } else { "other" }.into(), downloads: record["stats"]["downloadCount"].as_u64(), likes: record["stats"]["thumbsUpCount"].as_u64(), trend_score: None, age_days: age(created, at), change: Change::default(), thumbnail: newest.and_then(|v| v["images"].as_array()?.first()).and_then(|v| string(v, "url")) },
+        signal: record["stats"]["downloadCount"].as_u64(),
+        updated_days: age(newest.and_then(|v| v["publishedAt"].as_str()), at),
+        item: Item { id: format!("civitai:{id}"), source: "civitai".into(), name, maker: string(&record["creator"], "username"), url: format!("https://civitai.com/models/{id}"), kind: if record["type"].as_str() == Some("LORA") { "lora" } else { "other" }.into(), downloads: record["stats"]["downloadCount"].as_u64(), downloads_total: None, momentum: None, likes: record["stats"]["thumbsUpCount"].as_u64(), trend_score: None, age_days: created.map(|t| at.saturating_sub(t) / DAY), change: Change::default(), thumbnail: newest.and_then(|v| v["images"].as_array()?.first()).and_then(|v| string(v, "url")) },
     })
 }
 
 fn score(activity: &Activity) -> f64 {
     let item = &activity.item;
-    let signal = if item.source == "hf" { item.trend_score.unwrap_or(0.0).max(0.0).ln_1p() } else { (item.downloads.unwrap_or(0) as f64).ln_1p() };
+    let signal = if item.source == "hf" { item.trend_score.unwrap_or(0.0).max(0.0).ln_1p() } else { (activity.signal.unwrap_or(0) as f64).ln_1p() };
     signal + activity.updated_days.map_or(0.0, |d| 2.0 / (1.0 + d as f64 / 7.0)) + item.age_days.map_or(0.0, |d| 1.0 / (1.0 + d as f64 / 30.0))
 }
 
-fn ranked(items: Vec<Activity>, monthly: bool, limit: usize) -> Vec<Activity> {
+fn ranked(items: Vec<Activity>, window: &str, limit: usize) -> Vec<Activity> {
     let mut unique = BTreeMap::new();
     for item in items {
         unique.entry(item.item.id.clone()).or_insert(item);
     }
-    let mut items: Vec<Activity> = unique.into_values().collect();
+    let mut items: Vec<Activity> = unique.into_values().filter(|a| match window {
+        "rising" => a.item.age_days.is_some_and(|d| d > 30) && a.item.momentum.is_some(),
+        "new" => a.item.age_days.is_some_and(|d| d <= 30),
+        _ => true,
+    }).collect();
+    let rising_score = |a: &Activity| a.item.momentum.unwrap_or(0.0) * (a.item.downloads.unwrap_or(0) as f64).ln_1p();
     items.sort_by(|a, b| {
-        if monthly { b.item.downloads.cmp(&a.item.downloads) } else { score(b).total_cmp(&score(a)) }.then_with(|| a.item.id.cmp(&b.item.id))
+        match window {
+            "rising" => rising_score(b).total_cmp(&rising_score(a)),
+            "new" | "snapshot" => b.item.downloads.cmp(&a.item.downloads),
+            _ => score(b).total_cmp(&score(a)),
+        }.then_with(|| a.item.id.cmp(&b.item.id))
     });
     items.truncate(limit);
     items
 }
 
-async fn activity(client: &SourceClient, task: &Task, monthly: bool, limit: usize) -> (Vec<Activity>, SourceStatus) {
+async fn activity(client: &SourceClient, task: &Task, window: &str, limit: usize) -> (Vec<Activity>, SourceStatus) {
     let mut items = Vec::new();
     let mut sources = SourceStatus { huggingface: "off".into(), civitai: "off".into() };
     let at = now();
-    for (civ, tags) in [(false, task.hf_pipeline_tags), (true, task.civitai_types)] {
-        if tags.is_empty() { continue }
-        let mut ok = true;
-        for tag in tags {
-            match client.trending_query(tag, civ, monthly, limit).await {
-                Ok(rows) => for row in rows {
-                    match if civ { civitai(&row, at) } else { huggingface(&row, at) } {
-                        Ok(item) => items.push(item),
-                        Err(_) => ok = false,
+    let pool = if window == "snapshot" { limit } else { 100 };
+    if !task.hf_pipeline_tags.is_empty() {
+        let mut answered = false;
+        let mut failed = false;
+        let orders: &[&str] = match window { "now" => &["now"], "new" => &["month", "now"], _ => &["month"] };
+        for tag in task.hf_pipeline_tags {
+            for order in orders {
+                if let Ok(rows) = client.trending_query(tag, false, order, pool).await {
+                    answered = true;
+                    for row in rows {
+                        match huggingface(&row, at) { Ok(row) => items.push(row), Err(_) => failed = true }
                     }
-                },
-                Err(_) => ok = false,
+                } else { failed = true; }
             }
         }
-        let status = if !ok { "error" } else if civ { client.civitai_status() } else { "ok" };
-        if civ { sources.civitai = status.into(); } else { sources.huggingface = status.into(); }
+        sources.huggingface = if answered && !(window == "snapshot" && failed) { "ok" } else { "error" }.into();
     }
-    (ranked(items, monthly, limit), sources)
+    if !task.civitai_types.is_empty() {
+        let mut candidates = BTreeMap::new();
+        let mut monthly = BTreeMap::new();
+        let mut answered = false;
+        let mut failed = false;
+        let orders: &[&str] = match window { "now" => &["now", "month"], "new" => &["month", "new"], _ => &["month"] };
+        for tag in task.civitai_types {
+            for order in orders {
+                if let Ok(rows) = client.trending_query(tag, true, order, pool).await {
+                    if *order != "month" || window != "now" { answered = true; }
+                    for row in rows {
+                        let row = match civitai(&row, at) { Ok(row) => row, Err(_) => { failed = true; continue } };
+                        if window == "now" && *order == "month" {
+                            monthly.insert(row.item.id, row.item.downloads);
+                        } else {
+                            candidates.entry(row.item.id.clone()).or_insert(row);
+                        }
+                    }
+                } else { failed = true; }
+            }
+        }
+        let mut candidates: Vec<_> = candidates.into_values().collect();
+        if window == "now" {
+            for row in &mut candidates {
+                row.item.downloads = monthly.get(&row.item.id).copied().flatten();
+            }
+        } else if window == "rising" && !candidates.is_empty() {
+            candidates.sort_by(|a, b| b.item.downloads.cmp(&a.item.downloads).then_with(|| a.item.id.cmp(&b.item.id)));
+            candidates.truncate(40);
+            let results = stream::iter(candidates.into_iter().map(|mut row| async move {
+                let detail = detail(client, &row.item.id).await?;
+                row.item.downloads_total = detail.item.downloads_total;
+                row.item.momentum = momentum(row.item.downloads, row.item.downloads_total);
+                row.item.age_days = detail.item.age_days;
+                Ok::<_, SourceError>(row)
+            })).buffer_unordered(4).collect::<Vec<_>>().await;
+            answered = results.iter().any(Result::is_ok);
+            candidates = results.into_iter().filter_map(Result::ok).collect();
+        }
+        sources.civitai = if answered && !(window == "snapshot" && failed) { client.civitai_status() } else { "error" }.into();
+        items.extend(candidates);
+    }
+    (ranked(items, window, limit), sources)
 }
 
 pub fn store_dir(manager: &Manager) -> PathBuf {
@@ -304,8 +365,7 @@ fn difference(new: Option<u64>, old: Option<u64>) -> Option<i64> {
 fn changes(snapshots: &[(u64, Snapshot)], task: &str, today: u64) -> (BTreeMap<String, Change>, Status) {
     let days: Vec<_> = snapshots.iter().filter(|(d, s)| *d >= today.saturating_sub(90) && *d <= today && s.tasks.contains_key(task)).collect();
     let since = days.first().map(|(d, _)| d * DAY);
-    let span = days.first().zip(days.last()).map_or(0, |(first, last)| last.0.saturating_sub(first.0));
-    let status = Status { state: if days.len() >= 2 && span >= 90 { "ok" } else { "collecting" }.into(), since, days_collected: days.len() };
+    let status = Status { state: "unavailable".into(), since, days_collected: days.len() };
     let mut changes = BTreeMap::new();
     if days.len() < 2 { return (changes, status) }
     let old: BTreeMap<_, _> = days[0].1.tasks[task].iter().map(|c| (c.id.as_str(), c)).collect();
@@ -319,13 +379,12 @@ fn changes(snapshots: &[(u64, Snapshot)], task: &str, today: u64) -> (BTreeMap<S
 
 async fn detail(client: &SourceClient, id: &str) -> Result<Activity, SourceError> {
     if let Some(repo) = id.strip_prefix("hf:") {
-        if client.backing_off(false) { return Err(SourceError::Request) }
         huggingface(&client.huggingface_model(repo).await?, now())
     } else if let Some(id) = id.strip_prefix("civitai:").and_then(|id| id.parse::<u64>().ok()) {
-        if client.backing_off(true) { return Err(SourceError::Request) }
         let record = client.civitai_model(id).await?;
         let mut result = civitai(&record, now())?;
-        result.cumulative = result.item.downloads;
+        result.item.downloads_total = result.item.downloads;
+        result.item.downloads = None;
         Ok(result)
     } else {
         Err(SourceError::Invalid)
@@ -334,35 +393,23 @@ async fn detail(client: &SourceClient, id: &str) -> Result<Activity, SourceError
 
 async fn query(client: Option<&SourceClient>, store: &Path, task: &Task, window: &str, limit: usize) -> TrendingResponse {
     let mut result = TrendingResponse { task: task.id.into(), window: window.into(), items: Vec::new(), status: Status { state: "unavailable".into(), since: None, days_collected: 0 }, fetched_at: now(), sources: SourceStatus { huggingface: if client.is_some() { "off" } else { "error" }.into(), civitai: if client.is_none() && !task.civitai_types.is_empty() { "error" } else { "off" }.into() } };
-    if window == "90d" {
-        let today = result.fetched_at / DAY;
-        let Ok(snapshots) = SnapshotStore::new(store).read(today).await else { return result };
-        let (changes, status) = changes(&snapshots, task.id, today);
-        result.status = status;
-        let mut ordered: Vec<_> = changes.into_iter().filter(|(_, c)| c.downloads.is_some()).collect();
-        ordered.sort_by(|a, b| b.1.downloads.cmp(&a.1.downloads).then_with(|| a.0.cmp(&b.0)));
-        if let Some(client) = client {
-            for (id, change) in ordered.into_iter().take(limit) {
-                let civ = id.starts_with("civitai:");
-                let status = if civ { &mut result.sources.civitai } else { &mut result.sources.huggingface };
-                match detail(client, &id).await {
-                    Ok(mut row) => {
-                        row.item.change = change;
-                        // Snapshot deltas describe the period; detail counters have a different scope.
-                        row.item.downloads = None;
-                        if *status != "error" { *status = if civ { client.civitai_status() } else { "ok" }.into(); }
-                        result.items.push(row.item);
-                    }
-                    Err(_) => *status = "error".into(),
-                }
-            }
+    let today = result.fetched_at / DAY;
+    let history = match SnapshotStore::new(store).read(today).await {
+        Ok(snapshots) => {
+            let (history, status) = changes(&snapshots, task.id, today);
+            result.status = status;
+            history
         }
-        if result.items.is_empty() && (result.sources.huggingface == "error" || result.sources.civitai == "error") { result.status.state = "unavailable".into(); }
-    } else if let Some(client) = client {
-        let (items, sources) = activity(client, task, window == "30d", limit).await;
+        Err(_) => BTreeMap::new(),
+    };
+    if let Some(client) = client {
+        let (items, sources) = activity(client, task, window, limit).await;
         result.status.state = if sources.huggingface == "ok" || ["ok", "no-token"].contains(&sources.civitai.as_str()) { "ok" } else { "unavailable" }.into();
         result.sources = sources;
-        result.items = items.into_iter().map(|a| a.item).collect();
+        result.items = items.into_iter().map(|mut a| {
+            a.item.change = history.get(&a.item.id).cloned().unwrap_or_default();
+            a.item
+        }).collect();
     }
     result
 }
@@ -379,12 +426,12 @@ async fn take_snapshot(client: &SourceClient, store: &Path, today: u64) -> std::
     let mut tasks = BTreeMap::new();
     for task in TASKS {
         if client.backing_off(false) || client.backing_off(true) { return Ok(()) }
-        let (items, sources) = activity(client, task, true, top).await;
+        let (items, sources) = activity(client, task, "snapshot", top).await;
         if sources.huggingface == "error" || sources.civitai == "error" { return Err(std::io::Error::other("could not read source data for the trending snapshot")) }
         let mut counters = Vec::new();
         for mut row in items {
             if row.item.source == "civitai" { row = detail(client, &row.item.id).await.map_err(|_| std::io::Error::other("could not read source data for the trending snapshot"))?; }
-            counters.push(Counter { id: row.item.id, downloads: row.cumulative, likes: row.item.likes });
+            counters.push(Counter { id: row.item.id, downloads: if row.item.source == "hf" { row.item.downloads } else { row.item.downloads_total }, likes: row.item.likes });
         }
         tasks.insert(task.id.into(), counters);
     }
@@ -467,12 +514,12 @@ pub(crate) async fn trending_route(State(state): State<AppState>, Query(params):
     let window = params.get("window").map(String::as_str).unwrap_or("now");
     let limit = params.get("limit").map_or(Ok(12), |n| n.parse::<usize>());
     let (Some(task), Ok(limit @ 1..=50)) = (task, limit) else { return invalid_query() };
-    if !["now", "30d", "90d"].contains(&window) { return invalid_query() }
+    if !["now", "rising", "new"].contains(&window) { return invalid_query() }
     Json(query(state.sources.as_deref(), &store_dir(&state.manager), task, window, limit).await).into_response()
 }
 
 fn invalid_query() -> Response {
-    (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "This trending query is invalid. Send a listed task, a window of now, 30d, or 90d, and a limit from 1 to 50.", "code": "source_error"}}))).into_response()
+    (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "This trending query is invalid. Send a listed task, a window of now, rising, or new, and a limit from 1 to 50.", "code": "source_error"}}))).into_response()
 }
 
 pub(crate) async fn picks_route(State(state): State<AppState>) -> impl IntoResponse {
@@ -494,6 +541,7 @@ mod tests {
 
     fn hf() -> Value { serde_json::from_str::<Value>(HF).unwrap()[0].clone() }
     fn civ() -> Value { serde_json::from_str::<Value>(CIV).unwrap()["items"][0].clone() }
+    fn civ_detail() -> Value { serde_json::from_str::<Value>(CIV).unwrap()["detail"].clone() }
 
     #[test]
     fn task_table_matches_the_shared_contract() {
@@ -518,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn recorded_payloads_keep_identity_counts_and_newest_version() {
+    fn recorded_payloads_keep_normalized_counts_and_earliest_release() {
         let at = timestamp("2026-10-17T00:00:00Z").unwrap();
         let row = huggingface(&hf(), at).unwrap();
         assert_eq!(row.item.id, "hf:abenzerps/Qwen-Image-2.1-Uncensored-Quantized");
@@ -526,7 +574,8 @@ mod tests {
         assert_eq!(row.item.kind, "finetune");
         assert_eq!(row.item.maker.as_deref(), Some("abenzerps"));
         assert_eq!(row.item.downloads, Some(2571722));
-        assert_eq!(row.cumulative, Some(2571722));
+        assert_eq!(row.item.downloads_total, Some(2571722));
+        assert_eq!(row.item.momentum, Some(1.0));
         assert_eq!(row.item.trend_score, Some(422.0));
         assert_eq!(row.item.age_days, Some(26));
         let mut record = civ();
@@ -536,7 +585,10 @@ mod tests {
         assert_eq!(row.item.url, "https://civitai.com/models/934764");
         assert_eq!(row.item.downloads, Some(253413));
         assert_eq!(row.item.likes, Some(11751));
-        assert_eq!(row.item.age_days, Some(20));
+        assert_eq!(row.item.age_days, Some(33));
+        assert_eq!(row.updated_days, Some(20));
+        assert_eq!(row.item.downloads_total, None);
+        assert_eq!(row.item.momentum, None);
         assert!(row.item.thumbnail.as_ref().unwrap().ends_with("143880250.jpeg"));
         record["type"] = json!("LORA");
         assert_eq!(civitai(&record, at).unwrap().item.kind, "lora");
@@ -547,7 +599,7 @@ mod tests {
         assert_eq!(huggingface(&json!({"id": "owner/model", "tags": ["base_model:finetune:owner/base"]}), at).unwrap().item.kind, "finetune");
         assert_eq!(huggingface(&json!({"id": "owner/base", "cardData": {"base_model": "owner/base"}}), at).unwrap().item.kind, "base");
         let value = serde_json::to_value(row.item.clone()).unwrap();
-        assert_eq!(value.as_object().unwrap().keys().map(String::as_str).collect::<BTreeSet<_>>(), ["id", "source", "name", "maker", "url", "kind", "downloads", "likes", "trend_score", "age_days", "change", "thumbnail"].into_iter().collect());
+        assert_eq!(value.as_object().unwrap().keys().map(String::as_str).collect::<BTreeSet<_>>(), ["id", "source", "name", "maker", "url", "kind", "downloads", "downloads_total", "momentum", "likes", "trend_score", "age_days", "change", "thumbnail"].into_iter().collect());
     }
 
     #[test]
@@ -561,13 +613,42 @@ mod tests {
         fresh["id"] = json!("owner/fresh");
         fresh["createdAt"] = json!("2026-10-17T00:00:00Z");
         fresh["lastModified"] = fresh["createdAt"].clone();
-        let rows = ranked(vec![huggingface(&older, at).unwrap(), huggingface(&fresh, at).unwrap(), huggingface(&fresh, at).unwrap()], false, 50);
+        let rows = ranked(vec![huggingface(&older, at).unwrap(), huggingface(&fresh, at).unwrap(), huggingface(&fresh, at).unwrap()], "now", 50);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].item.id, "hf:owner/fresh");
-        let rows = ranked(vec![civitai(&civ(), at).unwrap(), huggingface(&hf(), at).unwrap()], true, 12);
+        let rows = ranked(vec![civitai(&civ(), at).unwrap(), huggingface(&hf(), at).unwrap()], "snapshot", 12);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].item.source, "hf");
-        assert_eq!(ranked(rows, true, 1).len(), 1);
+        assert_eq!(ranked(rows, "snapshot", 1).len(), 1);
+    }
+
+    #[test]
+    fn rising_rewards_momentum_and_new_includes_the_thirtieth_day() {
+        let at = timestamp("2026-10-17T00:00:00Z").unwrap();
+        let old = json!({"id": "owner/old", "createdAt": "2023-01-01T00:00:00Z", "downloads": 4270000, "downloadsAllTime": 127000000});
+        let recent = json!({"id": "owner/recent", "createdAt": "2026-09-01T00:00:00Z", "downloads": 62000, "downloadsAllTime": 100000});
+        let young = json!({"id": "owner/young", "createdAt": "2026-09-17T00:00:00Z", "downloads": 5000, "downloadsAllTime": 5000});
+        let missing = json!({"id": "owner/missing", "createdAt": "2020-01-01T00:00:00Z", "downloads": 10000});
+        let rows = || [&old, &young, &recent, &missing].into_iter().map(|v| huggingface(v, at).unwrap()).collect();
+        let rising = ranked(rows(), "rising", 50);
+        assert_eq!(rising.iter().map(|a| a.item.id.as_str()).collect::<Vec<_>>(), ["hf:owner/recent", "hf:owner/old"]);
+        let new = ranked(rows(), "new", 50);
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].item.id, "hf:owner/young");
+        assert_eq!(new[0].item.age_days, Some(30));
+        assert_eq!(momentum(Some(200), Some(100)), Some(1.0));
+        assert_eq!(momentum(Some(0), Some(100)), Some(0.0));
+        assert_eq!(momentum(Some(0), Some(0)), None);
+        assert_eq!(momentum(None, Some(100)), None);
+        assert_eq!(momentum(Some(100), None), None);
+    }
+
+    #[test]
+    fn new_sorts_unknown_downloads_last_and_breaks_ties_by_id() {
+        let at = timestamp("2026-10-17T00:00:00Z").unwrap();
+        let rows = ["z", "b", "a"].map(|id| huggingface(&json!({"id": format!("owner/{id}"), "createdAt": "2026-10-01T00:00:00Z", "downloads": if id == "z" { None } else { Some(100) }}), at).unwrap());
+        let new = ranked(rows.into(), "new", 50);
+        assert_eq!(new.iter().map(|a| a.item.id.as_str()).collect::<Vec<_>>(), ["hf:owner/a", "hf:owner/b", "hf:owner/z"]);
     }
 
     fn snapshot(day: u64, downloads: Option<u64>, likes: u64) -> Snapshot {
@@ -596,7 +677,7 @@ mod tests {
         let rows = store.read(today).await.unwrap();
         assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), vec![today - 90, today]);
         let (changes, status) = changes(&rows, "make-picture", today);
-        assert_eq!(status.state, "ok");
+        assert_eq!(status.state, "unavailable");
         assert_eq!(status.days_collected, 2);
         assert_eq!(status.since, Some((today - 90) * DAY));
         assert_eq!(changes["hf:owner/model"], Change { downloads: Some(90), likes: Some(3) });
@@ -607,16 +688,16 @@ mod tests {
     }
 
     #[test]
-    fn collecting_needs_two_observations_and_preserves_missing_counters() {
+    fn changes_need_two_observations_and_preserve_missing_counters() {
         let today = 20000;
         let (items, status) = changes(&[], "make-picture", today);
         assert!(items.is_empty());
-        assert_eq!((status.state.as_str(), status.days_collected, status.since), ("collecting", 0, None));
+        assert_eq!((status.state.as_str(), status.days_collected, status.since), ("unavailable", 0, None));
         let mut rows = vec![(today - 10, snapshot(today - 10, Some(100), 20))];
         assert!(changes(&rows, "make-picture", today).0.is_empty());
         rows.push((today, snapshot(today, Some(90), 22)));
         let (items, status) = changes(&rows, "make-picture", today);
-        assert_eq!(status.state, "collecting");
+        assert_eq!(status.state, "unavailable");
         assert_eq!(items["hf:owner/model"].downloads, Some(-10));
         rows[1].1.tasks.get_mut("make-picture").unwrap()[0].downloads = None;
         assert_eq!(changes(&rows, "make-picture", today).0["hf:owner/model"].downloads, None);
@@ -661,6 +742,14 @@ mod tests {
         fail_hf: std::sync::atomic::AtomicBool,
         fail_civ: std::sync::atomic::AtomicBool,
         backoff_hf: std::sync::atomic::AtomicBool,
+        hf_rows: Mutex<Option<Vec<Value>>>,
+        hf_trending_rows: Mutex<Option<Vec<Value>>>,
+        civ_rows: Mutex<Option<Vec<Value>>>,
+        civ_week_rows: Mutex<Option<Vec<Value>>>,
+        civ_new_rows: Mutex<Option<Vec<Value>>>,
+        fail_details: Mutex<BTreeSet<u64>>,
+        active_details: std::sync::atomic::AtomicUsize,
+        peak_details: std::sync::atomic::AtomicUsize,
     }
 
     async fn mock_source(State(mock): State<Arc<Mock>>, OriginalUri(uri): OriginalUri, headers: HeaderMap) -> Response {
@@ -673,7 +762,28 @@ mod tests {
         if if civitai { mock.fail_civ.load(Ordering::Relaxed) } else { mock.fail_hf.load(Ordering::Relaxed) } {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
-        let value = if uri.path() == "/api/models" { json!([hf()]) } else if uri.path() == "/api/v1/models" { json!({"items": [civ()]}) } else if civitai { civ() } else { json!({"id": "owner/model", "downloadsAllTime": 100, "downloads": 10}) };
+        let value = if uri.path() == "/api/models" {
+            let trending = uri.query().is_some_and(|q| q.contains("sort=trendingScore"));
+            let rows = if trending { &mock.hf_trending_rows } else { &mock.hf_rows };
+            json!(rows.lock().unwrap().clone().unwrap_or_else(|| vec![hf()]))
+        } else if uri.path() == "/api/v1/models" {
+            let newest = uri.query().is_some_and(|q| q.contains("sort=Newest"));
+            let weekly = uri.query().is_some_and(|q| q.contains("period=Week"));
+            let rows = if newest { &mock.civ_new_rows } else if weekly { &mock.civ_week_rows } else { &mock.civ_rows };
+            json!({"items": rows.lock().unwrap().clone().unwrap_or_else(|| vec![civ()])})
+        } else if civitai {
+            let id = uri.path().rsplit('/').next().unwrap().parse::<u64>().unwrap();
+            let active = mock.active_details.fetch_add(1, Ordering::Relaxed) + 1;
+            mock.peak_details.fetch_max(active, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            mock.active_details.fetch_sub(1, Ordering::Relaxed);
+            if mock.fail_details.lock().unwrap().contains(&id) { return StatusCode::INTERNAL_SERVER_ERROR.into_response() }
+            let mut row = civ_detail();
+            row["id"] = json!(id);
+            row
+        } else {
+            json!({"id": "owner/model", "downloadsAllTime": 100, "downloads": 10})
+        };
         Json(value).into_response()
     }
 
@@ -697,22 +807,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queries_normalize_recorded_counts_and_keep_period_likes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, _, server) = mock_server().await;
+        let client = client(dir.path(), &origin);
+        let current = query(Some(&client), dir.path(), &TASKS[0], "now", 12).await;
+        let hf = current.items.iter().find(|row| row.source == "hf").unwrap();
+        assert_eq!((hf.downloads, hf.downloads_total, hf.momentum), (Some(2571722), Some(2571722), Some(1.0)));
+        assert_eq!(hf.likes, Some(4494));
+        let civ = current.items.iter().find(|row| row.source == "civitai").unwrap();
+        assert_eq!((civ.downloads, civ.downloads_total, civ.momentum), (Some(253413), None, None));
+        assert_eq!(civ.likes, Some(11751));
+        let rising = query(Some(&client), dir.path(), &TASKS[0], "rising", 12).await;
+        let civ = rising.items.iter().find(|row| row.source == "civitai").unwrap();
+        assert_eq!((civ.downloads, civ.downloads_total, civ.momentum), (Some(253413), Some(1000000), Some(0.253413)));
+        assert_eq!(civ.likes, Some(11751));
+        assert_eq!(civ.age_days, Some(now().saturating_sub(timestamp("2026-09-13T10:59:53.339Z").unwrap()) / DAY));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn now_keeps_weekly_signal_when_month_count_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mock, server) = mock_server().await;
+        let mut row = civ();
+        row["id"] = json!(42);
+        *mock.civ_week_rows.lock().unwrap() = Some(vec![row]);
+        let client = client(dir.path(), &origin);
+        let (mut rows, _) = activity(&client, &TASKS[0], "now", 12).await;
+        let row = rows.iter_mut().find(|row| row.item.source == "civitai").unwrap();
+        assert_eq!(row.item.id, "civitai:42");
+        assert_eq!(row.item.downloads, None);
+        let before = score(row);
+        row.item.downloads = Some(10000000);
+        assert_eq!(score(row), before);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rising_enriches_only_forty_candidates_with_four_concurrent_lookups() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mock, server) = mock_server().await;
+        let rows = (1..=45).map(|id| {
+            let mut row = civ();
+            row["id"] = json!(id);
+            row["stats"]["downloadCount"] = json!(id * 1000);
+            row
+        }).collect();
+        *mock.civ_rows.lock().unwrap() = Some(rows);
+        mock.fail_details.lock().unwrap().insert(45);
+        let config = SourceConfig { source_concurrency: 8, trending_cache_ttl_secs: 0, source_cache_ttl_secs: 0, ..SourceConfig::default() };
+        let client = configured_client(dir.path(), &origin, config);
+        let result = query(Some(&client), dir.path(), &TASKS[0], "rising", 50).await;
+        assert_eq!(result.sources.civitai, "no-token");
+        assert_eq!(result.items.len(), 39);
+        assert_eq!(result.items[0].id, "civitai:44");
+        let calls = mock.calls.lock().unwrap().clone();
+        let ids = calls.iter().filter_map(|(uri, _)| uri.path().strip_prefix("/api/v1/models/")?.parse::<u64>().ok()).collect::<BTreeSet<_>>();
+        assert_eq!(ids, (6..=45).collect());
+        assert_eq!(mock.peak_details.load(Ordering::Relaxed), 4);
+        assert!(calls.iter().filter(|(uri, _)| uri.query().is_some()).all(|(uri, _)| uri.query().unwrap().contains("limit=100")));
+        *mock.fail_details.lock().unwrap() = (6..=45).collect();
+        let result = query(Some(&client), dir.path(), &TASKS[0], "rising", 50).await;
+        assert_eq!(result.sources.civitai, "error");
+        assert_eq!(result.status.state, "ok");
+        assert!(result.items.is_empty());
+        mock.fail_hf.store(true, Ordering::Relaxed);
+        assert_eq!(query(Some(&client), dir.path(), &TASKS[0], "rising", 50).await.status.state, "unavailable");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn new_unions_download_and_trending_pools_with_newest_civitai() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mock, server) = mock_server().await;
+        let mut fresh = civ();
+        fresh["id"] = json!(42);
+        fresh["modelVersions"] = json!([{"publishedAt": day_name(now() / DAY) + "T00:00:00Z"}]);
+        *mock.civ_new_rows.lock().unwrap() = Some(vec![fresh]);
+        let mut fresh = hf();
+        fresh["id"] = json!("owner/trending-only");
+        *mock.hf_trending_rows.lock().unwrap() = Some(vec![fresh]);
+        let client = client(dir.path(), &origin);
+        let result = query(Some(&client), dir.path(), &TASKS[0], "new", 12).await;
+        assert_eq!(result.items.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), [format!("hf:{}", hf()["id"].as_str().unwrap()), "hf:owner/trending-only".into(), "civitai:42".into()]);
+        let calls = mock.calls.lock().unwrap().clone();
+        let queries = calls.iter().filter_map(|(uri, _)| uri.query()).collect::<Vec<_>>();
+        assert_eq!(queries.len(), 4);
+        assert!(queries.iter().any(|q| q.contains("sort=downloads")));
+        assert!(queries.iter().any(|q| q.contains("sort=trendingScore")));
+        assert!(queries.iter().any(|q| q.contains("sort=Newest") && q.contains("period=Month")));
+        assert!(queries.iter().all(|q| q.contains("limit=100")));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn backoff_skips_snapshots_without_blocking_the_other_source() {
         use std::sync::atomic::Ordering;
         let dir = tempfile::tempdir().unwrap();
         let (origin, mock, server) = mock_server().await;
         let client = client(dir.path(), &origin);
         mock.backoff_hf.store(true, Ordering::Relaxed);
-        assert!(client.trending_query("text-to-image", false, true, 12).await.is_err());
+        assert!(client.trending_query("text-to-image", false, "month", 12).await.is_err());
         assert!(client.backing_off(false));
         assert!(!client.backing_off(true));
         let calls = mock.calls.lock().unwrap().len();
         take_snapshot(&client, dir.path(), now() / DAY).await.unwrap();
         assert_eq!(mock.calls.lock().unwrap().len(), calls);
         assert!(!SnapshotStore::new(dir.path()).root.exists());
-        assert!(client.trending_query("text-to-image", false, true, 12).await.is_err());
+        assert!(client.trending_query("text-to-image", false, "month", 12).await.is_err());
         assert_eq!(mock.calls.lock().unwrap().len(), calls);
-        assert!(client.trending_query("Checkpoint", true, true, 12).await.is_ok());
+        assert!(client.trending_query("Checkpoint", true, "month", 12).await.is_ok());
         server.abort();
     }
 
@@ -723,20 +929,20 @@ mod tests {
         let (origin, mock, server) = mock_server().await;
         let config = SourceConfig { trending_cache_ttl_secs: u64::MAX, trending_snapshot_top: usize::MAX, ..SourceConfig::default() };
         let client = configured_client(dir.path(), &origin, config.clone());
-        assert_eq!(client.trending_query("text-to-image", false, true, 1000).await.unwrap().len(), 1);
+        assert_eq!(client.trending_query("text-to-image", false, "month", 1000).await.unwrap().len(), 1);
         assert!(mock.calls.lock().unwrap()[0].0.query().unwrap().contains("limit=500"));
         let cache_path = std::fs::read_dir(dir.path().join("cache")).unwrap().next().unwrap().unwrap().path();
         let mut cached: Value = serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
         cached["fetched_at"] = json!(now() - 86401);
         std::fs::write(&cache_path, serde_json::to_vec(&cached).unwrap()).unwrap();
         mock.fail_hf.store(true, Ordering::Relaxed);
-        assert!(client.trending_query("text-to-image", false, true, 500).await.is_err());
+        assert!(client.trending_query("text-to-image", false, "month", 500).await.is_err());
         mock.fail_hf.store(false, Ordering::Relaxed);
-        assert!(client.trending_query("text-to-image", false, true, 500).await.is_ok());
+        assert!(client.trending_query("text-to-image", false, "month", 500).await.is_ok());
         let calls = mock.calls.lock().unwrap().len();
         drop(client);
         let restarted = configured_client(dir.path(), &origin, config);
-        assert!(restarted.trending_query("text-to-image", false, true, 500).await.is_ok());
+        assert!(restarted.trending_query("text-to-image", false, "month", 500).await.is_ok());
         assert_eq!(mock.calls.lock().unwrap().len(), calls);
         take_snapshot(&restarted, dir.path(), now() / DAY).await.unwrap();
         assert!(mock.calls.lock().unwrap().iter().filter(|(u, _)| u.query().is_some()).all(|(u, _)| u.query().unwrap().contains("limit=500")));
@@ -760,24 +966,27 @@ mod tests {
         assert!(calls[0].0.query().unwrap().contains("expand%5B%5D=downloadsAllTime"));
         assert!(calls[1].0.query().unwrap().contains("period=Week"));
         mock.fail_hf.store(true, Ordering::Relaxed);
-        let result = query(Some(&client), dir.path(), &TASKS[0], "30d", 12).await;
+        let result = query(Some(&client), dir.path(), &TASKS[0], "rising", 12).await;
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.sources.huggingface, "error");
         assert_eq!(result.sources.civitai, "no-token");
-        assert!(mock.calls.lock().unwrap().last().unwrap().0.query().unwrap().contains("period=Month"));
+        assert!(mock.calls.lock().unwrap().iter().any(|(uri, _)| uri.query().is_some_and(|q| q.contains("period=Month"))));
         mock.fail_civ.store(true, Ordering::Relaxed);
-        assert_eq!(query(Some(&client), dir.path(), &TASKS[0], "30d", 12).await.status.state, "unavailable");
+        assert_eq!(query(Some(&client), dir.path(), &TASKS[0], "rising", 12).await.status.state, "unavailable");
         mock.fail_hf.store(false, Ordering::Relaxed);
         let before = mock.calls.lock().unwrap().len();
-        assert_eq!(query(Some(&client), dir.path(), &TASKS[1], "30d", 12).await.sources.civitai, "off");
+        assert_eq!(query(Some(&client), dir.path(), &TASKS[1], "rising", 12).await.sources.civitai, "off");
         assert_eq!(mock.calls.lock().unwrap().len() - before, 1);
         server.abort();
     }
 
     #[tokio::test]
-    async fn snapshots_skip_existing_day_and_90d_routes_show_partial_changes() {
+    async fn snapshots_skip_existing_day_and_all_windows_show_changes() {
         let dir = tempfile::tempdir().unwrap();
         let (origin, mock, server) = mock_server().await;
+        let mut record = hf();
+        record["downloadsAllTime"] = json!(9000000);
+        *mock.hf_rows.lock().unwrap() = Some(vec![record]);
         let client = client(dir.path(), &origin);
         let today = now() / DAY;
         take_snapshot(&client, dir.path(), today).await.unwrap();
@@ -787,16 +996,36 @@ mod tests {
         let rows = SnapshotStore::new(dir.path()).read(today).await.unwrap();
         assert_eq!(rows[0].1.tasks.len(), 10);
         assert_eq!(rows[0].1.tasks["make-picture"][0].downloads, Some(2571722));
-        let result = query(Some(&client), dir.path(), &TASKS[0], "90d", 12).await;
-        assert_eq!(result.status.state, "collecting");
-        assert!(result.items.is_empty());
+        assert_eq!(rows[0].1.tasks["make-picture"][1].downloads, Some(1000000));
+        let result = query(Some(&client), dir.path(), &TASKS[0], "now", 12).await;
+        assert_eq!(result.status.state, "ok");
+        assert_eq!(result.status.days_collected, 1);
+        assert!(result.items.iter().all(|i| i.change == Change::default()));
         let store = SnapshotStore::new(dir.path());
-        store.write(&snapshot(today - 10, Some(10), 1)).await.unwrap();
-        store.write(&snapshot(today, Some(100), 5)).await.unwrap();
-        let result = query(Some(&client), dir.path(), &TASKS[0], "90d", 12).await;
-        assert_eq!(result.status.state, "collecting");
-        assert_eq!(result.items[0].change.downloads, Some(90));
-        assert_eq!(result.items[0].downloads, None);
+        let mut first = snapshot(today - 10, Some(10), 1);
+        let mut last = snapshot(today, Some(100), 5);
+        let ids = [format!("hf:{}", hf()["id"].as_str().unwrap()), "civitai:934764".into()];
+        first.tasks.insert("make-picture".into(), ids.iter().map(|id| Counter { id: id.clone(), downloads: Some(10), likes: Some(1) }).collect());
+        last.tasks.insert("make-picture".into(), ids.iter().map(|id| Counter { id: id.clone(), downloads: Some(100), likes: Some(5) }).collect());
+        store.write(&first).await.unwrap();
+        store.write(&last).await.unwrap();
+        for window in ["now", "rising", "new"] {
+            let result = query(Some(&client), dir.path(), &TASKS[0], window, 12).await;
+            assert_eq!(result.status.state, "ok");
+            assert_eq!(result.status.days_collected, 2);
+            assert!(!result.items.is_empty());
+            assert!(result.items.iter().all(|i| i.change == Change { downloads: Some(90), likes: Some(4) }));
+            assert!(result.items.iter().all(|i| i.downloads.is_some()));
+        }
+        let unavailable = query(None, dir.path(), &TASKS[0], "now", 12).await;
+        assert_eq!(unavailable.status.state, "unavailable");
+        assert_eq!(unavailable.status.days_collected, 2);
+        tokio::fs::write(store.root.join(format!("{}.json", day_name(today))), b"{").await.unwrap();
+        let result = query(Some(&client), dir.path(), &TASKS[0], "now", 12).await;
+        assert_eq!(result.status.state, "ok");
+        assert_eq!(result.status.days_collected, 0);
+        assert_eq!(result.status.since, None);
+        assert!(result.items.iter().all(|i| i.change == Change::default()));
         server.abort();
     }
 
@@ -818,7 +1047,7 @@ mod tests {
         let base = format!("http://{}/api/v1/media", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, crate::gateway::router(state)).await.unwrap() });
         let http = reqwest::Client::new();
-        for route in ["tasks", "trending?task=make-picture&window=now", "trending?task=make-picture&window=30d", "trending?task=make-picture&window=90d", "picks"] {
+        for route in ["tasks", "trending?task=make-picture&window=now", "trending?task=make-picture&window=rising", "trending?task=make-picture&window=new", "picks"] {
             assert_eq!(http.get(format!("{base}/{route}")).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
             let response = http.get(format!("{base}/{route}")).bearer_auth(&key).send().await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
@@ -826,10 +1055,12 @@ mod tests {
             if route == "tasks" { assert_eq!(value["tasks"].as_array().unwrap().len(), 10); }
             if route == "picks" { assert_eq!(value, json!({"version": 1, "updated": null, "tasks": {}})); }
         }
-        for query in ["", "?task=unknown", "?task=make-picture&window=year", "?task=make-picture&limit=0", "?task=make-picture&limit=51", "?task=make-picture&limit=bad"] {
+        for query in ["", "?task=make-picture&window=30d", "?task=make-picture&window=90d", "?task=unknown", "?task=make-picture&window=year", "?task=make-picture&limit=0", "?task=make-picture&limit=51", "?task=make-picture&limit=bad"] {
             let response = http.get(format!("{base}/trending{query}")).bearer_auth(&key).send().await.unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], "source_error");
+            let error = response.json::<Value>().await.unwrap();
+            assert_eq!(error["error"]["code"], "source_error");
+            assert_eq!(error["error"]["message"], "This trending query is invalid. Send a listed task, a window of now, rising, or new, and a limit from 1 to 50.");
         }
         let picks_dir = dir.path().join("media").join("models");
         tokio::fs::create_dir_all(&picks_dir).await.unwrap();

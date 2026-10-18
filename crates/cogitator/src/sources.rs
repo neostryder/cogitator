@@ -496,13 +496,13 @@ impl SourceClient {
         self.json(&format!("/api/models/{repo}"), false, &[("blobs", "true".into())]).await.map(|(v, _)| v)
     }
 
-    pub(crate) async fn trending_query(&self, tag: &str, civitai: bool, monthly: bool, limit: usize) -> Result<Vec<Value>, SourceError> {
+    pub(crate) async fn trending_query(&self, tag: &str, civitai: bool, order: &str, limit: usize) -> Result<Vec<Value>, SourceError> {
         if self.backing_off(civitai) { return Err(SourceError::Request) }
         let limit = limit.clamp(1, 500);
         let mut query = if civitai {
-            vec![("types", tag.into()), ("sort", "Most Downloaded".into()), ("period", if monthly { "Month" } else { "Week" }.into())]
+            vec![("types", tag.into()), ("sort", if order == "new" { "Newest" } else { "Most Downloaded" }.into()), ("period", if order == "now" { "Week" } else { "Month" }.into())]
         } else {
-            vec![("pipeline_tag", tag.into()), ("sort", if monthly { "downloads" } else { "trendingScore" }.into()), ("direction", "-1".into())]
+            vec![("pipeline_tag", tag.into()), ("sort", if order == "now" { "trendingScore" } else { "downloads" }.into()), ("direction", "-1".into())]
         };
         query.push(("limit", limit.to_string()));
         if !civitai {

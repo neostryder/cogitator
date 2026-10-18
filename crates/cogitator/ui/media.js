@@ -196,14 +196,12 @@ class CabInstalledMedia extends HTMLElement {
 }
 customElements.define('cab-installed-media', CabInstalledMedia);
 
-const windows = ['now', '30d', '90d'];
 const plainId = (id) => id.replace(/^hf:/, '');
 const fixtureQuery = () => mediaFixture() ? '?fixture=1' : '';
 const modelAddress = (id) => '#/media/model/' + encodeURIComponent(plainId(id)) + fixtureQuery();
 const mediaAddress = (path = '') => '#/media' + path + fixtureQuery();
 const fmtN = (n) => n == null ? T.unknown : n >= 1000 ? (n / 1000).toFixed(1).replace('.0', '') + 'k' : String(n);
 const signed = (n) => (n >= 0 ? '+' : '-') + fmtN(Math.abs(n));
-const newestFirst = (items) => [...items].sort((a, b) => (a.age_days ?? Infinity) - (b.age_days ?? Infinity));
 
 function mediaTabs(active) {
   return h('nav', { class: 'media-tabs row', 'aria-label': T.tabsLabel },
@@ -330,14 +328,14 @@ class CabMediaTask extends CabMedia {
     this.body.replaceChildren(h('div', { class: 'empty' }, T.tasksLoading));
     const [tasks, picks, models, ...lists] = await Promise.all([
       mediaTasks(), mediaPicks(), api('/api/v1/media/models').then((r) => r.models).catch(() => []),
-      ...windows.map((window) => mediaTrending(this.taskId, window)),
+      ...Object.keys(T.windows).map((window) => mediaTrending(this.taskId, window)),
     ]);
     if (this.gone) return;
     this.tasks = tasks;
     this.picks = picks;
     this.models = models;
     this.task = tasks?.tasks?.find((t) => t.id === this.taskId);
-    this.now = new Map(windows.map((w, i) => [w, lists[i]]));
+    this.now = new Map(Object.keys(T.windows).map((w, i) => [w, lists[i]]));
     this.drawTask();
     const selection = picks?.tasks?.[this.taskId];
     await this.loadNames([selection?.pick, ...(selection?.alternatives || []), ...(selection?.newest || [])].filter(Boolean).map((p) => p.id));
@@ -348,7 +346,8 @@ class CabMediaTask extends CabMedia {
     if (!this.task) return this.body.replaceChildren(h('div', { class: 'note' }, T.taskMissing), retryNote(() => this.loadTask()));
     this.body.replaceChildren(...[
       h('div', null, h('h1', null, this.task.label), h('p', { class: 'muted' }, this.task.blurb), !this.task.runnable ? h('span', { class: 'chip quiet' }, T.browseOnly) : null),
-      this.fixtureNote(), this.pickSection(), ...windows.map((window) => this.trendingSection(window)), this.sourcesNote()].filter(Boolean));
+      this.fixtureNote(), this.pickSection(), ...Object.keys(T.windows).map((window) => this.trendingSection(window)),
+      [...this.now.values()].some((list) => list.status?.days_collected < 2) ? h('p', { class: 'muted' }, T.historyNote) : null, this.sourcesNote()].filter(Boolean));
   }
 
   pickSection() {
@@ -367,7 +366,7 @@ class CabMediaTask extends CabMedia {
 
   trendingSection(window) {
     const list = this.now.get(window);
-    const rows = newestFirst(list?.items || []);
+    const rows = list?.items || [];
     const state = list?.status?.state || 'unavailable';
     const label = T.windows[window];
     const table = rows.length ? h('div', { class: 'plate mp-scroll', tabindex: '0', role: 'region', 'aria-label': label },
@@ -381,13 +380,12 @@ class CabMediaTask extends CabMedia {
             h('td', null, h('a', { class: 'mp-name', href: modelAddress(item.id) }, item.name || item.id), h('div', { class: 'muted mono mp-sub' }, item.maker || T.unknown)),
             h('td', null, h('span', { class: 'chip quiet' }, T.sources[item.source] || T.unknown)),
             h('td', null, h('span', { class: 'chip quiet' }, T.taskKinds[item.kind] || T.taskKinds.other)),
-            h('td', { class: 'mono' }, fmtN(item.downloads)), h('td', { class: 'mono' }, fmtN(item.likes)),
+            h('td', null, h('span', { class: 'mono' }, fmtN(item.downloads)), item.momentum == null ? null : h('div', { class: 'muted mp-sub' }, T.momentum(Math.round(item.momentum * 100)))), h('td', { class: 'mono' }, fmtN(item.likes)),
             h('td', { class: 'muted' }, item.age_days == null ? T.unknown : T.ageDays(item.age_days)),
             h('td', { class: 'mono' }, changes.length ? changes.join(', ') : T.unknown),
             h('td', null, modelAction(this.models, item.id, this.task.runnable)));
         })))) : h('div', { class: 'note' }, T.noItems);
     return h('section', { class: 'stack' }, h('h2', null, label),
-      state === 'collecting' ? h('p', { class: 'muted' }, T.collecting(list.status.days_collected)) : null,
       state === 'unavailable' ? h('div', { class: 'note' }, T.windowUnavailable, ' ', h('button', { type: 'button', onclick: () => this.loadTask() }, T.retry)) : null, table);
   }
 
@@ -397,7 +395,6 @@ class CabMediaTask extends CabMedia {
       const name = T.sources[source === 'huggingface' ? 'hf' : source];
       if (state === 'no-token' && source === 'civitai') notes.add(T.sourceToken);
       else if (state === 'error') notes.add(T.sourceError(name || T.unknown));
-      else if (state === 'off') notes.add(T.sourceOff(name || T.unknown));
     }
     return notes.size ? h('aside', { class: 'note' }, [...notes].map((text) => h('p', null, text))) : null;
   }

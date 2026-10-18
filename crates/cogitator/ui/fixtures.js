@@ -20,16 +20,16 @@ export const MEDIA_T = {
   licenseNote: 'License',
   alternatives: 'Alternatives',
   newest: 'Newest contenders',
-  windows: { now: 'Trending now', '30d': 'Most active, past 30 days', '90d': 'Most active, past 90 days' },
-  collecting: (n) => `${n} ${n === 1 ? 'day' : 'days'} of history collected so far. This list grows each day until it covers the full 90 days.`,
+  windows: { now: 'Trending now', rising: 'Rising this month', new: 'New releases' },
+  historyNote: 'History is being collected. Change figures will appear as days pass.',
+  momentum: (n) => `${n}% of all downloads came this month`,
   windowUnavailable: 'This list could not be loaded. Try again in a moment.',
   noItems: 'No models in this list yet.',
   sources: { hf: 'Hugging Face', civitai: 'Civitai' },
   sourceToken: 'Civitai lists work better with a token',
   sourceError: (name) => `${name} could not be loaded. Try again later.`,
-  sourceOff: (name) => `${name} is turned off.`,
   taskKinds: { base: 'base', finetune: 'fine-tune', lora: 'LoRA', other: 'other' },
-  taskCols: { model: 'Model and maker', source: 'Source', kind: 'Kind', downloads: 'Downloads', likes: 'Likes', age: 'Age', change: 'Change', action: 'Action' },
+  taskCols: { model: 'Model and maker', source: 'Source', kind: 'Kind', downloads: 'Downloads in 30 days', likes: 'Likes', age: 'Age', change: 'Change', action: 'Action' },
   unknown: 'unknown',
   ageDays: (n) => `${n} ${n === 1 ? 'day' : 'days'} old`,
   changeDownloads: (n) => `${n} downloads`,
@@ -83,15 +83,15 @@ export const FIXTURE_TASKS = {
   fetched_at: FIXTURE_TIME,
 };
 const TASK_ITEMS = [
-  { id: 'hf:black-forest-labs/FLUX.2-klein-4B', source: 'hf', name: 'FLUX.2 Klein 4B', maker: 'black-forest-labs', url: 'https://huggingface.co/black-forest-labs/FLUX.2-klein-4B', kind: 'base', downloads: 126400, likes: 912, trend_score: 90, age_days: 12, change: { downloads: 12400, likes: 42 }, thumbnail: null },
-  { id: 'civitai:1234', source: 'civitai', name: 'Picture study', maker: 'cabinet-fixture', url: 'https://civitai.com/models/1234', kind: 'finetune', downloads: null, likes: null, trend_score: 64, age_days: 3, change: { downloads: null, likes: null }, thumbnail: null },
-  { id: 'hf:xocialize/consistence-edit-FLUX.2-klein-4B-lora', source: 'hf', name: 'Consistence Edit LoRA', maker: 'xocialize', url: 'https://huggingface.co/xocialize/consistence-edit-FLUX.2-klein-4B-lora', kind: 'lora', downloads: 1800, likes: 29, trend_score: 32, age_days: 1, change: { downloads: 300, likes: 4 }, thumbnail: null },
+  { id: 'hf:black-forest-labs/FLUX.2-klein-4B', source: 'hf', name: 'FLUX.2 Klein 4B', maker: 'black-forest-labs', url: 'https://huggingface.co/black-forest-labs/FLUX.2-klein-4B', kind: 'base', downloads: 126400, downloads_total: 203871, momentum: 0.62, likes: 912, trend_score: 90, age_days: 45, change: { downloads: 12400, likes: 42 }, thumbnail: null },
+  { id: 'civitai:1234', source: 'civitai', name: 'Picture study', maker: 'cabinet-fixture', url: 'https://civitai.com/models/1234', kind: 'finetune', downloads: null, downloads_total: null, momentum: null, likes: null, trend_score: null, age_days: 3, change: { downloads: null, likes: null }, thumbnail: null },
+  { id: 'hf:xocialize/consistence-edit-FLUX.2-klein-4B-lora', source: 'hf', name: 'Consistence Edit LoRA', maker: 'xocialize', url: 'https://huggingface.co/xocialize/consistence-edit-FLUX.2-klein-4B-lora', kind: 'lora', downloads: 1800, downloads_total: 1800, momentum: 1, likes: 29, trend_score: 32, age_days: 1, change: { downloads: 300, likes: 4 }, thumbnail: null },
 ];
 export const FIXTURE_TRENDING = Object.fromEntries(['make-picture', 'edit-picture'].map((task) => [task,
-  Object.fromEntries(['now', '30d', '90d'].map((window) => [window, {
-    task, window, items: task === 'make-picture' ? TASK_ITEMS : [TASK_ITEMS[2], TASK_ITEMS[0]],
-    status: { state: window === '90d' ? 'collecting' : 'ok', since: FIXTURE_TIME - 7 * 86400, days_collected: 7 },
-    fetched_at: FIXTURE_TIME, sources: { huggingface: 'ok', civitai: 'no-token' },
+  Object.fromEntries(Object.keys(MEDIA_T.windows).map((window) => [window, {
+    task, window, items: (window === 'rising' ? [TASK_ITEMS[0]] : window === 'new' ? [TASK_ITEMS[2], TASK_ITEMS[1]] : TASK_ITEMS).filter((item) => task === 'make-picture' || item.source === 'hf').map((item) => task === 'make-picture' ? item : { ...item, change: { downloads: null, likes: null } }),
+    status: { state: 'ok', since: task === 'make-picture' ? FIXTURE_TIME - 7 * 86400 : FIXTURE_TIME, days_collected: task === 'make-picture' ? 7 : 1 },
+    fetched_at: FIXTURE_TIME, sources: { huggingface: 'ok', civitai: task === 'make-picture' ? 'no-token' : 'off' },
   }])),
 ]));
 export const FIXTURE_PICKS = {

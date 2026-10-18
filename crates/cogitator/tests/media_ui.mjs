@@ -110,9 +110,10 @@ const buttons = (root, label) => find(root, (node) => node.localName === 'button
 assert.equal(fixtures.FIXTURE_TASKS.tasks.length, 10);
 assert.equal(fixtures.FIXTURE_PICKS.version, 1);
 for (const windows of Object.values(fixtures.FIXTURE_TRENDING)) {
-  assert.equal(windows['90d'].status.state, 'collecting');
-  assert.equal(windows['90d'].status.days_collected, 7);
-  assert.deepEqual(Object.keys(windows), ['now', '30d', '90d']);
+  assert.deepEqual(Object.keys(windows), ['now', 'rising', 'new']);
+  assert.ok(Object.values(windows).every((list) => list.status.state === 'ok'));
+  assert.ok(windows.rising.items.every((item) => item.age_days > 30 && item.momentum != null));
+  assert.ok(windows.new.items.every((item) => item.age_days <= 30));
 }
 let home = await render('cab-media', '#/media?fixture=1');
 const app = document.createElement('cab-app');
@@ -150,11 +151,13 @@ assert.ok(task.textContent.includes(T.fixtureMachine));
 assert.ok(task.textContent.includes(T.fixtureLicense));
 assert.ok(task.textContent.includes(T.alternatives));
 assert.ok(task.textContent.includes(T.newest));
-assert.ok(task.textContent.includes(T.collecting(7)));
+assert.ok(!task.textContent.includes(T.historyNote));
+assert.ok(task.textContent.includes(T.momentum(62)));
+assert.ok(task.textContent.includes(T.taskCols.downloads));
 assert.ok(task.textContent.includes(T.sourceToken));
 assert.ok(task.textContent.includes('+12.4k downloads'));
 assert.ok(task.textContent.includes('unknown'));
-assert.equal(find(task, (node) => node.localName === 'tbody')[0].children[0].textContent.startsWith('Consistence Edit LoRA'), true);
+assert.equal(find(task, (node) => node.localName === 'tbody')[0].children[0].textContent.startsWith('FLUX.2 Klein 4B'), true);
 assert.ok(links(task).some((node) => node.getAttribute('href') === '#/media/model/black-forest-labs%2FFLUX.2-klein-4B?fixture=1'));
 assert.equal(find(task, (node) => node.getAttribute('role') === 'region' && node.getAttribute('tabindex') === '0').length, 3);
 buttons(task, T.useTaskModel)[0].click();
@@ -177,6 +180,8 @@ assert.equal(installedDetail.state.applied[0], 'a-lora');
 
 task = await render('cab-media-task', '#/media/task/edit-picture?fixture=1');
 assert.ok(task.textContent.includes(T.researching));
+assert.equal(task.textContent.split(T.historyNote).length - 1, 1);
+assert.ok(!task.textContent.includes(T.sources.civitai));
 task = await render('cab-media-task', '#/media/task/make-video?fixture=1');
 assert.ok(task.textContent.includes(T.windowUnavailable));
 assert.equal(buttons(task, T.useTaskModel).length, 0);
@@ -193,12 +198,19 @@ home = await render('cab-media', '#/media/families');
 assert.ok(home.textContent.includes(T.partsMissing));
 
 respond = () => new Response('{}', { status: 404 });
+location.hash = '#/media';
+for (const window of ['now', 'rising', 'new']) {
+  const fallback = await cabinet.namespace.mediaTrending('make-picture', window);
+  assert.equal(fallback.fixture, true);
+  assert.equal(fallback.window, window);
+  assert.equal(fallback.items[0].id, fixtures.FIXTURE_TRENDING['make-picture'][window].items[0].id);
+}
 home = await render('cab-media', '#/media');
 assert.ok(home.textContent.includes(T.fixtureNote));
 respond = () => new Response('{}', { status: 503 });
 assert.equal(await cabinet.namespace.mediaTasks(), null);
 assert.equal(await cabinet.namespace.mediaPicks(), null);
-assert.equal((await cabinet.namespace.mediaTrending('make-picture', '90d')).status.state, 'unavailable');
+assert.equal((await cabinet.namespace.mediaTrending('make-picture', 'rising')).status.state, 'unavailable');
 home = await render('cab-media', '#/media');
 assert.ok(home.textContent.includes(T.nothingLoaded));
 assert.ok(buttons(home, T.retry).length);
@@ -225,7 +237,7 @@ respond = (path) => {
 task = await render('cab-media-task', '#/media/task/make-picture');
 assert.ok(task.textContent.includes(T.picksUnavailable));
 assert.ok(task.textContent.includes(T.sourceError(T.sources.hf)));
-assert.ok(task.textContent.includes(T.sourceOff(T.sources.civitai)));
+assert.ok(!task.textContent.includes(T.sources.civitai));
 assert.ok(!task.textContent.includes(T.researching));
 
 respond = (path) => {
@@ -236,8 +248,8 @@ respond = (path) => {
 };
 home = await render('cab-media', '#/media');
 assert.ok(home.textContent.includes('Card title'));
-await cabinet.namespace.mediaTrending('edit picture', '30d', 100);
-assert.ok(requests.at(-1).path.includes('task=edit+picture&window=30d&limit=50'));
+await cabinet.namespace.mediaTrending('edit picture', 'new', 100);
+assert.ok(requests.at(-1).path.includes('task=edit+picture&window=new&limit=50'));
 const beforeFixture = requests.length;
 location.search = '?fixture=1';
 assert.equal((await cabinet.namespace.mediaTasks()).fixture, true);

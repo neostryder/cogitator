@@ -30,12 +30,12 @@ export const MEDIA_T = {
   sourceToken: 'Civitai lists work better with a token',
   sourceError: (name) => `${name} could not be loaded. Try again later.`,
   taskKinds: { base: 'base', finetune: 'fine-tune', lora: 'LoRA', other: 'other' },
-  taskCols: { model: 'Model and maker', source: 'Source', kind: 'Kind', downloads: 'Total downloads', size: 'Size', likes: 'Likes', age: 'Age', action: 'Action' },
+  taskCols: { model: 'Model and maker', source: 'Source', kind: 'Kind', downloads: 'Total downloads', size: 'Download size', likes: 'Likes', age: 'Age', action: 'Action' },
   unknown: 'unknown',
   sizeUnknown: '-',
-  sizedFor: (name) => `Sized for ${name}`,
-  buildLine: (name, n) => n > 1 ? `${name} (${n} builds)` : name,
-  fitPhrases: { gpu: 'Fits the GPU', split: 'Partly in system memory', cpu: 'System memory only', no: 'Too big', unknown: 'Fit unknown' },
+  sizedFor: (name) => `Checked against ${name}`,
+  buildLine: (name, n) => n > 1 ? `${name} (${n} sizes)` : name,
+  fitPhrases: { gpu: 'Fits graphics card', split: 'Shares main memory', cpu: 'Main memory only', no: "Won't fit", unknown: 'Fit not known' },
   ageDays: (n) => `${n} ${n === 1 ? 'day' : 'days'} old`,
   useTaskModel: 'Use model',
   getTaskModel: 'Get model',
@@ -67,8 +67,8 @@ export const MEDIA_T = {
   fixtureAlternative: 'A quantized alternative when memory is limited.',
   fixtureNewest: 'A newer specialist to compare with the base model.',
   fixtureNewName: 'New picture',
-  fixtureTooBigName: 'Large picture',
-  fixtureFitUnknownName: 'Unmeasured picture',
+  fixtureTooBigName: 'Oversized test picture',
+  fixtureFitUnknownName: 'Unsized test picture',
 };
 
 const TASK_MAPPINGS = [

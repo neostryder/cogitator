@@ -73,6 +73,14 @@ pub struct Item {
     pub thumbnail: Option<String>,
     pub size: Option<Size>,
     pub also: Vec<Also>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub base_model: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -140,7 +148,22 @@ fn huggingface(record: &Value, at: u64) -> Result<Item, SourceError> {
     let carries_base = record["cardData"].get("base_model").is_some() || record.get("base_model").is_some() || variant.tags.iter().any(|t| t.starts_with("base_model:"));
     let derivative = variant.base.as_deref().is_some_and(|base| Some(base) != record["id"].as_str()) || record["base_model"].as_str().is_some_and(|base| Some(base) != record["id"].as_str()) || record["base_model"].as_array().is_some_and(|parents| parents.iter().filter_map(Value::as_str).any(|base| Some(base) != record["id"].as_str())) || relation.is_some_and(|r| ["finetune", "merge", "adapter", "quantized"].contains(&r)) || variant.tags.iter().any(|t| ["finetune", "merge", "adapter", "quantized"].iter().any(|r| t.starts_with(&format!("base_model:{r}:"))));
     let kind = if derivative { "finetune" } else if carries_base || relation == Some("base") { "base" } else { "other" };
-    Ok(Item { id: variant.id, source: "hf".into(), name: variant.name, maker: variant.maker, url: variant.url, kind: kind.into(), downloads: record["downloadsAllTime"].as_u64(), likes: variant.likes, age_days: age(record["createdAt"].as_str(), at), week_rank: None, month_rank: None, thumbnail: None, size: None, also: Vec::new() })
+    let tags: Vec<String> = record["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|tag| !["base_model:", "license:", "region:"].iter().any(|prefix| tag.starts_with(prefix)) && *tag != "endpoints_compatible").map(str::to_string).collect();
+    let base_model = record["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).find_map(|tag| tag.strip_prefix("base_model:").filter(|value| !value.is_empty()).map(str::to_string)).or_else(|| record["cardData"]["base_model"].as_str().map(str::to_string)).or_else(|| record["cardData"]["base_model"].as_array().and_then(|items| items.first()).and_then(Value::as_str).map(str::to_string));
+    let license = string(&record["cardData"], "license").or_else(|| record["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).find_map(|tag| tag.strip_prefix("license:").map(str::to_string)));
+    Ok(Item { id: variant.id, source: "hf".into(), name: variant.name, maker: variant.maker, url: variant.url, kind: kind.into(), downloads: record["downloadsAllTime"].as_u64(), likes: variant.likes, age_days: age(record["createdAt"].as_str(), at), week_rank: None, month_rank: None, thumbnail: None, size: None, also: Vec::new(), tags, description: None, base_model, license })
+}
+
+fn clean_description(value: &str) -> String {
+    let mut text = String::new();
+    let mut in_tag = false;
+    for ch in value.chars() {
+        match ch { '<' => in_tag = true, '>' => in_tag = false, _ if !in_tag => text.push(ch), _ => {} }
+    }
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() <= 400 { return text }
+    let prefix: String = text.chars().take(400).collect();
+    prefix.rsplit_once(' ').map_or(String::new(), |(head, _)| head.to_string())
 }
 
 fn civitai(record: &Value, at: u64) -> Result<Item, SourceError> {
@@ -148,7 +171,10 @@ fn civitai(record: &Value, at: u64) -> Result<Item, SourceError> {
     let name = string(record, "name").ok_or(SourceError::Data)?;
     let newest = media_sizes::newest_version(record);
     let created = record["modelVersions"].as_array().into_iter().flatten().filter_map(|v| v["publishedAt"].as_str().and_then(timestamp)).min();
-    Ok(Item { id: format!("civitai:{id}"), source: "civitai".into(), name, maker: string(&record["creator"], "username"), url: format!("https://civitai.com/models/{id}"), kind: if record["type"].as_str() == Some("LORA") { "lora" } else { "other" }.into(), downloads: record["stats"]["downloadCount"].as_u64(), likes: record["stats"]["thumbsUpCount"].as_u64(), age_days: created.map(|t| at.saturating_sub(t) / DAY), week_rank: None, month_rank: None, thumbnail: newest.and_then(|v| v["images"].as_array()?.first()).and_then(|v| string(v, "url")), size: None, also: Vec::new() })
+    let tags = record["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+    let description = string(record, "description").map(|value| clean_description(&value)).filter(|value| !value.is_empty());
+    let base_model = newest.and_then(|version| string(version, "baseModel"));
+    Ok(Item { id: format!("civitai:{id}"), source: "civitai".into(), name, maker: string(&record["creator"], "username"), url: format!("https://civitai.com/models/{id}"), kind: if record["type"].as_str() == Some("LORA") { "lora" } else { "other" }.into(), downloads: record["stats"]["downloadCount"].as_u64(), likes: record["stats"]["thumbsUpCount"].as_u64(), age_days: created.map(|t| at.saturating_sub(t) / DAY), week_rank: None, month_rank: None, thumbnail: newest.and_then(|v| v["images"].as_array()?.first()).and_then(|v| string(v, "url")), size: None, also: Vec::new(), tags, description, base_model, license: None })
 }
 
 fn rank_score(rank: Option<usize>) -> f64 {
@@ -352,6 +378,25 @@ mod tests {
     fn civ() -> Value { serde_json::from_str::<Value>(CIV).unwrap()["items"][0].clone() }
 
     #[test]
+    fn recorded_normalizers_keep_search_fields_optional() {
+        let hf_row = huggingface(&hf(), now()).unwrap();
+        assert!(hf_row.tags.contains(&"text-to-image".to_string()));
+        assert_eq!(hf_row.base_model.as_deref(), Some("Qwen/Qwen-Image-2.1"));
+        assert_eq!(hf_row.license.as_deref(), Some("apache-2.0"));
+        let hf_empty = huggingface(&json!({"id": "owner/empty"}), now()).unwrap();
+        assert!(hf_empty.tags.is_empty() && hf_empty.description.is_none() && hf_empty.base_model.is_none() && hf_empty.license.is_none());
+
+        let civ_row = civitai(&civ(), now()).unwrap();
+        assert_eq!(civ_row.tags, vec!["anime", "portrait"]);
+        assert_eq!(civ_row.description.as_deref(), Some("A recorded sample model description."));
+        assert_eq!(civ_row.base_model.as_deref(), Some("Flux.1 D"));
+        let civ_empty = civitai(&json!({"id": 1, "name": "Empty"}), now()).unwrap();
+        assert!(civ_empty.tags.is_empty() && civ_empty.description.is_none() && civ_empty.base_model.is_none() && civ_empty.license.is_none());
+        assert_eq!(clean_description("<p>two words</p>"), "two words");
+        assert!(clean_description(&"word ".repeat(100)).chars().count() <= 400);
+    }
+
+    #[test]
     fn task_table_matches_the_shared_contract() {
         let expected = [
             ("make-picture", "Make a picture", vec!["text"], "image", vec!["text-to-image"], vec!["Checkpoint"], true),
@@ -409,7 +454,7 @@ mod tests {
             assert_eq!(huggingface(&record, at).unwrap().kind, kind);
         }
         let value = serde_json::to_value(row).unwrap();
-        assert_eq!(value.as_object().unwrap().keys().map(String::as_str).collect::<BTreeSet<_>>(), ["id", "source", "name", "maker", "url", "kind", "downloads", "likes", "age_days", "week_rank", "month_rank", "thumbnail", "size", "also"].into_iter().collect());
+        assert_eq!(value.as_object().unwrap().keys().map(String::as_str).collect::<BTreeSet<_>>(), ["id", "source", "name", "maker", "url", "kind", "downloads", "likes", "age_days", "week_rank", "month_rank", "thumbnail", "size", "also", "tags", "description", "base_model", "license"].into_iter().collect());
     }
 
     fn item(id: &str, week: Option<usize>, month: Option<usize>, days: Option<u64>, downloads: Option<u64>) -> Item {

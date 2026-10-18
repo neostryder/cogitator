@@ -121,6 +121,7 @@ async function mediaRoute(path, fixture, unavailable, opts = {}) {
 export const mediaTasks = () => mediaRoute('tasks', FIXTURE_TASKS, null);
 export const mediaPicks = () => mediaRoute('picks', FIXTURE_PICKS, null);
 export const mediaSizes = (ids) => mediaRoute('sizes?' + new URLSearchParams({ ids: ids.join(',') }), FIXTURE_SIZES, null, { quietAuth: true });
+export const mediaSimilar = (query, items) => mediaFixture() ? Promise.resolve({ available: false, scores: {} }) : api('/api/v1/media/similar', { method: 'POST', body: { query, items }, quietAuth: true }).catch(() => ({ available: false, scores: {} }));
 export function mediaTrending(task, window = 'now', limit = 12) {
   const unavailable = { task, window, items: [], fetched_at: null, sources: { huggingface: 'error', civitai: task === 'make-picture' ? 'error' : 'off' } };
   const fixture = FIXTURE_TRENDING[task]?.[window] || unavailable;

@@ -69,6 +69,9 @@ export const MEDIA_T = {
   fixtureNewName: 'New picture',
   fixtureTooBigName: 'Oversized test picture',
   fixtureFitUnknownName: 'Unsized test picture',
+  fixtureModelName: (n) => `Fixture art model ${n}`,
+  fixtureMakerName: (n) => `fixture-maker-${n}`,
+  fixtureDescription: 'A sample model for searching by description and tags.',
 };
 
 const TASK_MAPPINGS = [
@@ -98,6 +101,22 @@ TASK_ITEMS.push(
   { ...TASK_ITEMS[3], id: 'hf:cabinet-fixture/large-picture', name: MEDIA_T.fixtureTooBigName, age_days: 4, week_rank: 5, size: { bytes: 120000000000, build: 'fp32', fit: 'no', builds: 1 } },
   { ...TASK_ITEMS[3], id: 'hf:cabinet-fixture/unmeasured-picture', name: MEDIA_T.fixtureFitUnknownName, age_days: 4, week_rank: 6, size: { bytes: 2000000000, build: 'fp8', fit: 'unknown', builds: 1 } },
 );
+for (let i = 1; i <= 30; i++) {
+  const source = i % 2 ? 'hf' : 'civitai';
+  const id = source === 'hf' ? `hf:fixture/model-${i}` : `civitai:${8000 + i}`;
+  const alternate = source === 'hf' ? 'civitai' : 'hf';
+  const otherId = alternate === 'hf' ? `hf:fixture/model-${i}` : `civitai:${8000 + i}`;
+  TASK_ITEMS.push({
+    id, source, name: MEDIA_T.fixtureModelName(i), maker: MEDIA_T.fixtureMakerName(i),
+    url: source === 'hf' ? `https://huggingface.co/fixture/model-${i}` : `https://civitai.com/models/${8000 + i}`,
+    kind: ['base', 'finetune', 'lora', 'other'][i % 4], downloads: 50000 - i * 731, likes: 900 - i * 11,
+    age_days: i * 7, week_rank: i, month_rank: i + 2, thumbnail: null,
+    size: { bytes: [1200000000, 5200000000, 8800000000][i % 3], build: ['fp8', 'Q5_K_M', 'bf16'][i % 3], fit: ['gpu', 'split', 'cpu', 'no', 'unknown'][i % 5], builds: 1 },
+    tags: i % 3 ? ['anime', 'portrait'] : ['pixel art'], description: MEDIA_T.fixtureDescription,
+    base_model: 'FLUX.2-klein-4B', license: i % 2 ? 'apache-2.0' : null,
+    also: i % 4 === 0 ? [{ source: alternate, id: otherId, name: MEDIA_T.fixtureModelName(i), url: `https://civitai.com/models/${8000 + i}`, downloads: 1200 + i, likes: 20 + i, age_days: i * 7 }] : [],
+  });
+}
 const FIXTURE_SIZE_HOST = { name: 'fixture-host', budget_mb: 12000 };
 export const FIXTURE_SIZES = {
   host: FIXTURE_SIZE_HOST, fetched_at: FIXTURE_TIME,
@@ -105,7 +124,7 @@ export const FIXTURE_SIZES = {
 };
 export const FIXTURE_TRENDING = Object.fromEntries(['make-picture', 'edit-picture'].map((task) => [task,
   Object.fromEntries(Object.keys(MEDIA_T.windows).map((window) => [window, {
-    task, window, items: (window === 'rising' ? [TASK_ITEMS[0]] : window === 'new' ? [TASK_ITEMS[2], TASK_ITEMS[1], TASK_ITEMS[3]] : [TASK_ITEMS[0], TASK_ITEMS[1], TASK_ITEMS[2], TASK_ITEMS[4], TASK_ITEMS[5]]).filter((item) => task === 'make-picture' || item.source === 'hf').map((item) => task === 'make-picture' ? item : { ...item, also: [] }),
+    task, window, items: (window === 'rising' ? TASK_ITEMS.slice(0, 30).filter((item) => (item.age_days ?? 0) > 30 && item.downloads > 0) : window === 'new' ? TASK_ITEMS.slice(0, 30).filter((item) => (item.age_days ?? 0) <= 30) : TASK_ITEMS.slice(0, 30)).filter((item) => task === 'make-picture' || item.source === 'hf').map((item, index) => task === 'make-picture' ? { ...item, age_days: window === 'new' ? Math.min(item.age_days ?? 0, 30) : window === 'rising' ? Math.max(item.age_days ?? 0, 31) : item.age_days, week_rank: item.week_rank ?? index + 1, month_rank: item.month_rank ?? index + 1 } : { ...item, also: [], week_rank: item.week_rank ?? index + 1, month_rank: item.month_rank ?? index + 1 }),
     host: FIXTURE_SIZE_HOST, fetched_at: FIXTURE_TIME, sources: { huggingface: 'ok', civitai: task === 'make-picture' ? 'no-token' : 'off' },
   }])),
 ]));

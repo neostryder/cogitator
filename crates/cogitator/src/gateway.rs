@@ -19,6 +19,7 @@ use cogitator_core::config::split_member;
 use cogitator_core::keys::{Class, KeyStore, Scope};
 use futures_util::StreamExt;
 use serde_json::json;
+use sha2::Digest;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -136,6 +137,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/media/tasks", get(crate::trending::tasks_route))
         .route("/api/v1/media/trending", get(crate::trending::trending_route))
         .route("/api/v1/media/sizes", get(crate::trending::sizes_route))
+        .route("/api/v1/media/similar", post(media_similar))
         .route("/api/v1/media/picks", get(crate::trending::picks_route))
         .route("/api/v1/media/profile", get(crate::profile_feed::get_profile))
         .route("/api/v1/media/profile/refresh", post(crate::profiles::refresh_profile))
@@ -169,6 +171,83 @@ pub fn router(state: AppState) -> Router {
         .route("/favicon.ico", get(|h| crate::ui::asset(Some(axum::extract::Path("favicon.ico".into())), axum::extract::Query(Default::default()), h)))
         .layer(tower_http::compression::CompressionLayer::new());
     Router::new().route("/health", get(health)).merge(ui).merge(infer).merge(manage).with_state(state)
+}
+
+static MEDIA_EMBED_CACHE: std::sync::OnceLock<Mutex<HashMap<[u8; 32], Vec<f64>>>> = std::sync::OnceLock::new();
+
+#[derive(serde::Deserialize)]
+struct SimilarRequest {
+    query: String,
+    items: Vec<SimilarItem>,
+}
+
+#[derive(serde::Deserialize)]
+struct SimilarItem {
+    id: String,
+    text: String,
+}
+
+fn embedding_vectors(value: &serde_json::Value) -> Option<Vec<Vec<f64>>> {
+    value["data"].as_array().and_then(|data| data.iter().map(|entry| entry["embedding"].as_array().map(|vector| vector.iter().filter_map(serde_json::Value::as_f64).collect::<Vec<_>>())).collect::<Option<Vec<_>>>())
+}
+
+async fn embed_texts(state: &AppState, class: Class, caller: &str, texts: &[String]) -> Option<Vec<Vec<f64>>> {
+    let body = serde_json::to_vec(&json!({"model": "embed", "input": texts})).ok()?;
+    let request = Request::builder().method("POST").uri("/v1/embeddings").header(header::CONTENT_TYPE, "application/json").body(Body::from(body)).ok()?;
+    let mut note = Note::default();
+    let response = proxy_run(state, class, caller, request, &mut note).await;
+    if !response.status().is_success() { return None }
+    let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY).await.ok()?;
+    embedding_vectors(&serde_json::from_slice(&bytes).ok()?)
+}
+
+async fn media_similar(State(state): State<AppState>, Extension(Caller(caller)): Extension<Caller>, Extension(class): Extension<Class>, body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    let Ok(Json(value)) = body else { return error(StatusCode::BAD_REQUEST, "source_error", "Send a JSON query and item list.") };
+    let input = match serde_json::from_value::<SimilarRequest>(value) {
+        Ok(input) if (1..=200).contains(&input.query.chars().count()) && (1..=200).contains(&input.items.len()) && input.items.iter().all(|item| !item.id.is_empty() && item.text.chars().count() <= 800) => input,
+        _ => return error(StatusCode::BAD_REQUEST, "source_error", "Send a query of 1 to 200 characters and 1 to 200 items with ids and text up to 800 characters."),
+    };
+    if !state.manager.has_model("embed") {
+        return Json(json!({"available": false, "scores": {}})).into_response();
+    }
+    let Some(query) = embed_texts(&state, class, &caller, std::slice::from_ref(&input.query)).await.and_then(|rows| rows.into_iter().next()) else {
+        return Json(json!({"available": false, "scores": {}})).into_response();
+    };
+    let cache = MEDIA_EMBED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut vectors = HashMap::new();
+    let mut missing = Vec::new();
+    let mut keys = Vec::new();
+    {
+        let cached = cache.lock().unwrap();
+        for item in &input.items {
+            let key: [u8; 32] = sha2::Sha256::digest(item.text.as_bytes()).into();
+            keys.push(key);
+            if let Some(vector) = cached.get(&key) { vectors.insert(key, vector.clone()); }
+            else { missing.push((key, item.text.clone())); }
+        }
+    }
+    if !missing.is_empty() {
+        let texts: Vec<_> = missing.iter().map(|(_, text)| text.clone()).collect();
+        let Some(embedded) = embed_texts(&state, class, &caller, &texts).await.filter(|rows| rows.len() == missing.len()) else {
+            return Json(json!({"available": false, "scores": {}})).into_response();
+        };
+        let mut cached = cache.lock().unwrap();
+        for ((key, _), vector) in missing.into_iter().zip(embedded) {
+            if cached.len() >= 2000 && let Some(oldest) = cached.keys().next().copied() { cached.remove(&oldest); }
+            cached.insert(key, vector.clone());
+            vectors.insert(key, vector);
+        }
+    }
+    let magnitude = |v: &[f64]| v.iter().map(|n| n * n).sum::<f64>().sqrt();
+    let qmag = magnitude(&query);
+    let mut scores = serde_json::Map::new();
+    for (item, key) in input.items.iter().zip(keys) {
+        let vector = &vectors[&key];
+        if vector.len() != query.len() || qmag == 0.0 || magnitude(vector) == 0.0 { continue }
+        let cosine = query.iter().zip(vector).map(|(a, b)| a * b).sum::<f64>() / (qmag * magnitude(vector));
+        scores.insert(item.id.clone(), json!(cosine.clamp(0.0, 1.0)));
+    }
+    Json(json!({"available": true, "scores": scores})).into_response()
 }
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {

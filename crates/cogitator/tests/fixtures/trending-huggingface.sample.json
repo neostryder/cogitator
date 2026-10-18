@@ -5,7 +5,7 @@
     "downloadsAllTime": 2571722,
     "likes": 4494,
     "createdAt": "2026-09-20T15:51:13Z",
-    "tags": ["base_model:Qwen/Qwen-Image-2.1", "base_model:quantized:Qwen/Qwen-Image-2.1"],
-    "cardData": {"base_model": ["Qwen/Qwen-Image-2.1"], "base_model_relation": "quantized"}
+    "tags": ["base_model:Qwen/Qwen-Image-2.1", "base_model:quantized:Qwen/Qwen-Image-2.1", "text-to-image", "region:us", "endpoints_compatible", "license:apache-2.0"],
+    "cardData": {"base_model": ["Qwen/Qwen-Image-2.1"], "base_model_relation": "quantized", "license": "apache-2.0"}
   }
 ]

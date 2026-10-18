@@ -4,10 +4,12 @@
       "id": 934764,
       "name": "MiaoMiao Harem",
       "type": "Checkpoint",
+      "description": "<p>A recorded <b>sample</b> model description.</p>",
+      "tags": ["anime", "portrait"],
       "creator": {"username": "MIAOKA"},
       "stats": {"downloadCount": 253413, "thumbsUpCount": 11751},
       "modelVersions": [
-        {"publishedAt": "2026-09-26T11:49:43.614Z", "images": [{"url": "https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7WA/ee92bb91-d94b-446a-8bb2-de3e18e5e20a/original=true/143880250.jpeg"}]},
+        {"publishedAt": "2026-09-26T11:49:43.614Z", "baseModel": "Flux.1 D", "images": [{"url": "https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7WA/ee92bb91-d94b-446a-8bb2-de3e18e5e20a/original=true/143880250.jpeg"}]},
         {"publishedAt": "2026-09-13T10:59:53.339Z", "images": [{"url": "https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7WA/fcfb2bcc-03b3-4520-9c9e-c5a989324e08/original=true/142644674.jpeg"}]}
       ]
     }

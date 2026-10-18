@@ -240,6 +240,21 @@ async fn a_host_without_media_says_so() {
 }
 
 #[tokio::test]
+async fn media_similar_validates_authenticates_and_reports_unavailable() {
+    let h = start_with("similar", false, 3600).await;
+    let path = format!("{}/api/v1/media/similar", h.base);
+    let unauth = h.client.post(&path).json(&json!({"query": "x", "items": [{"id": "a", "text": "b"}]})).send().await.unwrap();
+    assert_eq!(unauth.status(), 401);
+    let invalid = h.client.post(&path).bearer_auth(&h.infer).json(&json!({"query": "", "items": []})).send().await.unwrap();
+    assert_eq!(invalid.status(), 400);
+    assert!(invalid.json::<Value>().await.unwrap()["error"]["message"].as_str().is_some());
+    let available = h.client.post(&path).bearer_auth(&h.infer).json(&json!({"query": "portrait", "items": [{"id": "a", "text": "portrait model"}]})).send().await.unwrap();
+    assert_eq!(available.status(), 200);
+    let body = available.json::<Value>().await.unwrap();
+    assert_eq!(body, json!({"available": false, "scores": {}}));
+}
+
+#[tokio::test]
 async fn the_engines_refusal_of_a_graph_is_explained_in_its_own_words() {
     let h = start("refused").await;
     // The pretend engine refuses any graph whose model is not the Klein file; asking for a model it lacks is the real-world twin.

@@ -33,5 +33,6 @@ pub mod stale;
 pub mod sources;
 pub mod tray;
 pub mod tray_link;
+pub mod trending;
 pub mod ui;
 pub mod vram;

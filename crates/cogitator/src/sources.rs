@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 
@@ -123,10 +124,15 @@ pub struct SourceClient {
     hf: String,
     civitai: String,
     token: Option<String>,
+    backoff_until: [AtomicU64; 2],
 }
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn epoch_millis() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64)
 }
 
 fn text(v: &Value, key: &str) -> Option<String> {
@@ -348,7 +354,7 @@ impl SourceClient {
             .or_else(|| std::env::var("CIVITAI_TOKEN").ok().filter(|s| !s.trim().is_empty()))
             .or_else(|| config.civitai_env_file.as_ref().and_then(|p| token_from_file(p, &config.civitai_token_env).or_else(|| token_from_file(p, "CIVITAI_TOKEN"))));
         let http = reqwest::Client::builder().user_agent("cogitator").timeout(Duration::from_secs(config.source_timeout_secs)).build().map_err(|_| SourceError::Request)?;
-        Ok(Self { permits: Semaphore::new(config.source_concurrency), config, cache_dir, http, hf: "https://huggingface.co".into(), civitai: "https://civitai.com".into(), token })
+        Ok(Self { permits: Semaphore::new(config.source_concurrency), config, cache_dir, http, hf: "https://huggingface.co".into(), civitai: "https://civitai.com".into(), token, backoff_until: Default::default() })
     }
 
     /// The most card text handed to the profile reader.
@@ -367,6 +373,8 @@ impl SourceClient {
 
     /// Tests and private mirrors can supply API origins without changing the public source URLs.
     pub fn with_endpoints(mut self, huggingface: &str, civitai: &str) -> Self {
+        if self.hf != huggingface.trim_end_matches('/') { self.backoff_until[0].store(0, Ordering::Relaxed); }
+        if self.civitai != civitai.trim_end_matches('/') { self.backoff_until[1].store(0, Ordering::Relaxed); }
         self.hf = huggingface.trim_end_matches('/').to_string();
         self.civitai = civitai.trim_end_matches('/').to_string();
         self
@@ -390,6 +398,28 @@ impl SourceClient {
     }
 
     async fn get(&self, url: reqwest::Url, civitai: bool) -> Result<CachedResponse, SourceError> {
+        let ttl = self.config.source_cache_ttl_secs.min(self.config.source_cache_ttl_ceiling_secs);
+        self.get_with_ttl(url, civitai, ttl).await
+    }
+
+    pub(crate) fn backing_off(&self, civitai: bool) -> bool {
+        self.backoff_until[usize::from(civitai)].load(Ordering::Relaxed) > epoch_millis()
+    }
+
+    pub(crate) fn source_config(&self) -> &SourceConfig {
+        &self.config
+    }
+
+    pub(crate) fn civitai_status(&self) -> &str {
+        if self.token.is_some() { "ok" } else { "no-token" }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_token(&mut self) {
+        self.token = None;
+    }
+
+    async fn get_with_ttl(&self, url: reqwest::Url, civitai: bool, ttl: u64) -> Result<CachedResponse, SourceError> {
         let _permit = self.permits.acquire().await.map_err(|_| SourceError::Request)?;
         let authenticated = civitai && self.token.is_some();
         let path = self.cache_path(url.as_str(), authenticated);
@@ -397,11 +427,16 @@ impl SourceClient {
             Ok(bytes) => serde_json::from_slice::<CachedResponse>(&bytes).ok().filter(|c| c.body.len() <= self.config.source_max_response_bytes),
             Err(_) => None,
         };
-        let ttl = self.config.source_cache_ttl_secs.min(self.config.source_cache_ttl_ceiling_secs);
         if let Some(c) = cached.as_ref() && c.fetched_at <= now() && now() - c.fetched_at < ttl {
             return Ok(cached.unwrap());
         }
         for attempt in 0..=self.config.source_retries {
+            let until = self.backoff_until[usize::from(civitai)].load(Ordering::Relaxed);
+            let wait = until.saturating_sub(epoch_millis());
+            if wait > 0 {
+                if attempt == 0 || wait > self.config.source_backoff_ceiling_ms { return Err(SourceError::Request) }
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
             let mut request = self.http.get(url.clone());
             if civitai && let Some(token) = &self.token {
                 request = request.bearer_auth(token);
@@ -417,11 +452,12 @@ impl SourceClient {
                 self.store(&path, &cached).await?;
                 return Ok(cached);
             }
-            if matches!(response.status().as_u16(), 429 | 503) && attempt < self.config.source_retries {
+            if matches!(response.status().as_u16(), 429 | 503) {
                 let retry_after = response.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).map(|s| s.saturating_mul(1000));
                 let backoff = self.config.source_backoff_ms.saturating_mul(2u64.saturating_pow(attempt)).min(self.config.source_backoff_ceiling_ms);
                 let wait = retry_after.unwrap_or(backoff);
-                if wait > self.config.source_backoff_ceiling_ms { return Err(SourceError::Http(response.status().as_u16())) }
+                self.backoff_until[usize::from(civitai)].fetch_max(epoch_millis().saturating_add(wait), Ordering::Relaxed);
+                if wait > self.config.source_backoff_ceiling_ms || attempt == self.config.source_retries { return Err(SourceError::Http(response.status().as_u16())) }
                 tokio::time::sleep(Duration::from_millis(wait)).await;
                 continue;
             }
@@ -458,6 +494,27 @@ impl SourceClient {
     pub async fn huggingface_model(&self, repo: &str) -> Result<Value, SourceError> {
         if !repo_id(repo) { return Err(SourceError::Invalid) }
         self.json(&format!("/api/models/{repo}"), false, &[("blobs", "true".into())]).await.map(|(v, _)| v)
+    }
+
+    pub(crate) async fn trending_query(&self, tag: &str, civitai: bool, monthly: bool, limit: usize) -> Result<Vec<Value>, SourceError> {
+        if self.backing_off(civitai) { return Err(SourceError::Request) }
+        let limit = limit.clamp(1, 500);
+        let mut query = if civitai {
+            vec![("types", tag.into()), ("sort", "Most Downloaded".into()), ("period", if monthly { "Month" } else { "Week" }.into())]
+        } else {
+            vec![("pipeline_tag", tag.into()), ("sort", if monthly { "downloads" } else { "trendingScore" }.into()), ("direction", "-1".into())]
+        };
+        query.push(("limit", limit.to_string()));
+        if !civitai {
+            for field in ["trendingScore", "downloads", "downloadsAllTime", "likes", "createdAt", "lastModified", "tags", "cardData"] {
+                query.push(("expand[]", field.into()));
+            }
+        }
+        let url = self.url(if civitai { "/api/v1/models" } else { "/api/models" }, civitai, &query)?;
+        let cached = self.get_with_ttl(url, civitai, self.config.trending_cache_ttl_secs.min(86400)).await?;
+        let value: Value = serde_json::from_str(&cached.body).map_err(|_| SourceError::Data)?;
+        let rows = if civitai { &value["items"] } else { &value };
+        rows.as_array().map(|a| a.iter().take(limit).cloned().collect()).ok_or(SourceError::Data)
     }
 
     pub async fn huggingface_relations(&self, repo: &str, relation: &str) -> Result<Vec<Value>, SourceError> {

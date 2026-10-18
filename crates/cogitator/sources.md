@@ -75,3 +75,51 @@ JSON cache entries live under `<data_dir>/media/sources`, keyed by the API URL a
 The normal tests run against the recorded Klein relation lists, a small Civitai response fixture, and local HTTP servers. They cover classification, the JSON contract, version popularity, quant sizes, anonymous access, partial failures, cache reuse across client restarts, conditional refresh, retries, response limits, concurrency, and gateway authentication. A copy of the fixture is stored at `tests/fixtures/klein-variants.sample.json`, and the source plan file stays read only. The ignored test `sources::tests::live_klein_variants` calls the public APIs and runs only when it is selected explicitly.
 
 For the upstream APIs, see the [Hugging Face Hub API](https://huggingface.co/docs/hub/api) and the [Civitai REST API](https://developer.civitai.com/site/reference).
+
+## Task activity routes
+
+These routes use the same Bearer key and Infer scope as the other media routes. The ten task labels, blurbs, input types, output types, source mappings, and runnable flags live together in `trending::TASKS`. A public Hugging Face lookup on 2026-10-17 returned `akatz-ai/MiniMax-H3-Character-Swap-LoRA` with `pipeline_tag: "video-to-video"`, so the change-video task is included.
+
+- `GET /api/v1/media/tasks` returns `{tasks: [Task], fetched_at}`. Each Task has `{id, label, blurb, input, output, hf_pipeline_tags, civitai_types, runnable}`. The list follows the shared task order.
+- `GET /api/v1/media/trending?task=<task-id>&window=now|30d|90d&limit=12` returns `{task, window, items, status: {state, since, days_collected}, fetched_at, sources: {huggingface, civitai}}`. The default window is `now`. The limit defaults to 12 and must be from 1 to 50. Invalid queries return HTTP 400 with `{error: {message, code: "source_error"}}`.
+- `GET /api/v1/media/picks` returns the validated local picks document described below.
+
+An activity Item has `{id, source, name, maker, url, kind, downloads, likes, trend_score, age_days, change: {downloads, likes}, thumbnail}`. Source values are `hf` and `civitai`. Hugging Face ids are `hf:owner/repo`. Civitai activity ids are model ids, `civitai:123`, as required by the task contract; the existing variant and model-card routes continue to use version ids, `civitai:123:456`. Missing source facts are null. Hugging Face records carrying a parent base_model become `finetune`; an explicitly empty base_model or base relation becomes `base`; records with no such evidence become `other`. Civitai LORA becomes `lora`, and other Civitai types become `other`. Civitai age and thumbnail come from the version with the newest publishedAt, using its first image. The public source URLs stay independent of any test or mirror endpoint.
+
+For `now`, Hugging Face lists use `pipeline_tag`, `sort=trendingScore`, and `direction=-1`. The expanded fields include trendingScore, downloads, downloadsAllTime, likes, createdAt, lastModified, tags, and cardData. Civitai lists use the task's types, `sort=Most Downloaded`, and `period=Week`. Only make-picture queries Civitai, for Checkpoint models. Other tasks use Hugging Face alone. Duplicate ids from multiple pipeline tags appear once.
+
+The `now` ranking score is `ln(1 + signal) + 2 / (1 + updated_days / 7) + 1 / (1 + age_days / 30)`. The signal is the nonnegative Hugging Face trendingScore or the Civitai week download count. A missing signal contributes zero, and a missing date contributes no recency bonus. Hugging Face lastModified supplies updated_days; Civitai's newest version publishedAt supplies both date terms. This score combines different source signals as a discovery heuristic, rather than a measurement of equal activity across hosts. Ties sort by id. The route returns the source's original trend_score, with null for Civitai.
+
+For `30d`, Hugging Face lists sort by downloads descending, and Civitai lists use `period=Month`. Both sources merge by downloads descending, with unknown counts last and id as the tie breaker. Hugging Face downloads is a rolling 30-day count. The client requests at most the requested limit per tag and source, then caps the merged list. A failed source leaves the other source's items intact. Source states are `ok`, `error`, or `off`, with `no-token` for a successful anonymous Civitai request. If all queried sources fail, the window state is `unavailable`. Successful empty lists return no items. Both live windows have null since, zero days_collected, and null change counters.
+
+Trending lists reuse SourceClient's disk cache, conditional requests, HTTP client, bearer handling, concurrency permits, response bounds, retries, and source backoff deadlines. An HTTP 429 or 503 records a deadline for that source. New network requests to that source fail during its backoff; a cached source detail can still be read. Neither tokens nor token hashes enter URLs or cache keys.
+
+## Daily snapshots and the 90-day window
+
+The service checks for today's UTC snapshot at startup, then checks every 24 hours. When today's file is missing, it gathers each task's top items by 30-day activity. Snapshot files live at `<media store_dir>/trending/snapshots/YYYY-MM-DD.json`. For these task routes, an unset store_dir defaults to `<data_dir>/media/models`, so the usual picks path is `data/media/models/picks.json`. The samples service retains its own existing default store path. An explicit `[media] store_dir` applies to both.
+
+Each snapshot contains `{day: "YYYY-MM-DD", tasks: {"task-id": [{id, downloads, likes}]}}`. Snapshot downloads are cumulative counters: Hugging Face downloadsAllTime and Civitai model-detail downloadCount. The live list's rolling month count only selects the candidates. A missing cumulative counter stays null. Likes are the source's cumulative likes or thumbsUpCount. The worker uses a random temporary file in the snapshot directory, syncs it, and renames it into place. A source failure abandons that day's write so an incomplete source response does not become a baseline. The worker skips a cycle if either source is backing off, and each request also checks its own source's backoff. The next scheduled cycle retries missing snapshots. Snapshot pruning retains the current UTC day and the preceding 399 days.
+
+The `90d` route reads the oldest and newest task snapshots in the inclusive interval from today minus 90 days through today. It subtracts counters only for ids present at both endpoints and ranks by download change, descending, then by id. Negative changes are retained to show upstream corrections. Unknown changes do not enter the ranking. The response uses `collecting` until its endpoint snapshots span 90 days; fewer than two task snapshots produce no items. The since value is the oldest task snapshot's UTC midnight as Unix seconds, and days_collected counts stored task observations within the interval. Missing days do not count as observations. A new installation cannot return a completed 90-day window.
+
+For ranked snapshot ids, the route reads current metadata through the same source client. The Item's change fields hold the snapshot deltas; downloads is null because a current detail counter has a different scope. The current likes value remains the source's stated value. Metadata failures degrade that source, and complete metadata failure returns `unavailable`. Snapshot read errors also return `unavailable`. No synthetic baseline or activity count fills a gap.
+
+The following keys belong directly in `[media]` and deserialize through SourceConfig:
+
+| Key | Default | Bounds and purpose |
+| --- | --- | --- |
+| `trending_snapshots` | `true` | Enables the service's daily snapshot worker. Existing snapshots remain readable when disabled. |
+| `trending_snapshot_top` | `100` | Candidates per task, clamped to 1 through 500. |
+| `trending_cache_ttl_secs` | `900` | Trending list cache lifetime, capped at 86400 seconds. Zero revalidates every list request. |
+
+The 400-day retention and 90-day window are fixed contract values. Request concurrency, retry timing, timeouts, and response sizes use the existing source_ settings above.
+
+## Curated picks file
+
+The picks route reads `<media store_dir>/picks.json` for each request and never writes it. A missing file returns `{"version":1,"updated":null,"tasks":{}}`. A malformed or unreadable file returns that empty document plus `"error":"the picks file could not be read"`. This is the picks contract's error envelope, and it returns HTTP 200.
+
+The file has `{version: 1, updated: <Unix seconds or null>, tasks: {"task-id": {pick: {id, why, machine_note}, alternatives: [{id, why}], newest: [{id, why}], license_note}}}`. Ids must be `hf:owner/repo` or `civitai:<positive-model-id>`. Task keys must name a listed task. The why values are strings, and machine_note and license_note are strings or null. The alternatives and newest arrays are required, including when empty. Unknown object fields are ignored and do not appear in the route response. The checked-in `data/picks.example.json` explains the format with a placeholder id and an ignored note; the service does not load it automatically.
+
+## Task activity verification
+
+The trending tests cover the task table, recorded API field subsets, ids, missing counts, newest-version selection, ranking, snapshot writes and pruning, synthetic 90-day changes, collecting states, picks validation, and gateway authentication against local mock sources. The fixture subsets were recorded from public list responses on 2026-10-17. Ordinary tests do not contact the public APIs.

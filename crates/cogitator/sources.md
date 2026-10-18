@@ -70,8 +70,22 @@ The process environment takes precedence over `civitai_env_file`, and `CIVITAI_T
 
 JSON cache entries live under `<data_dir>/media/sources`, keyed by the API URL and by whether the request was authenticated. Each entry holds the response body, the fetch time, the ETag, and the Last-Modified value. When an entry has expired, the refresh sends both conditional headers if they are available, and an HTTP 304 renews the entry. Cache writes go to a temporary file that is then renamed into place. A failed refresh reports an error and does not quietly serve the expired data. Requests send the user agent `cogitator`, share one concurrency limit, and back off within set bounds. A numeric Retry-After value takes precedence over the exponential delay.
 
+## Task cabinet
+
+Media opens at `#/media` with task plates in the order returned by `GET /api/v1/media/tasks`. A plate names the curated choice from `GET /api/v1/media/picks`, or labels the first current trending result as trending rather than curated. Each task has a shareable `#/media/task/<task id>` address with the pick's reasons, machine and license notes, alternatives, newest contenders, and the now, 30-day, and 90-day lists from `GET /api/v1/media/trending?task=<id>&window=<now|30d|90d>&limit=12`. Rows show the newest models first. Unknown counts stay unknown, collecting windows state the number of days collected, and source failures remain visible alongside available results.
+
+The Installed tab keeps the model grid. Families reads the existing bundles route, and Browse all opens the existing browser. Use saves the installed file id under `cab.media.use` for the next job because this checkout has no job form. It preserves the platform filters in `cab.media.runs` and the applied selections in `cab.media.loras.<installed id>`. Get opens the model page, where an uninstalled model has a source link. No action requests an install.
+
+The three route clients use development fixtures only with `?fixture=1` in the address or an HTTP 404 response, and the pages label sample data. Other failures show empty or unavailable states with Retry. Labels and fixture prose for the task pages live in the `MEDIA_T` table in `ui/fixtures.js`. The service-worker shell cache includes the c7b revision and the existing asset build stamp.
+
 ## Verification
 
 The normal tests run against the recorded Klein relation lists, a small Civitai response fixture, and local HTTP servers. They cover classification, the JSON contract, version popularity, quant sizes, anonymous access, partial failures, cache reuse across client restarts, conditional refresh, retries, response limits, concurrency, and gateway authentication. A copy of the fixture is stored at `tests/fixtures/klein-variants.sample.json`, and the source plan file stays read only. The ignored test `sources::tests::live_klein_variants` calls the public APIs and runs only when it is selected explicitly.
 
 For the upstream APIs, see the [Hugging Face Hub API](https://huggingface.co/docs/hub/api) and the [Civitai REST API](https://developer.civitai.com/site/reference).
+
+The task cabinet has a dependency-free headless DOM fixture check: `node --experimental-vm-modules crates/cogitator/tests/media_ui.mjs`. It evaluates the actual client and page modules and checks task links, the list order, collecting history, degraded sources, missing counts, selection storage, blocked storage, tabs, metadata names, and route failures. It does not measure browser layout. Run `node --check` on the changed JavaScript files, then run `cargo build --locked --offline` and `cargo test --locked --offline` from the repository root.
+
+## Change record
+
+The c7b slice adds the task-first Media cabinet, shareable task pages, curated picks, three recency lists, source states, one-tap model selection, tabs for installed models and family bundles, the existing browser, development fixtures, and a headless render check.

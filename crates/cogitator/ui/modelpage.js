@@ -3,7 +3,7 @@
 // call has a "not available yet" state. Everything is built with h(), so nothing from a model card is parsed as HTML.
 
 import { h, api, apiBlob, bytes, toast, ApiError } from '/ui/cabinet.js';
-import { FIXTURE_VARIANTS } from '/ui/fixtures.js';
+import { FIXTURE_VARIANTS, MEDIA_T } from '/ui/fixtures.js';
 
 const EXTERNAL = { target: '_blank', rel: 'noopener noreferrer' };
 const MAX_COMPARE = 4;
@@ -123,6 +123,7 @@ const route = {
   // Profiles are keyed by the plain repo id; the variants service prefixes Hugging Face ids with "hf:".
   profile: (id) => api('/api/v1/media/profile?id=' + encodeURIComponent(id.replace(/^hf:/, ''))),
   samples: (model) => api('/api/v1/media/samples?model=' + encodeURIComponent(model)),
+  card: (id) => api('/api/v1/media/model-card?id=' + encodeURIComponent(id.startsWith('civitai:') ? id : 'hf:' + id)),
   render: (modelId) => api('/api/v1/media/samples/render', { method: 'POST', body: { model_id: modelId } }),
 };
 const missingRoute = (e) => e instanceof ApiError && (e.status === 404 || e.status === 405);
@@ -238,22 +239,43 @@ class CabModel extends HTMLElement {
 
   async load() {
     try {
-      [store.models, store.bundles] = await Promise.all([route.models(), route.bundles().catch(() => [])]);
+      [store.models, store.bundles] = await Promise.all([route.models().catch((e) => {
+        if (this.remoteId()) return [];
+        throw e;
+      }), route.bundles().catch(() => [])]);
     } catch (e) {
       this.body.replaceChildren(h('div', { class: 'note bad' }, `${T.failed} ${e.message}`));
       return;
     }
-    this.model = store.models.find((m) => m.id === this.mid);
+    this.model = store.models.find((m) => m.id === this.mid || m.repo === this.mid || (this.mid.startsWith('civitai:') && String(m.civitai?.model_id) === this.mid.split(':')[1]));
     if (!this.model) {
+      if (this.remoteId()) return this.loadRemote();
       this.body.replaceChildren(this.crumb(), h('div', { class: 'note' }, T.notFound));
       return;
     }
+    this.mid = this.model.id;
+    this.state.applied = this.loadApplied();
     this.bundle = (store.bundles || []).find((b) => b.model_id === this.mid);
     this.base = this.model.repo || this.model.base || this.model.name;
     this.draw();
     this.loadVariants();
     this.loadSamples();
     this.loadProfile(this.base, true);
+  }
+
+  remoteId() {
+    return /^civitai:\d+(?::\d+)?$/.test(this.mid) || /^[^/:]+\/[^/]+$/.test(this.mid);
+  }
+
+  async loadRemote() {
+    const fallback = this.fixture ? FIXTURE_VARIANTS.variants.find((v) => v.id.replace(/^hf:/, '') === this.mid) : null;
+    const card = this.fixture ? null : await route.card(this.mid).catch(() => null);
+    if (this.gone) return;
+    const variant = card?.variant || fallback;
+    const url = this.mid.startsWith('civitai:') ? 'https://civitai.com/models/' + this.mid.split(':')[1] : 'https://huggingface.co/' + this.mid;
+    this.body.replaceChildren(this.crumb(), h('section', { class: 'plate stack' },
+      h('h1', null, variant?.name || this.mid), h('p', { class: 'muted' }, MEDIA_T.taskNotInstalled),
+      h('a', { class: 'btn', href: url, ...EXTERNAL }, T.openSource)));
   }
 
   async loadVariants() {

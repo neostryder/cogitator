@@ -30,7 +30,7 @@ export const MEDIA_T = {
   sourceToken: 'Civitai lists work better with a token',
   sourceError: (name) => `${name} could not be loaded. Try again later.`,
   taskKinds: { base: 'base', finetune: 'fine-tune', lora: 'LoRA', other: 'other' },
-  taskCols: { model: 'Model and maker', source: 'Source', kind: 'Kind', downloads: 'Downloads, all time', likes: 'Likes', age: 'Age', action: 'Action' },
+  taskCols: { model: 'Model and maker', source: 'Source', kind: 'Kind', downloads: 'Total downloads', likes: 'Likes', age: 'Age', action: 'Action' },
   unknown: 'unknown',
   ageDays: (n) => `${n} ${n === 1 ? 'day' : 'days'} old`,
   useTaskModel: 'Use model',

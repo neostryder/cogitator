@@ -1,7 +1,7 @@
 // The Engine Cabinet shell: the key gate, the header, the theme and effects switches, the poller and the router.
 // Components use the light DOM and build elements with h(), so nothing from the network is ever parsed as HTML.
 
-import { FIXTURE_TASKS, FIXTURE_TRENDING, FIXTURE_PICKS } from '/ui/fixtures.js';
+import { FIXTURE_TASKS, FIXTURE_TRENDING, FIXTURE_PICKS, FIXTURE_SIZES } from '/ui/fixtures.js';
 
 export function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
@@ -110,9 +110,9 @@ export function mediaFixture() {
   return new URLSearchParams(location.search).get('fixture') === '1' || new URLSearchParams(location.hash.split('?')[1] || '').get('fixture') === '1';
 }
 
-async function mediaRoute(path, fixture, unavailable) {
+async function mediaRoute(path, fixture, unavailable, opts = {}) {
   if (mediaFixture()) return { ...fixture, fixture: true };
-  try { return await api('/api/v1/media/' + path); } catch (e) {
+  try { return await api('/api/v1/media/' + path, opts); } catch (e) {
     if (e.status === 404) return { ...fixture, fixture: true };
     return unavailable;
   }
@@ -120,6 +120,7 @@ async function mediaRoute(path, fixture, unavailable) {
 
 export const mediaTasks = () => mediaRoute('tasks', FIXTURE_TASKS, null);
 export const mediaPicks = () => mediaRoute('picks', FIXTURE_PICKS, null);
+export const mediaSizes = (ids) => mediaRoute('sizes?' + new URLSearchParams({ ids: ids.join(',') }), FIXTURE_SIZES, null, { quietAuth: true });
 export function mediaTrending(task, window = 'now', limit = 12) {
   const unavailable = { task, window, items: [], fetched_at: null, sources: { huggingface: 'error', civitai: task === 'make-picture' ? 'error' : 'off' } };
   const fixture = FIXTURE_TRENDING[task]?.[window] || unavailable;

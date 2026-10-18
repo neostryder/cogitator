@@ -1,7 +1,7 @@
 // Media: task picks and recency lists, installed models, family bundles, and the model browser.
 // Everything is built with h(), so nothing from a model's own metadata is parsed as HTML.
 
-import { h, api, apiBlob, bytes, toast, mediaTasks, mediaTrending, mediaPicks, mediaFixture } from '/ui/cabinet.js';
+import { h, api, apiBlob, bytes, toast, mediaTasks, mediaTrending, mediaPicks, mediaSizes, mediaFixture } from '/ui/cabinet.js';
 import { MEDIA_T } from '/ui/fixtures.js';
 
 const EXTERNAL = { target: '_blank', rel: 'noopener noreferrer' };
@@ -202,6 +202,15 @@ const modelAddress = (id) => '#/media/model/' + encodeURIComponent(plainId(id)) 
 const mediaAddress = (path = '') => '#/media' + path + fixtureQuery();
 const fmtN = (n) => n == null ? T.unknown : n >= 1000 ? (n / 1000).toFixed(1).replace('.0', '') + 'k' : String(n);
 
+function modelSize(size) {
+  if (!size) return h('span', { class: 'muted' }, T.sizeUnknown);
+  const color = { gpu: 'ok', split: 'warn', cpu: 'quiet', no: 'bad', unknown: 'quiet' }[size.fit] || 'quiet';
+  return h('div', { class: 'stack', style: 'gap:4px' },
+    h('span', { class: 'mono' }, bytes(size.bytes)),
+    h('span', { class: 'muted mp-sub' }, T.buildLine(size.build, size.builds)),
+    h('span', { class: 'chip ' + color }, T.fitPhrases[size.fit] || T.fitPhrases.unknown));
+}
+
 function mediaTabs(active) {
   return h('nav', { class: 'media-tabs row', 'aria-label': T.tabsLabel },
     [['', T.tasksTab], ['/installed', T.installedTab], ['/families', T.familiesTab], ['/browse', T.browseTab]].map(([path, label]) =>
@@ -276,7 +285,7 @@ class CabMedia extends HTMLElement {
   }
 
   fixtureNote() {
-    return this.tasks?.fixture || this.picks?.fixture || [...this.now.values()].some((r) => r.fixture)
+    return this.sizes?.fixture || this.tasks?.fixture || this.picks?.fixture || [...this.now.values()].some((r) => r.fixture)
       ? h('div', { class: 'note warn' }, T.fixtureNote) : null;
   }
 
@@ -318,6 +327,7 @@ class CabMediaTask extends CabMedia {
     this.profiles = new Map();
     this.now = new Map();
     this.models = [];
+    this.sizes = null;
     this.body = h('div', { class: 'stack', 'aria-live': 'polite' });
     this.append(h('div', { class: 'stack' }, mediaTabs(''), h('a', { href: mediaAddress() }, T.backTasks), this.body));
     this.loadTask();
@@ -337,15 +347,21 @@ class CabMediaTask extends CabMedia {
     this.now = new Map(Object.keys(T.windows).map((w, i) => [w, lists[i]]));
     this.drawTask();
     const selection = picks?.tasks?.[this.taskId];
-    await this.loadNames([selection?.pick, ...(selection?.alternatives || []), ...(selection?.newest || [])].filter(Boolean).map((p) => p.id));
+    const ids = [...new Set([selection?.pick, ...(selection?.alternatives || []), ...(selection?.newest || [])].filter(Boolean).map((p) => p.id))];
+    const chunks = Array.from({ length: Math.ceil(ids.length / 20) }, (_, i) => ids.slice(i * 20, i * 20 + 20));
+    const [responses] = await Promise.all([Promise.all(chunks.map((batch) => mediaSizes(batch))), this.loadNames(ids)]);
+    if (this.gone) return;
+    const sized = responses.filter(Boolean);
+    this.sizes = sized.length ? { fixture: sized.some((r) => r.fixture), host: sized[0].host, sizes: Object.assign({}, ...sized.map((r) => r.sizes)) } : null;
     if (!this.gone) this.drawTask();
   }
 
   drawTask() {
     if (!this.task) return this.body.replaceChildren(h('div', { class: 'note' }, T.taskMissing), retryNote(() => this.loadTask()));
+    const host = [...this.now.values()].find((list) => list?.host)?.host || this.sizes?.host;
     this.body.replaceChildren(...[
       h('div', null, h('h1', null, this.task.label), h('p', { class: 'muted' }, this.task.blurb), !this.task.runnable ? h('span', { class: 'chip quiet' }, T.browseOnly) : null),
-      this.fixtureNote(), this.pickSection(), ...Object.keys(T.windows).map((window) => this.trendingSection(window)),
+      this.fixtureNote(), this.pickSection(), host ? h('p', { class: 'muted' }, T.sizedFor(host.name)) : null, ...Object.keys(T.windows).map((window) => this.trendingSection(window)),
       this.sourcesNote()].filter(Boolean));
   }
 
@@ -355,9 +371,9 @@ class CabMediaTask extends CabMedia {
       h('p', { class: 'muted' }, this.picks == null || this.picks.error ? T.picksUnavailable : T.researching));
     const pick = selection.pick;
     const contenders = (key, label) => (selection[key] || []).length ? h('div', { class: 'stack' }, h('h3', null, label),
-      h('ul', { class: 'mp-list' }, selection[key].map((item) => h('li', null, h('a', { href: modelAddress(item.id) }, this.name(item.id)), h('p', { class: 'muted' }, item.why))))) : null;
+      h('ul', { class: 'mp-list' }, selection[key].map((item) => h('li', null, h('a', { href: modelAddress(item.id) }, this.name(item.id)), this.sizes?.sizes[item.id] ? modelSize(this.sizes.sizes[item.id]) : null, h('p', { class: 'muted' }, item.why))))) : null;
     return h('section', { class: 'plate stack media-pick' }, h('h2', null, T.pickTitle),
-      h('span', { class: 'label' }, T.curated), h('a', { class: 'mp-name', href: modelAddress(pick.id) }, this.name(pick.id)), h('p', null, pick.why),
+      h('span', { class: 'label' }, T.curated), h('a', { class: 'mp-name', href: modelAddress(pick.id) }, this.name(pick.id)), this.sizes?.sizes[pick.id] ? modelSize(this.sizes.sizes[pick.id]) : null, h('p', null, pick.why),
       pick.machine_note ? h('div', null, h('h3', null, T.machineNote), h('p', { class: 'muted' }, pick.machine_note)) : null,
       selection.license_note ? h('div', null, h('h3', null, T.licenseNote), h('p', { class: 'muted' }, selection.license_note)) : null,
       h('div', { class: 'row' }, modelAction(this.models, pick.id, this.task.runnable)), contenders('alternatives', T.alternatives), contenders('newest', T.newest));
@@ -379,11 +395,12 @@ class CabMediaTask extends CabMedia {
           const others = item.also || [];
           return h('tr', null,
             h('td', null, h('a', { class: 'mp-name', href: modelAddress(item.id) }, item.name || item.id), h('div', { class: 'muted mono mp-sub' }, item.maker || T.unknown),
-              others.map((row) => h('div', { class: 'muted mp-sub' }, h('a', { href: row.url, ...EXTERNAL }, T.alsoOn(T.sources[row.source] || T.unknown))))),
+              others.map((row) => h('div', { class: 'muted mp-sub' }, h('a', { href: row.url, ...EXTERNAL }, T.alsoOn(T.sources[row.source] || T.unknown)), row.size_bytes != null ? ' ' + bytes(row.size_bytes) : null))),
             h('td', null, h('span', { class: 'chip quiet' }, T.sources[item.source] || T.unknown)),
             h('td', null, h('span', { class: 'chip quiet' }, T.taskKinds[item.kind] || T.taskKinds.other)),
             h('td', null, h('div', { style: others.length ? 'min-height:3em' : null }, h('span', { class: 'mono' }, fmtN(item.downloads)), rank(item)),
               others.map((row) => h('div', { class: 'muted mp-sub', role: 'group', 'aria-label': T.alsoOn(T.sources[row.source] || T.unknown) }, h('span', { class: 'mono' }, fmtN(row.downloads)), rank(row)))),
+            h('td', null, modelSize(item.size)),
             h('td', null, h('div', { class: 'mono', style: others.length ? 'min-height:3em' : null }, fmtN(item.likes)), others.map((row) => h('div', { class: 'muted mono mp-sub', role: 'group', 'aria-label': T.alsoOn(T.sources[row.source] || T.unknown) }, fmtN(row.likes)))),
             h('td', { class: 'muted' }, item.age_days == null ? T.unknown : T.ageDays(item.age_days)),
             h('td', null, modelAction(this.models, item.id, this.task.runnable)));

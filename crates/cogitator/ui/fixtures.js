@@ -30,8 +30,12 @@ export const MEDIA_T = {
   sourceToken: 'Civitai lists work better with a token',
   sourceError: (name) => `${name} could not be loaded. Try again later.`,
   taskKinds: { base: 'base', finetune: 'fine-tune', lora: 'LoRA', other: 'other' },
-  taskCols: { model: 'Model and maker', source: 'Source', kind: 'Kind', downloads: 'Total downloads', likes: 'Likes', age: 'Age', action: 'Action' },
+  taskCols: { model: 'Model and maker', source: 'Source', kind: 'Kind', downloads: 'Total downloads', size: 'Size', likes: 'Likes', age: 'Age', action: 'Action' },
   unknown: 'unknown',
+  sizeUnknown: '-',
+  sizedFor: (name) => `Sized for ${name}`,
+  buildLine: (name, n) => n > 1 ? `${name} (${n} builds)` : name,
+  fitPhrases: { gpu: 'Fits the GPU', split: 'Partly in system memory', cpu: 'System memory only', no: 'Too big', unknown: 'Fit unknown' },
   ageDays: (n) => `${n} ${n === 1 ? 'day' : 'days'} old`,
   useTaskModel: 'Use model',
   getTaskModel: 'Get model',
@@ -63,6 +67,8 @@ export const MEDIA_T = {
   fixtureAlternative: 'A quantized alternative when memory is limited.',
   fixtureNewest: 'A newer specialist to compare with the base model.',
   fixtureNewName: 'New picture',
+  fixtureTooBigName: 'Large picture',
+  fixtureFitUnknownName: 'Unmeasured picture',
 };
 
 const TASK_MAPPINGS = [
@@ -83,15 +89,24 @@ export const FIXTURE_TASKS = {
   fetched_at: FIXTURE_TIME,
 };
 const TASK_ITEMS = [
-  { id: 'hf:black-forest-labs/FLUX.2-klein-4B', source: 'hf', name: 'FLUX.2 Klein 4B', maker: 'black-forest-labs', url: 'https://huggingface.co/black-forest-labs/FLUX.2-klein-4B', kind: 'base', downloads: 203871, likes: 912, age_days: 45, week_rank: 1, month_rank: 2, thumbnail: null, also: [{ source: 'civitai', id: 'civitai:5678', url: 'https://civitai.com/models/5678', downloads: 96000, likes: 340, age_days: 45, week_rank: 3, month_rank: 15 }] },
-  { id: 'civitai:1234', source: 'civitai', name: 'Picture study', maker: 'cabinet-fixture', url: 'https://civitai.com/models/1234', kind: 'other', downloads: null, likes: null, age_days: 3, week_rank: 2, month_rank: null, thumbnail: null, also: [] },
-  { id: 'hf:xocialize/consistence-edit-FLUX.2-klein-4B-lora', source: 'hf', name: 'Consistence Edit LoRA', maker: 'xocialize', url: 'https://huggingface.co/xocialize/consistence-edit-FLUX.2-klein-4B-lora', kind: 'lora', downloads: 1800, likes: 29, age_days: 1, week_rank: 4, month_rank: 8, thumbnail: null, also: [] },
-  { id: 'hf:cabinet-fixture/new-picture', source: 'hf', name: MEDIA_T.fixtureNewName, maker: 'cabinet-fixture', url: 'https://huggingface.co/cabinet-fixture/new-picture', kind: 'other', downloads: null, likes: null, age_days: 0, week_rank: null, month_rank: null, thumbnail: null, also: [] },
+  { id: 'hf:black-forest-labs/FLUX.2-klein-4B', source: 'hf', name: 'FLUX.2 Klein 4B', maker: 'black-forest-labs', url: 'https://huggingface.co/black-forest-labs/FLUX.2-klein-4B', kind: 'base', downloads: 203871, likes: 912, age_days: 45, week_rank: 1, month_rank: 2, thumbnail: null, size: { bytes: 7800000000, build: 'bf16', fit: 'gpu', builds: 4 }, also: [{ source: 'civitai', id: 'civitai:5678', size_bytes: 6200000000, url: 'https://civitai.com/models/5678', downloads: 96000, likes: 340, age_days: 45, week_rank: 3, month_rank: 15 }] },
+  { id: 'civitai:1234', source: 'civitai', name: 'Picture study', maker: 'cabinet-fixture', url: 'https://civitai.com/models/1234', kind: 'other', downloads: null, likes: null, age_days: 3, week_rank: 2, month_rank: null, thumbnail: null, size: { bytes: 12000000000, build: 'fp16 pruned', fit: 'split', builds: 1 }, also: [] },
+  { id: 'hf:xocialize/consistence-edit-FLUX.2-klein-4B-lora', source: 'hf', name: 'Consistence Edit LoRA', maker: 'xocialize', url: 'https://huggingface.co/xocialize/consistence-edit-FLUX.2-klein-4B-lora', kind: 'lora', downloads: 1800, likes: 29, age_days: 1, week_rank: 4, month_rank: 8, thumbnail: null, size: { bytes: 300000000, build: 'default', fit: 'cpu', builds: 1 }, also: [] },
+  { id: 'hf:cabinet-fixture/new-picture', source: 'hf', name: MEDIA_T.fixtureNewName, maker: 'cabinet-fixture', url: 'https://huggingface.co/cabinet-fixture/new-picture', kind: 'other', downloads: null, likes: null, age_days: 0, week_rank: null, month_rank: null, thumbnail: null, size: null, also: [] },
 ];
+TASK_ITEMS.push(
+  { ...TASK_ITEMS[3], id: 'hf:cabinet-fixture/large-picture', name: MEDIA_T.fixtureTooBigName, age_days: 4, week_rank: 5, size: { bytes: 120000000000, build: 'fp32', fit: 'no', builds: 1 } },
+  { ...TASK_ITEMS[3], id: 'hf:cabinet-fixture/unmeasured-picture', name: MEDIA_T.fixtureFitUnknownName, age_days: 4, week_rank: 6, size: { bytes: 2000000000, build: 'fp8', fit: 'unknown', builds: 1 } },
+);
+const FIXTURE_SIZE_HOST = { name: 'fixture-host', budget_mb: 12000 };
+export const FIXTURE_SIZES = {
+  host: FIXTURE_SIZE_HOST, fetched_at: FIXTURE_TIME,
+  sizes: { ...Object.fromEntries(TASK_ITEMS.map((item) => [item.id, item.size])), 'hf:unsloth/FLUX.2-klein-4B-GGUF': { bytes: 5300000000, build: 'Q8_0', fit: 'gpu', builds: 4 } },
+};
 export const FIXTURE_TRENDING = Object.fromEntries(['make-picture', 'edit-picture'].map((task) => [task,
   Object.fromEntries(Object.keys(MEDIA_T.windows).map((window) => [window, {
-    task, window, items: (window === 'rising' ? [TASK_ITEMS[0]] : window === 'new' ? [TASK_ITEMS[2], TASK_ITEMS[1], TASK_ITEMS[3]] : TASK_ITEMS.slice(0, 3)).filter((item) => task === 'make-picture' || item.source === 'hf').map((item) => task === 'make-picture' ? item : { ...item, also: [] }),
-    fetched_at: FIXTURE_TIME, sources: { huggingface: 'ok', civitai: task === 'make-picture' ? 'no-token' : 'off' },
+    task, window, items: (window === 'rising' ? [TASK_ITEMS[0]] : window === 'new' ? [TASK_ITEMS[2], TASK_ITEMS[1], TASK_ITEMS[3]] : [TASK_ITEMS[0], TASK_ITEMS[1], TASK_ITEMS[2], TASK_ITEMS[4], TASK_ITEMS[5]]).filter((item) => task === 'make-picture' || item.source === 'hf').map((item) => task === 'make-picture' ? item : { ...item, also: [] }),
+    host: FIXTURE_SIZE_HOST, fetched_at: FIXTURE_TIME, sources: { huggingface: 'ok', civitai: task === 'make-picture' ? 'no-token' : 'off' },
   }])),
 ]));
 export const FIXTURE_PICKS = {

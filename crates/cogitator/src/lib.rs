@@ -19,6 +19,7 @@ pub mod installs;
 pub mod jobobject;
 pub mod manager;
 pub mod media;
+pub mod media_sizes;
 pub mod mcp;
 pub mod modelstore;
 pub mod notify;

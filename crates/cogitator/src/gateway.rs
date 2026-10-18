@@ -135,6 +135,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/media/model-card", get(crate::sources::model_card_route))
         .route("/api/v1/media/tasks", get(crate::trending::tasks_route))
         .route("/api/v1/media/trending", get(crate::trending::trending_route))
+        .route("/api/v1/media/sizes", get(crate::trending::sizes_route))
         .route("/api/v1/media/picks", get(crate::trending::picks_route))
         .route("/api/v1/media/profile", get(crate::profile_feed::get_profile))
         .route("/api/v1/media/profile/refresh", post(crate::profiles::refresh_profile))
@@ -611,7 +612,7 @@ fn budgets(state: &AppState) -> Vec<HostBudget> {
 }
 
 /// Every machine as the model browser judges it: this one and each peer, with what each reports about its hardware.
-fn host_specs(state: &AppState) -> Vec<crate::fit::HostSpec> {
+pub(crate) fn host_specs(state: &AppState) -> Vec<crate::fit::HostSpec> {
     let spec = |name: String, up: bool, this: bool, ledger: &serde_json::Value, url: Option<String>| {
         let platform: Option<crate::platform::Platform> = serde_json::from_value(ledger["platform"].clone()).ok();
         crate::fit::HostSpec {

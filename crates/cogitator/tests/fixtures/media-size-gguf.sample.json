@@ -1,0 +1,14 @@
+{
+  "id": "fixture/weights",
+  "siblings": [
+    {"rfilename": "weights-Q4_K_M.gguf", "size": 4000000000},
+    {"rfilename": "weights-Q6_K-00001-of-00002.gguf", "lfs": {"size": 3000000000}},
+    {"rfilename": "weights-Q6_K-00002-of-00002.gguf", "size": 3000000001},
+    {"rfilename": "weights-Q8_0.gguf", "size": 8000000000},
+    {"rfilename": "mmproj-F16.gguf", "size": 900000000},
+    {"rfilename": "weights-fp16.safetensors", "size": 16000000000},
+    {"rfilename": "weights-Q2_K.gguf"},
+    {"rfilename": "README.md", "size": 1000},
+    {"rfilename": "config.json", "size": 1000}
+  ]
+}

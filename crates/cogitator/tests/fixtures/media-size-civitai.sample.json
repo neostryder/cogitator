@@ -1,0 +1,16 @@
+{
+  "id": 42,
+  "name": "Fixture weights",
+  "modelVersions": [
+    {"publishedAt": "2026-10-17T12:00:00Z", "files": [
+      {"name": "weights.safetensors", "type": "Model", "primary": true, "sizeKB": 5000000, "metadata": {"fp": "fp16", "size": "pruned", "format": "SafeTensor"}},
+      {"name": "weights-fp8.safetensors", "type": "Model", "primary": false, "sizeKB": 2500000.5, "metadata": {"fp": "fp8", "format": "SafeTensor"}},
+      {"name": "weights.ckpt", "type": "Model", "sizeKB": 6000000, "metadata": {"format": "PickleTensor"}},
+      {"name": "weights.bin", "type": "Model", "sizeKB": 6000001},
+      {"name": "unknown.safetensors", "type": "Model", "metadata": {"fp": "fp32"}},
+      {"name": "vae.safetensors", "type": "VAE", "sizeKB": 900000},
+      {"name": "training.zip", "type": "Training Data", "sizeKB": 900000}
+    ]},
+    {"publishedAt": "2026-10-01T00:00:00Z", "files": [{"name": "old.safetensors", "type": "Model", "sizeKB": 100}]}
+  ]
+}

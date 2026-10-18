@@ -1,0 +1,20 @@
+{
+  "id": "fixture/components",
+  "siblings": [
+    {"rfilename": "transformer/diffusion_pytorch_model-00001-of-00002.safetensors", "size": 3000000000},
+    {"rfilename": "transformer/diffusion_pytorch_model-00002-of-00002.safetensors", "size": 3000000000},
+    {"rfilename": "text_encoder/model.safetensors", "lfs": {"size": 1000000000}},
+    {"rfilename": "vae/diffusion_pytorch_model.bin", "size": 100000000},
+    {"rfilename": "variants/nvfp4/transformer/model.safetensors", "size": 1500000000},
+    {"rfilename": "variants/nvfp4/text_encoder/model.safetensors", "size": 500000000},
+    {"rfilename": "weights_fp8_e4m3fn.safetensors", "size": 4000000000},
+    {"rfilename": "weights-fp8r.pt", "size": 4100000000},
+    {"rfilename": "weights-bf16.ckpt", "size": 8100000000},
+    {"rfilename": "tokenizer/tokenizer.bin", "size": 200000},
+    {"rfilename": "optimizer.pt", "size": 999999999},
+    {"rfilename": "scheduler.pt", "size": 1000},
+    {"rfilename": "config.json", "size": 1000},
+    {"rfilename": "tokenizer/vocab.json", "size": 20000},
+    {"rfilename": "preview.png", "size": 90000}
+  ]
+}

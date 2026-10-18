@@ -161,7 +161,7 @@ pub struct SearchPage {
     pub hosts: Vec<HostSpec>,
 }
 
-fn pick_host<'a>(hosts: &'a [HostSpec], name: &str) -> Option<&'a HostSpec> {
+pub(crate) fn pick_host<'a>(hosts: &'a [HostSpec], name: &str) -> Option<&'a HostSpec> {
     hosts.iter().find(|h| h.name == name).or_else(|| hosts.iter().find(|h| h.this_machine)).or_else(|| hosts.first())
 }
 

@@ -519,7 +519,7 @@ pub(crate) async fn trending_route(State(state): State<AppState>, Query(params):
 }
 
 fn invalid_query() -> Response {
-    (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "This trending query is invalid. Send a listed task, a window of now, rising, or new, and a limit from 1 to 50.", "code": "source_error"}}))).into_response()
+    (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "This trending query is invalid. It needs a listed task, a window (now, rising, or new), and a limit from 1 to 50.", "code": "source_error"}}))).into_response()
 }
 
 pub(crate) async fn picks_route(State(state): State<AppState>) -> impl IntoResponse {
@@ -1060,7 +1060,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             let error = response.json::<Value>().await.unwrap();
             assert_eq!(error["error"]["code"], "source_error");
-            assert_eq!(error["error"]["message"], "This trending query is invalid. Send a listed task, a window of now, rising, or new, and a limit from 1 to 50.");
+            assert_eq!(error["error"]["message"], "This trending query is invalid. It needs a listed task, a window (now, rising, or new), and a limit from 1 to 50.");
         }
         let picks_dir = dir.path().join("media").join("models");
         tokio::fs::create_dir_all(&picks_dir).await.unwrap();

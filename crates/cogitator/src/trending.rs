@@ -316,6 +316,7 @@ struct CatalogPool {
     streams: Vec<CatalogStream>,
     sources: SourceStatus,
     hidden: usize,
+    fills: Vec<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -328,17 +329,26 @@ struct SearchOptions<'a> {
     cursor: Option<&'a str>,
 }
 
+struct SearchCursor<'a> {
+    key: &'a str,
+    offset: usize,
+    fills: Vec<(usize, usize)>,
+}
+
 impl Default for SearchOptions<'_> {
     fn default() -> Self { Self { sort: "best", floors: true, fold: true, cursor: None } }
 }
 
-fn cursor_parts(cursor: &str) -> Option<(&str, usize)> {
-    let (key, offset) = cursor.split_once('_')?;
+fn cursor_parts(cursor: &str) -> Option<SearchCursor<'_>> {
+    let mut parts = cursor.splitn(3, '_');
+    let (key, offset, fills) = (parts.next()?, parts.next()?, parts.next()?);
     if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) { return None }
     if offset.is_empty() || !offset.bytes().all(|b| b.is_ascii_digit()) { return None }
     let offset = offset.parse().ok()?;
     if offset > 1000 { return None }
-    Some((key, offset))
+    let fills: Vec<(usize, usize)> = serde_json::from_slice(&hex::decode(fills).ok()?).ok()?;
+    if fills.is_empty() || fills.len() > 1001 || fills[0].0 != 0 || fills.iter().any(|(served, count)| *served > 1000 || *count == 0) || fills.windows(2).any(|pair| pair[0].0 >= pair[1].0) { return None }
+    Some(SearchCursor { key, offset, fills })
 }
 
 fn search_key(task: &Task, query: &str, options: &SearchOptions<'_>, host: Option<&HostSpec>) -> String {
@@ -418,6 +428,7 @@ async fn fill_catalog(client: &SourceClient, pool: &mut CatalogPool, query: &str
         }
     }
     if pool.raw.len() >= 1000 { for source in &mut pool.streams { source.exhausted = true; } }
+    if let Some((served, count)) = pool.fills.last_mut() && *served == pool.served { *count += 1; } else { pool.fills.push((pool.served, 1)); }
     prepare_catalog(pool, options, client.config.search_floor_downloads, client.config.search_floor_likes);
 }
 
@@ -425,7 +436,8 @@ async fn catalog_page(client: Option<&SourceClient>, task: &Task, query: &str, l
     let empty = || TrendingResponse { task: task.id.into(), window: "all".into(), items: Vec::new(), host: media_sizes::host_summary(host), fetched_at: now(), sources: SourceStatus { huggingface: if task.hf_pipeline_tags.is_empty() { "off" } else { "error" }.into(), civitai: if task.civitai_types.is_empty() { "off" } else { "error" }.into() } };
     let Some(client) = client else { return SearchResponse { list: empty(), next_cursor: None, hidden: Hidden { floors: 0 } } };
     let key = search_key(task, query, options, host);
-    let offset = options.cursor.and_then(cursor_parts).map_or(0, |(_, offset)| offset);
+    let cursor = options.cursor.and_then(cursor_parts);
+    let offset = cursor.as_ref().map_or(0, |cursor| cursor.offset);
     let mut cache = client.search_pools.lock().await;
     let ttl = client.config.search_cache_ttl_secs.min(900);
     cache.pools.retain(|_, pool| now().saturating_sub(pool.created) < ttl);
@@ -433,23 +445,25 @@ async fn catalog_page(client: Option<&SourceClient>, task: &Task, query: &str, l
     if !cache.pools.contains_key(&key) {
         if cache.pools.len() >= 16 && let Some(oldest) = cache.pools.iter().min_by_key(|(_, pool)| pool.touched).map(|(key, _)| key.clone()) { cache.pools.remove(&oldest); }
         let streams = [(false, task.hf_pipeline_tags), (true, task.civitai_types)].into_iter().flat_map(|(civ, tags)| tags.iter().flat_map(move |tag| ["downloads", "likes", "trending"].map(move |order| CatalogStream { civ, tag, order, cursor: None, exhausted: false }))).collect();
-        cache.pools.insert(key.clone(), CatalogPool { created: now(), touched: std::time::Instant::now(), raw: BTreeMap::new(), ordered: Vec::new(), served: 0, streams, sources: SourceStatus { huggingface: "off".into(), civitai: "off".into() }, hidden: 0 });
+        cache.pools.insert(key.clone(), CatalogPool { created: now(), touched: std::time::Instant::now(), raw: BTreeMap::new(), ordered: Vec::new(), served: 0, streams, sources: SourceStatus { huggingface: "off".into(), civitai: "off".into() }, hidden: 0, fills: Vec::new() });
     }
     let pool = cache.pools.get_mut(&key).unwrap();
     pool.touched = std::time::Instant::now();
-    if rebuilding {
-        while pool.served < offset {
-            let end = (pool.served + limit).min(offset);
-            while pool.ordered.len() < end && pool.streams.iter().any(|source| !source.exhausted) { fill_catalog(client, pool, query, options).await; }
-            if pool.ordered.len() < end { break }
-            pool.served = end;
+    if rebuilding && let Some(cursor) = cursor {
+        for (served, count) in cursor.fills {
+            pool.served = served.min(pool.ordered.len());
+            for _ in 0..count {
+                if pool.streams.iter().all(|source| source.exhausted) { break }
+                fill_catalog(client, pool, query, options).await;
+            }
         }
+        pool.served = pool.served.max(offset.min(pool.ordered.len()));
     }
     while pool.ordered.len() < offset + limit && pool.streams.iter().any(|source| !source.exhausted) { fill_catalog(client, pool, query, options).await; }
     let end = (offset + limit).min(pool.ordered.len());
     let items = pool.ordered.get(offset..end).unwrap_or_default().to_vec();
     pool.served = pool.served.max(end);
-    let next_cursor = (end < pool.ordered.len() || pool.streams.iter().any(|source| !source.exhausted)).then(|| format!("{key}_{end}"));
+    let next_cursor = (end < pool.ordered.len() || pool.streams.iter().any(|source| !source.exhausted)).then(|| format!("{key}_{end}_{}", hex::encode(serde_json::to_vec(&pool.fills).unwrap())));
     SearchResponse { list: TrendingResponse { items, sources: pool.sources.clone(), ..empty() }, next_cursor, hidden: Hidden { floors: pool.hidden } }
 }
 
@@ -540,7 +554,7 @@ pub(crate) async fn search_route(State(state): State<AppState>, Query(params): Q
     let hosts = crate::gateway::host_specs(&state);
     let host = crate::browse::pick_host(&hosts, params.get("host").map_or("", String::as_str));
     let options = SearchOptions { sort: params.get("sort").map_or("best", String::as_str), floors: params.get("floors").is_none_or(|value| value == "1"), fold: params.get("fold").is_none_or(|value| value == "1"), cursor: params.get("cursor").map(String::as_str) };
-    if options.cursor.and_then(cursor_parts).is_some_and(|(key, _)| key != search_key(task, query, &options, host)) { return invalid_query() }
+    if options.cursor.and_then(cursor_parts).is_some_and(|cursor| cursor.key != search_key(task, query, &options, host)) { return invalid_query() }
     Json(catalog_page(state.sources.as_deref(), task, query, limit, host, &options).await).into_response()
 }
 
@@ -1108,8 +1122,13 @@ mod tests {
         assert!(last.next_cursor.is_none());
         let all: Vec<_> = first.list.items.iter().chain(&second.list.items).chain(&last.list.items).map(|row| &row.id).collect();
         assert_eq!(all.len(), all.iter().copied().collect::<BTreeSet<_>>().len());
+        let narrow = catalog_page(Some(&client), &TASKS[1], "", 1, None, &options).await;
+        assert!(cursor_parts(narrow.next_cursor.as_deref().unwrap()).is_some());
         client.search_pools.lock().await.pools.clear();
-        let rebuilt = catalog_page(Some(&client), &TASKS[1], "", 2, None, &last_options).await;
+        let narrow_next = catalog_page(Some(&client), &TASKS[1], "", 1, None, &SearchOptions { cursor: narrow.next_cursor.as_deref(), ..options }).await;
+        assert_eq!(ids(&narrow_next.list.items), ["hf:owner/b"]);
+        client.search_pools.lock().await.pools.clear();
+        let rebuilt = catalog_page(Some(&client), &TASKS[1], "", 1, None, &last_options).await;
         assert_eq!(ids(&rebuilt.list.items), ids(&last.list.items));
         assert!(rebuilt.next_cursor.is_none());
         assert_eq!(mock.calls.lock().unwrap().iter().filter(|(uri, _)| uri.query().unwrap().contains("cursor=second")).count(), 3);
@@ -1216,7 +1235,10 @@ mod tests {
             let params = HashMap::from([("task".into(), "make-picture".into()), (key.into(), value.into())]);
             assert!(search_params(&params).is_none(), "{key}={value}");
         }
-        assert!(cursor_parts(&format!("{}_50", "a".repeat(64))).is_some());
+        assert!(cursor_parts(&format!("{}_50_{}", "a".repeat(64), hex::encode("[[0,1]]"))).is_some());
+        for (offset, fills) in [(1001, "[[0,1]]"), (1, "[]"), (1, "[[0,0]]"), (1, "[[0,1],[0,2]]"), (1, "[[0,1],[1001,1]]"), (1, "[[1,1]]")] {
+            assert!(cursor_parts(&format!("{}_{offset}_{}", "a".repeat(64), hex::encode(fills))).is_none());
+        }
     }
 
     #[tokio::test]
@@ -1446,7 +1468,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], "source_error");
         }
-        let mismatch = format!("{}_1", "a".repeat(64));
+        let mismatch = format!("{}_1_{}", "a".repeat(64), hex::encode("[[0,1]]"));
         assert_eq!(http.get(url("search", &[("task", "make-picture"), ("cursor", &mismatch)])).bearer_auth(&key).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
         tokio::fs::create_dir_all(&picks_dir).await.unwrap();
         tokio::fs::write(picks_dir.join("picks.json"), include_bytes!("../data/picks.example.json")).await.unwrap();

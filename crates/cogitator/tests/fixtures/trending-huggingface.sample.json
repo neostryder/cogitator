@@ -1,0 +1,13 @@
+[
+  {
+    "id": "abenzerps/Qwen-Image-2.1-Uncensored-Quantized",
+    "trendingScore": 422,
+    "downloads": 2571722,
+    "downloadsAllTime": 2571722,
+    "likes": 4494,
+    "createdAt": "2026-09-20T15:51:13Z",
+    "lastModified": "2026-10-12T07:10:55Z",
+    "tags": ["base_model:Qwen/Qwen-Image-2.1", "base_model:quantized:Qwen/Qwen-Image-2.1"],
+    "cardData": {"base_model": ["Qwen/Qwen-Image-2.1"], "base_model_relation": "quantized"}
+  }
+]

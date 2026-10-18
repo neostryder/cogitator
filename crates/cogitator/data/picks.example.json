@@ -1,0 +1,17 @@
+{
+  "note": "This example explains the file format and does not recommend a model.",
+  "version": 1,
+  "updated": null,
+  "tasks": {
+    "make-picture": {
+      "pick": {
+        "id": "hf:example/image-model",
+        "why": "This example needs a researched choice.",
+        "machine_note": null
+      },
+      "alternatives": [],
+      "newest": [],
+      "license_note": null
+    }
+  }
+}

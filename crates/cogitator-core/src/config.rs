@@ -87,6 +87,9 @@ pub struct MediaConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SourceConfig {
+    pub trending_snapshots: bool,
+    pub trending_snapshot_top: usize,
+    pub trending_cache_ttl_secs: u64,
     pub source_cache_ttl_secs: u64,
     pub source_cache_ttl_ceiling_secs: u64,
     pub source_relation_limit: usize,
@@ -105,6 +108,9 @@ pub struct SourceConfig {
 impl Default for SourceConfig {
     fn default() -> Self {
         Self {
+            trending_snapshots: true,
+            trending_snapshot_top: 100,
+            trending_cache_ttl_secs: 900,
             source_cache_ttl_secs: 6 * 3600,
             source_cache_ttl_ceiling_secs: 24 * 3600,
             source_relation_limit: 20,
@@ -650,6 +656,19 @@ comfyui_dir = \"comfy\"
         assert_eq!(sources.source_concurrency, 2);
         assert_eq!(sources.civitai_token_env, "PRIVATE_CIVITAI_TOKEN");
         assert_eq!(media_config("").media.unwrap().sources.source_cache_ttl_secs, 21600);
+    }
+
+    #[test]
+    fn trending_settings_share_the_media_section() {
+        let cfg = media_config("trending_snapshots = false\ntrending_snapshot_top = 500\ntrending_cache_ttl_secs = 86400\n");
+        let sources = cfg.media.unwrap().sources;
+        assert!(!sources.trending_snapshots);
+        assert_eq!(sources.trending_snapshot_top, 500);
+        assert_eq!(sources.trending_cache_ttl_secs, 86400);
+        let defaults = media_config("").media.unwrap().sources;
+        assert!(defaults.trending_snapshots);
+        assert_eq!(defaults.trending_snapshot_top, 100);
+        assert_eq!(defaults.trending_cache_ttl_secs, 900);
     }
 
     #[test]

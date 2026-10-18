@@ -464,6 +464,9 @@ cab-search-table { display: grid; gap: 10px; min-width: 0; }
 .st-summary { color: var(--muted); }
 .st-facets { display: flex; flex-wrap: wrap; gap: 8px; }
 .st-search-also { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; color: var(--muted); }
+.st-search-also input, .st-columns input { width: auto; min-height: 0; accent-color: var(--brass); }
+.st-facet button { border-radius: 999px; padding: 6px 12px; }
+.st-facet button.on { border-color: var(--brass); color: var(--brass-hi); background: color-mix(in srgb, var(--brass) 14%, var(--plate-top)); }
 .st-search-also label { display: inline-flex; align-items: center; gap: 4px; min-height: 44px; }
 .st-facet { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .st-facet span { color: var(--muted); margin-right: 4px; }

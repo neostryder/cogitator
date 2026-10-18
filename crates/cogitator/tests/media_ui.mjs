@@ -278,6 +278,9 @@ assert.ok(!task.textContent.includes(T.windowUnavailable));
 assert.equal(find(task, (node) => node.localName === 'cab-search-table').length, 1);
 assert.equal(find(task, (node) => node.localName === 'table').length, 1);
 assert.ok(find(task, (node) => node.localName === 'tbody')[0].textContent.includes('FLUX.2 Klein 4B'));
+const taskTable = find(task, (node) => node.localName === 'cab-search-table')[0];
+const detailNode = taskTable.detail(taskTable.rows[0], null);
+assert.ok(detailNode.textContent.includes(taskTable.rows[0].name));
 
 const sampleRows = [
   { id: 'first', name: 'Café art model', maker: 'Ada', tags: ['line art'], description: 'portrait study', kind: 'lora', source: 'hf', downloads: 20, windows: ['now'] },

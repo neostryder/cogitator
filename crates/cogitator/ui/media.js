@@ -367,6 +367,7 @@ class CabMediaTask extends CabMedia {
   }
 
   searchSection() {
+    const host = [...this.now.values()].find((list) => list?.host)?.host || this.sizes?.host;
     const merged = new Map();
     for (const window of Object.keys(T.windows)) for (const [index, item] of (this.now.get(window)?.items || []).entries()) {
       const row = merged.get(item.id) || { ...item, windows: [], window_order: {} };

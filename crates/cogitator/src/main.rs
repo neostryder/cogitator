@@ -121,7 +121,7 @@ enum KeysCmd {
         name: String,
         #[arg(long, default_value = "infer", value_parser = parse_scope)]
         scope: Scope,
-        /// A low key never causes another model to be evicted; its work waits instead.
+        /// A low key waits instead of evicting; an interactive key may preempt automated work.
         #[arg(long, default_value = "normal", value_parser = parse_class)]
         class: Class,
     },
@@ -135,7 +135,8 @@ fn parse_class(s: &str) -> Result<Class, String> {
     match s {
         "normal" => Ok(Class::Normal),
         "low" => Ok(Class::Low),
-        _ => Err("class must be normal or low".into()),
+        "interactive" => Ok(Class::Interactive),
+        _ => Err("class must be normal, low, or interactive".into()),
     }
 }
 

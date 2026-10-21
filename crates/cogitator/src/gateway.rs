@@ -279,8 +279,11 @@ async fn auth(State(state): State<AppState>, mut req: Request, next: Next, neede
     let verdict = state.keys.lock().unwrap().check(secret, needed);
     match verdict {
         Ok((class, name)) => {
-            let lowered = req.headers().get(fleet::CLASS_HEADER).is_some_and(|v| v.as_bytes() == b"low");
-            let class = if lowered { Class::Low } else { class };
+            let class = match req.headers().get(fleet::CLASS_HEADER).map(|v| v.as_bytes()) {
+                Some(b"low") => Class::Low,
+                Some(b"interactive") if class == Class::Interactive => Class::Interactive,
+                _ => class,
+            };
             req.extensions_mut().insert(class);
             req.extensions_mut().insert(Caller(name));
             next.run(req).await
@@ -296,6 +299,7 @@ pub(crate) struct Caller(pub(crate) String);
 
 fn load_error(e: LoadError, model: &str) -> Response {
     match e {
+        LoadError::Preempted(secs) => preempted(secs),
         LoadError::NotFound => error(StatusCode::NOT_FOUND, "model_not_found", "no such model"),
         LoadError::Deferred => error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -309,6 +313,13 @@ fn load_error(e: LoadError, model: &str) -> Response {
             error(StatusCode::SERVICE_UNAVAILABLE, "engine_unavailable", "engine failed to start")
         }
     }
+}
+
+fn preempted(secs: u64) -> Response {
+    let mut resp = error(StatusCode::SERVICE_UNAVAILABLE, "preempted", "interactive work needs this engine's memory; retry elsewhere");
+    resp.headers_mut().insert("x-cogitator-retry", HeaderValue::from_static("elsewhere"));
+    resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_str(&secs.max(1).to_string()).unwrap());
+    resp
 }
 
 /// Loads a model (or a role's first workable model) now, so the next request starts warm.
@@ -677,15 +688,17 @@ fn resolve_error(e: ResolveError) -> Response {
 }
 
 /// What each machine could hold: this one and every peer whose memory is visible.
-fn budgets(state: &AppState) -> Vec<HostBudget> {
+fn budgets(state: &AppState, class: Class) -> Vec<HostBudget> {
     let me = state.manager.view();
-    let mut out = vec![HostBudget { name: state.fleet.name().to_string(), up: true, budget_mb: me.budget_mb, free_mb: me.free_mb }];
+    let priorities = ["text", "vision", "speech", "embedding"].into_iter().filter_map(|kind| state.manager.template_priority(kind).map(|p| (kind.to_string(), p))).collect();
+    let mut out = vec![HostBudget { name: state.fleet.name().to_string(), up: true, budget_mb: me.budget_mb, free_mb: me.free_mb, loaded: Some(state.manager.loaded_entries()), class, priorities }];
     for p in state.fleet.peer_view() {
         out.push(HostBudget {
             name: p["name"].as_str().unwrap_or("peer").to_string(),
             up: p["up"].as_bool().unwrap_or(false),
             budget_mb: p["ledger"]["budget_mb"].as_u64().unwrap_or(0),
             free_mb: p["ledger"]["free_mb"].as_u64().unwrap_or(0),
+            ..Default::default()
         });
     }
     out
@@ -741,11 +754,11 @@ async fn browse_model(State(state): State<AppState>, axum::extract::Query(params
 }
 
 /// Reads a Hugging Face page and judges it for every machine in the fleet. Changes nothing.
-async fn resolve_page(State(state): State<AppState>, Json(body): Json<serde_json::Value>) -> Response {
+async fn resolve_page(State(state): State<AppState>, Extension(class): Extension<Class>, Json(body): Json<serde_json::Value>) -> Response {
     let Some(url) = body.get("url").and_then(|u| u.as_str()) else {
         return error(StatusCode::BAD_REQUEST, "missing_url", "request needs a url field");
     };
-    match resolver::resolve(&state.hf, url, &budgets(&state), state.manager.data_dir()).await {
+    match resolver::resolve(&state.hf, url, &budgets(&state, class), state.manager.data_dir()).await {
         Ok(r) => Json(json!(r)).into_response(),
         Err(e) => resolve_error(e),
     }
@@ -876,6 +889,9 @@ async fn app_proxy_run(state: &AppState, class: Class, id: String, rest: String,
         }
         Err(e) => {
             tracing::error!(model = %id, error = %e, "service request failed");
+            if lease.is_preempted() {
+                return preempted(lease.retry_after());
+            }
             drop(lease);
             state.manager.report_dead(&id).await;
             error(StatusCode::BAD_GATEWAY, "engine_error", "service did not answer")
@@ -918,19 +934,28 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
 
     let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     let mut failed: Vec<String> = Vec::new();
+    let mut cut = None;
     let loaded = state.manager.loaded_ids();
     let (lease, served_by, resp) = loop {
         let (lease, served_by) = match state.manager.ensure_any_except(&model, class, &failed).await {
             Ok(l) => l,
             Err(LoadError::NotFound) if !failed.is_empty() => {
+                if let Some(secs) = cut {
+                    return preempted(secs);
+                }
                 return error(StatusCode::BAD_GATEWAY, "engine_error", "engine did not answer");
             }
-            Err(e) => return load_error(e, &model),
+            Err(e) => return cut.map_or_else(|| load_error(e, &model), preempted),
         };
         match send_local(state, &parts, &bytes, path, &lease).await {
             Ok(resp) => break (lease, served_by, resp),
             Err(e) => {
                 tracing::error!(%model, served_by = %served_by, error = %e, "engine request failed");
+                if lease.is_preempted() {
+                    cut = Some(lease.retry_after());
+                    failed.push(served_by);
+                    continue;
+                }
                 // The ledger believed this engine was running. Free it so it starts fresh, and try the next in the chain.
                 drop(lease);
                 state.manager.report_dead(&served_by).await;
@@ -950,7 +975,7 @@ async fn send_local(
     bytes: &axum::body::Bytes,
     path: &str,
     lease: &Lease,
-) -> Result<reqwest::Response, reqwest::Error> {
+) -> Result<reqwest::Response, LoadError> {
     let url = format!("http://127.0.0.1:{}{}", lease.port, path);
     let content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let body = match state.manager.upstream_model(lease.id()) {
@@ -962,7 +987,11 @@ async fn send_local(
     if let Some(ct) = parts.headers.get(header::CONTENT_TYPE) {
         upstream = upstream.header(header::CONTENT_TYPE, ct);
     }
-    upstream.send().await
+    tokio::select! {
+        biased;
+        _ = lease.preempted() => Err(LoadError::Preempted(lease.retry_after())),
+        response = upstream.send() => response.map_err(|e| LoadError::StartFailed(e.to_string())),
+    }
 }
 
 /// Which link of a chain answered, reported back in response headers.
@@ -991,7 +1020,17 @@ fn relay<H: Send + 'static>(resp: reqwest::Response, held: H, served: Served) ->
     if let Some(ct) = resp.headers().get(header::CONTENT_TYPE) {
         out = out.header(header::CONTENT_TYPE, ct);
     }
-    let stream = resp.bytes_stream().map(move |chunk| {
+    for name in ["x-cogitator-error", "x-cogitator-retry", "retry-after"] {
+        if let Some(value) = resp.headers().get(name) {
+            out = out.header(name, value);
+        }
+    }
+    let stream = resp.bytes_stream().take_while(|chunk| {
+        if let Err(e) = chunk {
+            tracing::warn!(error = %e, "upstream stream ended after an engine failure or preemption");
+        }
+        std::future::ready(chunk.is_ok())
+    }).map(move |chunk| {
         let _held = &held;
         chunk
     });
@@ -1024,6 +1063,7 @@ async fn proxy_chain(
         state.manager.order_by_load(&mut chain);
     }
     let mut tried: Vec<String> = Vec::new();
+    let mut cut = None;
     let loaded = state.manager.loaded_ids();
 
     for (i, member) in chain.iter().enumerate() {
@@ -1040,6 +1080,9 @@ async fn proxy_chain(
                 let lease = match state.manager.ensure_loaded(name, class).await {
                     Ok(l) => l,
                     Err(e) => {
+                        if let LoadError::Preempted(secs) = &e {
+                            cut = Some(*secs);
+                        }
                         tried.push(format!("{}/{name}: {e}", fleet.name()));
                         continue;
                     }
@@ -1056,6 +1099,11 @@ async fn proxy_chain(
                     }
                     Err(e) => {
                         tracing::error!(model = %name, error = %e, "engine request failed");
+                        if lease.is_preempted() {
+                            cut = Some(lease.retry_after());
+                            tried.push(format!("{}/{name}: preempted", fleet.name()));
+                            continue;
+                        }
                         drop(lease);
                         state.manager.report_dead(name).await;
                         tried.push(format!("{}/{name}: engine did not answer", fleet.name()));
@@ -1081,12 +1129,15 @@ async fn proxy_chain(
                     body
                 };
                 let hold = state.manager.hold(member);
-                match fleet.forward(peer, parts.method.clone(), path, content_type, body, class == Class::Low).await {
+                match fleet.forward(peer, parts.method.clone(), path, content_type, body, class).await {
                     Ok(resp) if !fleet::should_fail_over(resp.status().as_u16()) => {
                         let model = resp.headers().get("x-cogitator-model").and_then(|v| v.to_str().ok()).unwrap_or(name).to_string();
                         return relay(resp, hold, served(peer_name, &model));
                     }
                     Ok(resp) => {
+                        if resp.headers().get("x-cogitator-error").is_some_and(|v| v == "preempted") {
+                            cut = Some(resp.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(1));
+                        }
                         let status = resp.status().as_u16();
                         if status == 401 || status == 403 {
                             fleet.mark_down(peer, "the peer rejected this host's key");
@@ -1101,6 +1152,9 @@ async fn proxy_chain(
                 }
             }
         }
+    }
+    if let Some(secs) = cut {
+        return preempted(secs);
     }
     error(StatusCode::SERVICE_UNAVAILABLE, "chain_exhausted", &format!("no machine in the chain could serve {asked} ({})", tried.join("; ")))
 }

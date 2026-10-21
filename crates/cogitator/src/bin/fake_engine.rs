@@ -92,9 +92,10 @@ async fn chat(State(Fake { name, crash, busy }): State<Fake>, Json(body): Json<V
             .map(|w| Ok(Event::default().data(json!({"choices": [{"delta": {"content": w}}]}).to_string())))
             .chain(std::iter::once(Ok(Event::default().data("[DONE]"))))
             .collect();
-        let slow = stream::unfold(chunks.into_iter(), |mut it| async move {
+        let delay = body.get("stream_delay_ms").and_then(Value::as_u64).unwrap_or(40);
+        let slow = stream::unfold(chunks.into_iter(), move |mut it| async move {
             let next = it.next()?;
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
             Some((next, it))
         });
         return Sse::new(slow).into_response();

@@ -28,6 +28,8 @@ pub enum LoadError {
     Deferred,
     #[error("the load gate is closed: {0}")]
     GateClosed(String),
+    #[error("the engine was preempted by an interactive request")]
+    Preempted(u64),
 }
 
 /// What an owner's request to unload one model came to.
@@ -55,6 +57,7 @@ struct Engine {
     cfg: EngineConfig,
     load_lock: tokio::sync::Mutex<()>,
     child: Mutex<Option<Child>>,
+    run: Mutex<Arc<tokio::sync::watch::Sender<bool>>>,
 }
 
 pub struct Manager {
@@ -76,6 +79,7 @@ pub struct Manager {
     /// Keeps gated engines off a desktop GPU while the person is there; absent when the config has no `[gate]`.
     gate: Option<Arc<Gate>>,
     http: reqwest::Client,
+    preempt_drain_secs: u64,
 }
 
 /// Counts one in-flight request on a chain member while it lives.
@@ -101,11 +105,13 @@ fn always_on(mut cfg: EngineConfig) -> EngineConfig {
     cfg
 }
 
-/// Holds a loaded model open: while a lease exists the model cannot be evicted or idled out.
+/// A lease protects interactive work and keeps an engine from idling out.
 pub struct Lease {
     manager: Arc<Manager>,
     id: String,
     pub port: u16,
+    class: Class,
+    run: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 impl Lease {
@@ -113,14 +119,32 @@ impl Lease {
     pub fn id(&self) -> &str {
         &self.id
     }
+
+    pub fn is_preempted(&self) -> bool {
+        *self.run.borrow()
+    }
+
+    pub async fn preempted(&self) {
+        let _ = self.run.subscribe().wait_for(|cut| *cut).await;
+    }
+
+    pub fn retry_after(&self) -> u64 {
+        self.manager.preempt_drain_secs.max(1)
+    }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         let now = self.manager.now_ms();
         let mut ledger = self.manager.ledger.lock().unwrap();
+        if self.manager.engine(&self.id).is_none_or(|engine| !Arc::ptr_eq(&self.run, &engine.run.lock().unwrap())) {
+            return;
+        }
         if let Some(e) = ledger.get_mut(&self.id) {
             e.in_flight = e.in_flight.saturating_sub(1);
+            if self.class == Class::Interactive {
+                e.interactive_in_flight = e.interactive_in_flight.saturating_sub(1);
+            }
             e.last_used = now;
         }
     }
@@ -132,6 +156,7 @@ pub struct ModelState {
     pub state: &'static str,
     pub memory_mb: u64,
     pub in_flight: u32,
+    pub draining: bool,
     /// Lower numbers are more important and are evicted last.
     pub priority: u8,
     /// How long the model may sit idle before it is unloaded.
@@ -172,7 +197,7 @@ impl Manager {
             .engines
             .iter()
             .map(|e| {
-                (e.id.clone(), Arc::new(Engine { cfg: always_on(e.clone()), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None) }))
+                (e.id.clone(), Arc::new(Engine { cfg: always_on(e.clone()), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None), run: Mutex::new(Arc::new(tokio::sync::watch::channel(false).0)) }))
             })
             .collect();
         Arc::new(Self {
@@ -190,6 +215,7 @@ impl Manager {
             member_load: Mutex::new(HashMap::new()),
             gate,
             http: reqwest::Client::builder().no_proxy().build().expect("http client"),
+            preempt_drain_secs: cfg.ledger.preempt_drain_secs,
         })
     }
 
@@ -371,6 +397,10 @@ impl Manager {
         self.ledger.lock().unwrap().entries().iter().map(|e| e.id.clone()).collect()
     }
 
+    pub fn loaded_entries(&self) -> Vec<Entry> {
+        self.ledger.lock().unwrap().entries().to_vec()
+    }
+
     pub fn is_loaded(&self, id: &str) -> bool {
         self.ledger.lock().unwrap().entries().iter().any(|e| e.id == id)
     }
@@ -448,7 +478,7 @@ impl Manager {
         if old.cfg.port != cfg.port || old.cfg.memory_mb != cfg.memory_mb || old.child.lock().unwrap().is_some() {
             return false;
         }
-        engines.insert(cfg.id.clone(), Arc::new(Engine { cfg: always_on(cfg), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None) }));
+        engines.insert(cfg.id.clone(), Arc::new(Engine { cfg: always_on(cfg), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None), run: Mutex::new(Arc::new(tokio::sync::watch::channel(false).0)) }));
         true
     }
 
@@ -458,7 +488,7 @@ impl Manager {
         if engines.contains_key(&cfg.id) || engines.values().any(|e| e.cfg.port == cfg.port) {
             return false;
         }
-        engines.insert(cfg.id.clone(), Arc::new(Engine { cfg: always_on(cfg), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None) }));
+        engines.insert(cfg.id.clone(), Arc::new(Engine { cfg: always_on(cfg), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None), run: Mutex::new(Arc::new(tokio::sync::watch::channel(false).0)) }));
         true
     }
 
@@ -496,13 +526,13 @@ impl Manager {
                 continue;
             }
             match ledger.entries().iter().find(|e| e.id == id) {
-                Some(e) if e.in_flight == 0 => return Probe::Idle(id),
+                Some(e) if e.in_flight == 0 && !e.draining => return Probe::Idle(id),
                 Some(_) => continue,
                 None => {
-                    let admit = ledger.plan(&id, cfg.ledger_mb(), cfg.priority);
+                    let admit = ledger.plan_for(&id, cfg.ledger_mb(), cfg.priority, class);
                     let ok = match class {
                         Class::Low => admit == Admission::Fits,
-                        Class::Normal => admit != Admission::NoCapacity,
+                        Class::Normal | Class::Interactive => admit != Admission::NoCapacity,
                     };
                     if ok {
                         return Probe::Loadable(id);
@@ -529,6 +559,7 @@ impl Manager {
                         state: if e.in_flight > 0 { "busy" } else { "ready" },
                         memory_mb: e.mb,
                         in_flight: e.in_flight,
+                        draining: e.draining,
                         priority: cfg.priority,
                         idle_ttl_secs: cfg.idle_ttl_secs,
                         resident: cfg.resident,
@@ -543,6 +574,7 @@ impl Manager {
                         state: "installed",
                         memory_mb: cfg.memory_mb,
                         in_flight: 0,
+                        draining: false,
                         priority: cfg.priority,
                         idle_ttl_secs: cfg.idle_ttl_secs,
                         resident: cfg.resident,
@@ -562,14 +594,18 @@ impl Manager {
         ledger.entries().iter().any(|e| e.id == id && e.in_flight > 0)
     }
 
-    fn try_lease(self: &Arc<Self>, id: &str) -> Option<Lease> {
+    fn try_lease(self: &Arc<Self>, id: &str, class: Class) -> Result<Option<Lease>, LoadError> {
         let now = self.now_ms();
         let mut ledger = self.ledger.lock().unwrap();
-        let e = ledger.get_mut(id)?;
+        let Some(e) = ledger.get_mut(id) else { return Ok(None) };
+        if e.draining {
+            return Err(LoadError::Preempted(self.preempt_drain_secs.max(1)));
+        }
+        let engine = self.engine(id).ok_or(LoadError::NotFound)?;
         e.in_flight += 1;
+        e.interactive_in_flight += u32::from(class == Class::Interactive);
         e.last_used = now;
-        let port = self.engine(id)?.cfg.port;
-        Some(Lease { manager: self.clone(), id: id.to_string(), port })
+        Ok(Some(Lease { manager: self.clone(), id: id.to_string(), port: engine.cfg.port, class, run: engine.run.lock().unwrap().clone() }))
     }
 
     /// Serves a name from the first candidate that can take the request, and says which one it was.
@@ -590,6 +626,7 @@ impl Manager {
                 Err(e) => {
                     tracing::warn!(model = %id, error = %e, "candidate could not serve, trying the next");
                     let rank = |e: &LoadError| match e {
+                        LoadError::Preempted(_) => 5,
                         LoadError::GateClosed(_) => 4,
                         LoadError::Deferred => 3,
                         LoadError::NoCapacity => 2,
@@ -605,49 +642,80 @@ impl Manager {
         Err(worst.unwrap_or(LoadError::NotFound))
     }
 
-    /// Returns a lease on a running engine, loading it (and evicting idle, less important models) if needed.
-    /// A low-class caller may load only when nothing has to be evicted.
+    /// Loads on demand; interactive callers may drain automated work to make room.
     pub async fn ensure_loaded(self: &Arc<Self>, id: &str, class: Class) -> Result<Lease, LoadError> {
         let engine = self.engine(id).ok_or(LoadError::NotFound)?;
         if let Some(why) = self.gate_refusal(&engine.cfg, class, self.is_loaded(id)) {
             return Err(LoadError::GateClosed(why));
         }
+        if self.ledger.lock().unwrap().entries().iter().any(|e| e.id == id && e.draining) {
+            return Err(LoadError::Preempted(self.preempt_drain_secs.max(1)));
+        }
+        let manager = self.clone();
+        let id = id.to_string();
+        // Admission must finish even when the waiting client disconnects during a drain.
+        tokio::spawn(async move { manager.load(&id, class).await }).await.map_err(|e| LoadError::StartFailed(e.to_string()))?
+    }
+
+    async fn load(self: &Arc<Self>, id: &str, class: Class) -> Result<Lease, LoadError> {
+        let engine = self.engine(id).ok_or(LoadError::NotFound)?;
         let _own = engine.load_lock.lock().await;
-        if let Some(lease) = self.try_lease(id) {
+        if let Some(lease) = self.try_lease(id, class)? {
             return Ok(lease);
         }
         let _admit = self.admit.lock().await;
-        if let Some(lease) = self.try_lease(id) {
+        if let Some(lease) = self.try_lease(id, class)? {
             return Ok(lease);
         }
-
+        if let Some(why) = self.gate_refusal(&engine.cfg, class, false) {
+            return Err(LoadError::GateClosed(why));
+        }
         let victims = {
-            let now = self.now_ms();
             let mut ledger = self.ledger.lock().unwrap();
-            let victims = match ledger.plan(id, engine.cfg.ledger_mb(), engine.cfg.priority) {
+            let planning_class = if class == Class::Low { Class::Normal } else { class };
+            let victims = match ledger.plan_for(id, engine.cfg.ledger_mb(), engine.cfg.priority, planning_class) {
                 Admission::Fits => Vec::new(),
                 Admission::Evict(_) if class == Class::Low => return Err(LoadError::Deferred),
                 Admission::Evict(v) => v,
                 Admission::NoCapacity => return Err(LoadError::NoCapacity),
             };
             for v in &victims {
+                ledger.get_mut(v).unwrap().draining = true;
+            }
+            victims
+        };
+        let deadline = Instant::now() + Duration::from_secs(self.preempt_drain_secs);
+        futures_util::future::join_all(victims.iter().map(|v| async move {
+            while self.is_busy(v) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            {
+                let mut ledger = self.ledger.lock().unwrap();
+                if let Some(victim) = self.engine(v) {
+                    victim.run.lock().unwrap().send_replace(true);
+                }
                 ledger.remove(v);
             }
+            tracing::info!(model = %v, "unloading a victim for admission");
+            self.kill(v).await;
+        })).await;
+        let run = Arc::new(tokio::sync::watch::channel(false).0);
+        {
+            let mut ledger = self.ledger.lock().unwrap();
+            *engine.run.lock().unwrap() = run.clone();
             ledger.add(Entry {
                 id: id.to_string(),
                 mb: engine.cfg.ledger_mb(),
                 priority: engine.cfg.priority,
-                last_used: now,
+                last_used: self.now_ms(),
                 in_flight: 1,
+                interactive_in_flight: u32::from(class == Class::Interactive),
+                resident: engine.cfg.resident,
+                draining: false,
             });
-            victims
-        };
-        for v in &victims {
-            self.kill(v).await;
         }
-
         match self.spawn_and_wait(&engine).await {
-            Ok(()) => Ok(Lease { manager: self.clone(), id: id.to_string(), port: engine.cfg.port }),
+            Ok(()) => Ok(Lease { manager: self.clone(), id: id.to_string(), port: engine.cfg.port, class, run }),
             Err(e) => {
                 self.ledger.lock().unwrap().remove(id);
                 self.kill(id).await;

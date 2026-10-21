@@ -6,6 +6,7 @@
 use axum::body::Bytes;
 use axum::http::{HeaderValue, Method, header};
 use cogitator_core::config::{Config, Degrade};
+use cogitator_core::keys::Class;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -15,8 +16,7 @@ use std::time::{Duration, Instant};
 /// machines whose chains name each other can never pass a request back and forth.
 pub const VIA_HEADER: &str = "x-cogitator-via";
 
-/// Carries a low-priority caller's class to the peer, so its work never evicts a model there either.
-/// A request may only lower its own class with it, never raise it.
+/// The peer honors interactive work only when its configured key already permits that class; any key may lower its class.
 pub const CLASS_HEADER: &str = "x-cogitator-class";
 
 const POLL_EVERY: Duration = Duration::from_secs(5);
@@ -179,11 +179,11 @@ impl Fleet {
         path: &str,
         content_type: Option<&HeaderValue>,
         body: Bytes,
-        low: bool,
+        class: Class,
     ) -> Result<reqwest::Response, reqwest::Error> {
         let mut req = self.http.request(method, format!("{}{path}", peer.url)).header(VIA_HEADER, &self.name).body(body);
-        if low {
-            req = req.header(CLASS_HEADER, "low");
+        if class != Class::Normal {
+            req = req.header(CLASS_HEADER, if class == Class::Low { "low" } else { "interactive" });
         }
         if let Some(k) = &peer.key {
             req = req.bearer_auth(k);

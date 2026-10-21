@@ -180,7 +180,7 @@ impl Gate {
                 return MediaPlan::Held(format!("only {free} MB of memory is available and starting the engine needs {need_mb} MB plus {ram_floor_mb} MB for the desktop"));
             }
         }
-        if class == Class::Normal || s.idle_secs >= self.cfg.idle_secs { MediaPlan::Full } else { MediaPlan::Gentle }
+        if class != Class::Low || s.idle_secs >= self.cfg.idle_secs { MediaPlan::Full } else { MediaPlan::Gentle }
     }
 
     pub fn status(&self) -> GateStatus {

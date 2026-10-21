@@ -92,7 +92,7 @@ async fn start_with(tag: &str, with_media: bool, keep_results_secs: u64) -> Harn
         name: Some("test".into()),
         peers: Vec::new(),
         data_dir: dir.clone(),
-        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000 },
+        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000, preempt_drain_secs: 1 },
         engines,
         roles: Vec::new(),
         register: Default::default(),
@@ -148,6 +148,24 @@ impl Harness {
         }
     }
 
+}
+
+#[tokio::test]
+async fn an_automated_media_job_is_held_for_retry_after_preemption() {
+    let h = start("preempt-media").await;
+    let job = h.submit(json!({"prompt": "a slow job"})).await;
+    let id = job["id"].as_str().unwrap();
+    h.wait_for(id, &["running"], 15).await;
+    let user = h.manager.ensure_loaded("llm", Class::Interactive).await.unwrap();
+    let held = h.wait_for(id, &["held", "failed"], 5).await;
+    assert_eq!(held["state"], "held");
+    assert!(held["held_reason"].as_str().unwrap().contains("preempted"));
+    assert!(held["held_reason"].as_str().unwrap().contains("retry elsewhere"));
+    assert!(held["error"].is_null());
+    assert!(!h.manager.is_loaded(MEDIA_ENGINE_ID));
+    h.client.post(format!("{}/api/v1/media/jobs/{id}/cancel", h.base)).bearer_auth(&h.infer).send().await.unwrap();
+    drop(user);
+    h.manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -479,7 +497,7 @@ async fn restart_over(old: &Harness) -> Harness {
         name: Some("test".into()),
         peers: Vec::new(),
         data_dir: old.dir.clone(),
-        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000 },
+        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000, ..Default::default() },
         engines: vec![fake(MEDIA_ENGINE_ID, comfy_port, 5000, "/system_stats", 600)],
         roles: Vec::new(),
         register: Default::default(),
@@ -506,7 +524,7 @@ async fn the_engine_idles_out_after_its_ttl_like_any_other() {
         name: Some("test".into()),
         peers: Vec::new(),
         data_dir: dir.clone(),
-        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000 },
+        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000, ..Default::default() },
         engines: vec![fake(MEDIA_ENGINE_ID, comfy_port, 5000, "/system_stats", 2)],
         roles: Vec::new(),
         register: Default::default(),
@@ -594,7 +612,7 @@ async fn mode_node(tag: &str, gate: Option<Arc<Gate>>) -> Harness {
         name: Some("test".into()),
         peers: Vec::new(),
         data_dir: dir.clone(),
-        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000 },
+        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000, ..Default::default() },
         engines: Vec::new(),
         roles: Vec::new(),
         register: Default::default(),

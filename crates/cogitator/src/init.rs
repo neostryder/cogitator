@@ -125,7 +125,7 @@ pub fn build_config(opts: &InitOptions) -> Result<Config, String> {
         name: opts.name.clone(),
         peers: opts.peers.clone(),
         data_dir,
-        ledger: LedgerConfig { total_mb: opts.ledger_total_mb, floor_mb: opts.ledger_floor_mb },
+        ledger: LedgerConfig { total_mb: opts.ledger_total_mb, floor_mb: opts.ledger_floor_mb, ..Default::default() },
         engines: Vec::new(),
         roles: opts.roles.clone(),
         register,
@@ -182,7 +182,7 @@ pub fn write(opts: &InitOptions, force: bool) -> Result<Vec<PathBuf>, String> {
     }
     std::fs::create_dir_all(opts.home.join("data/logs")).map_err(|e| e.to_string())?;
     let text = toml::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&config_path, format!("# Written by `cogitator init`. Engines for installed models register themselves from the [register.*] templates.\n{text}"))
+    std::fs::write(&config_path, format!("# Written by `cogitator init`. Engines for installed models register themselves from the [register.*] templates.\n# The [ledger] preempt_drain_secs setting defaults to 20 seconds before interactive work cuts automated requests; 0 cuts immediately. Victims reload on demand.\n{text}"))
         .map_err(|e| e.to_string())?;
     let mut written = vec![config_path.clone()];
     if std::env::consts::OS == "macos" {

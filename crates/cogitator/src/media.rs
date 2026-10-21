@@ -358,7 +358,7 @@ impl Inner {
         }
     }
 
-    /// The next job that may run now: normal-class before low-class, then oldest first. A held job waits out its backoff.
+    /// Interactive jobs lead the queue so waiting users do not sit behind queued automated work. A held job waits out its backoff.
     fn next_ready(&self) -> Option<String> {
         let now = Instant::now();
         let jobs = self.jobs.lock().unwrap();
@@ -368,7 +368,7 @@ impl Inner {
                 JobState::Held => j.retry_at <= now,
                 _ => false,
             })
-            .min_by_key(|j| (j.class == Class::Low, j.seq))
+            .min_by_key(|j| (j.class != Class::Interactive, j.class == Class::Low, j.seq))
             .map(|j| j.id.clone())
     }
 
@@ -408,7 +408,7 @@ impl Inner {
         self.settle_mode(mode).await;
         let lease = match self.manager.ensure_loaded(MEDIA_ENGINE_ID, class).await {
             Ok(lease) => lease,
-            Err(e @ (LoadError::Deferred | LoadError::NoCapacity | LoadError::GateClosed(_))) => {
+            Err(e @ (LoadError::Deferred | LoadError::NoCapacity | LoadError::GateClosed(_) | LoadError::Preempted(_))) => {
                 let reason = match &e {
                     LoadError::Deferred => "waiting for a language model to finish, since this job would have to unload it".to_string(),
                     LoadError::NoCapacity => "not enough memory is free right now".to_string(),
@@ -439,7 +439,18 @@ impl Inner {
         });
         let client = ComfyClient::local(lease.port);
         let preempted = Arc::new(AtomicBool::new(false));
-        let outcome = self.generate(&client, id, &params, &cancel, &preempted).await;
+        let outcome = tokio::select! {
+            biased;
+            _ = lease.preempted() => {
+                self.hold(id, "preempted: interactive work needs the memory; retry elsewhere".to_string());
+                return;
+            }
+            outcome = self.generate(&client, id, &params, &cancel, &preempted) => outcome,
+        };
+        if lease.is_preempted() {
+            self.hold(id, "preempted: interactive work needs the memory; retry elsewhere".to_string());
+            return;
+        }
         drop(lease);
         // A game or the owner's pause interrupts a running job; the person merely arriving does not (that is what Gentle is for).
         // The job goes back to waiting and starts over when the machine is free again.

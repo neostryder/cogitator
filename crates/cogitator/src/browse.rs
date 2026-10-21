@@ -566,7 +566,7 @@ impl Browser {
         {
             return Ok(hit.clone());
         }
-        let budgets: Vec<HostBudget> = hosts.iter().map(|h| HostBudget { name: h.name.clone(), up: h.up, budget_mb: h.budget_mb, free_mb: h.free_mb }).collect();
+        let budgets: Vec<HostBudget> = hosts.iter().map(|h| HostBudget { name: h.name.clone(), up: h.up, budget_mb: h.budget_mb, free_mb: h.free_mb, ..Default::default() }).collect();
         let resolved = resolver::resolve(endpoint, repo, &budgets, data_dir).await?;
         let info = self.client.get(format!("{endpoint}/api/models/{}", resolved.repo)).send().await.ok();
         let info: Value = match info {

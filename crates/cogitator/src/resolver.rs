@@ -33,12 +33,18 @@ impl From<CatalogError> for ResolveError {
 }
 
 /// What a machine can hold, as the arbiter sees it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HostBudget {
     pub name: String,
     pub up: bool,
     pub budget_mb: u64,
     pub free_mb: u64,
+    #[serde(skip)]
+    pub loaded: Option<Vec<cogitator_core::ledger::Entry>>,
+    #[serde(skip)]
+    pub class: cogitator_core::keys::Class,
+    #[serde(skip)]
+    pub priorities: std::collections::HashMap<String, u8>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -557,7 +563,26 @@ pub fn pick_for_hosts(variants: &[Variant], hosts: &[HostBudget], kind: &str, ha
             };
             let fits_now = v.est_mb <= h.free_mb || kind == "embedding";
             if !fits_now {
-                reason.push_str(&format!("; it needs {} MB more than is free now, so an idle model would unload first", thousands(v.est_mb - h.free_mb)));
+                use cogitator_core::ledger::{Admission, Ledger};
+                if let Some(loaded) = &h.loaded {
+                    let mut ledger = Ledger::new(h.budget_mb);
+                    for entry in loaded {
+                        ledger.add(entry.clone());
+                    }
+                    match ledger.plan_for("", v.est_mb, h.priorities.get(kind).copied().unwrap_or(1), h.class) {
+                        Admission::Evict(ids) => {
+                            let names: Vec<String> = ids.iter().map(|id| {
+                                let busy = loaded.iter().any(|e| e.id == *id && e.in_flight > 0);
+                                format!("{id}{}", if busy { " (busy automated work)" } else { "" })
+                            }).collect();
+                            reason.push_str(&format!("; loading it would unload {}", names.join(", ")));
+                        }
+                        Admission::NoCapacity => reason.push_str("; loading it must wait for memory that this request cannot reclaim"),
+                        Admission::Fits => {}
+                    }
+                } else {
+                    reason.push_str("; loading it would need to free memory on this host");
+                }
             }
             out.pick = Some(Pick { path: v.path.clone(), quant: v.quant.clone(), est_mb: v.est_mb, fits_now, reason });
             out
@@ -925,20 +950,43 @@ Qwen3 is a family of models. See the [docs](https://example.com) and [more](http
     fn picks_the_best_fit_per_machine_and_explains() {
         let (v, mm) = variants_of(&tree(), "text");
         let hosts = vec![
-            HostBudget { name: "eru".into(), up: true, budget_mb: 7000, free_mb: 2400 },
-            HostBudget { name: "big".into(), up: true, budget_mb: 20000, free_mb: 20000 },
-            HostBudget { name: "tiny".into(), up: true, budget_mb: 1000, free_mb: 1000 },
-            HostBudget { name: "off".into(), up: false, budget_mb: 0, free_mb: 0 },
+            HostBudget { name: "eru".into(), up: true, budget_mb: 7000, free_mb: 2400, loaded: Some(vec![cogitator_core::ledger::Entry { id: "chat".into(), mb: 4600, priority: 1, last_used: 0, in_flight: 0, interactive_in_flight: 0, resident: false, draining: false }]), ..Default::default() },
+            HostBudget { name: "big".into(), up: true, budget_mb: 20000, free_mb: 20000, ..Default::default() },
+            HostBudget { name: "tiny".into(), up: true, budget_mb: 1000, free_mb: 1000, ..Default::default() },
+            HostBudget { name: "off".into(), up: false, budget_mb: 0, free_mb: 0, ..Default::default() },
         ];
         let p = pick_for_hosts(&v, &hosts, "text", mm.is_some());
         let eru = p[0].pick.as_ref().unwrap();
         assert_eq!(eru.quant, "UD-Q4_K_XL", "Q8_0 needs about 7073 MB with its projector and the 1.15x allowance, over 7000; UD-Q4 is the best that fits");
-        assert!(!eru.fits_now && eru.reason.contains("idle model would unload"), "{}", eru.reason);
+        assert!(!eru.fits_now && eru.reason.contains("loading it would unload chat"), "{}", eru.reason);
         assert!(eru.reason.contains("the next one up"), "{}", eru.reason);
         assert_eq!(p[1].pick.as_ref().unwrap().quant, "BF16");
         assert!(p[1].pick.as_ref().unwrap().fits_now);
         assert!(p[2].pick.is_none() && p[2].note.as_ref().unwrap().contains("smallest"));
         assert!(p[3].pick.is_none() && p[3].note.as_ref().unwrap().contains("offline"));
+    }
+
+    #[test]
+    fn picker_names_busy_automated_victims_only_for_interactive_callers() {
+        use cogitator_core::keys::Class;
+        use cogitator_core::ledger::Entry;
+        let variants = vec![Variant { path: "model.gguf".into(), quant: "Q4_K_M".into(), size: 3000, sha256: Some("hash".into()), quality: 78, shards: 1, est_mb: 5000 }];
+        let mut host = HostBudget { name: "local".into(), up: true, budget_mb: 7000, free_mb: 1000, loaded: Some(vec![
+            Entry { id: "idle".into(), mb: 2000, priority: 1, last_used: 1, in_flight: 0, interactive_in_flight: 0, resident: false, draining: false },
+            Entry { id: "batch".into(), mb: 4000, priority: 0, last_used: 0, in_flight: 1, interactive_in_flight: 0, resident: false, draining: false },
+        ]), class: Class::Interactive, ..Default::default() };
+        let picks = pick_for_hosts(&variants, &[host.clone()], "text", false);
+        let pick = picks[0].pick.as_ref().unwrap();
+        assert!(!pick.fits_now);
+        assert!(pick.reason.contains("loading it would unload idle, batch (busy automated work)"), "{}", pick.reason);
+        assert!(!pick.reason.contains("more than is free"));
+        host.class = Class::Normal;
+        let picks = pick_for_hosts(&variants, &[host.clone()], "text", false);
+        assert!(picks[0].pick.as_ref().unwrap().reason.contains("must wait"));
+        host.class = Class::Interactive;
+        host.loaded.as_mut().unwrap()[1].interactive_in_flight = 1;
+        let picks = pick_for_hosts(&variants, &[host], "text", false);
+        assert!(picks[0].pick.as_ref().unwrap().reason.contains("must wait"));
     }
 
     #[test]

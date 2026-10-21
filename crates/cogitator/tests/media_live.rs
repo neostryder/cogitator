@@ -44,7 +44,7 @@ async fn a_real_comfyui_makes_a_picture_through_the_queue() {
         name: Some("live".into()),
         peers: Vec::new(),
         data_dir: dir.clone(),
-        ledger: LedgerConfig { total_mb: 20000, floor_mb: 0 },
+        ledger: LedgerConfig { total_mb: 20000, floor_mb: 0, ..Default::default() },
         engines: Vec::new(),
         roles: Vec::new(),
         register: Default::default(),

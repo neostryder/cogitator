@@ -399,11 +399,18 @@ pub fn split_member(member: &str) -> (&str, Option<&str>) {
 pub struct LedgerConfig {
     pub total_mb: u64,
     pub floor_mb: u64,
+    /// `[ledger].preempt_drain_secs` gives automated requests time to finish before an interactive load cuts them. The default is 20 seconds; 0 cuts immediately. Victims reload only on demand.
+    #[serde(default = "default_preempt_drain")]
+    pub preempt_drain_secs: u64,
+}
+
+fn default_preempt_drain() -> u64 {
+    20
 }
 
 impl Default for LedgerConfig {
     fn default() -> Self {
-        Self { total_mb: 8192, floor_mb: 1024 }
+        Self { total_mb: 8192, floor_mb: 1024, preempt_drain_secs: default_preempt_drain() }
     }
 }
 
@@ -646,6 +653,15 @@ comfyui_dir = \"comfy\"
 {extra}"
         );
         toml::from_str(&text).expect("test config parses")
+    }
+
+    #[test]
+    fn preempt_drain_defaults_and_accepts_an_immediate_cut() {
+        assert_eq!(media_config("").ledger.preempt_drain_secs, 20);
+        let ledger: LedgerConfig = toml::from_str("total_mb = 8000\nfloor_mb = 1000\npreempt_drain_secs = 0").unwrap();
+        assert_eq!(ledger.preempt_drain_secs, 0);
+        let saved = toml::to_string(&ledger).unwrap();
+        assert_eq!(toml::from_str::<LedgerConfig>(&saved).unwrap().preempt_drain_secs, 0);
     }
 
     #[test]

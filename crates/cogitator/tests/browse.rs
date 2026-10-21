@@ -114,7 +114,7 @@ async fn start(tag: &str) -> Harness {
         name: Some("test".into()),
         peers: Vec::new(),
         data_dir: dir.clone(),
-        ledger: LedgerConfig { total_mb: 16_000, floor_mb: 1000 },
+        ledger: LedgerConfig { total_mb: 16_000, floor_mb: 1000, ..Default::default() },
         engines: Vec::new(),
         roles: Vec::new(),
         register: Default::default(),

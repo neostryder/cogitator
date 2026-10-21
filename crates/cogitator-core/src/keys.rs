@@ -29,6 +29,7 @@ impl Scope {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Class {
+    Interactive,
     #[default]
     Normal,
     Low,
@@ -195,5 +196,23 @@ mod tests {
         assert!(Scope::Admin.allows(Scope::Manage));
         assert!(Scope::Manage.allows(Scope::Infer));
         assert!(!Scope::Infer.allows(Scope::Manage));
+    }
+
+    #[test]
+    fn legacy_keys_load_and_interactive_keys_round_trip() {
+        let (mut store, dir) = temp_store();
+        let legacy = store.create("legacy", Scope::Infer).unwrap();
+        let path = dir.join("keys.json");
+        let mut records: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        records[0].as_object_mut().unwrap().remove("class");
+        std::fs::write(&path, serde_json::to_vec(&records).unwrap()).unwrap();
+        let mut store = KeyStore::open(&path).unwrap();
+        assert_eq!(store.verify(&legacy).unwrap().class, Class::Normal);
+        let interactive = store.create_with_class("person", Scope::Infer, Class::Interactive).unwrap();
+        let store = KeyStore::open(&path).unwrap();
+        assert_eq!(store.verify(&interactive).unwrap().class, Class::Interactive);
+        assert_eq!(Class::default(), Class::Normal);
+        assert_eq!(serde_json::to_string(&Class::Interactive).unwrap(), "\"interactive\"");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

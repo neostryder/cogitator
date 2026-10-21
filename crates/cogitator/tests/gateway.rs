@@ -11,6 +11,7 @@ struct Harness {
     infer: String,
     manage: String,
     low: String,
+    interactive: String,
     client: reqwest::Client,
     dir: PathBuf,
     manager: std::sync::Arc<Manager>,
@@ -139,7 +140,7 @@ async fn start_node_gated(
         name: Some(name.into()),
         peers,
         data_dir: dir.clone(),
-        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000 },
+        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000, preempt_drain_secs: 1 },
         engines,
         roles,
         register,
@@ -153,6 +154,7 @@ async fn start_node_gated(
     let infer = store.create("test-infer", Scope::Infer).unwrap();
     let manage = store.create("test-manage", Scope::Manage).unwrap();
     let low = store.create_with_class("test-low", Scope::Infer, Class::Low).unwrap();
+    let interactive = store.create_with_class("test-person", Scope::Manage, Class::Interactive).unwrap();
 
     let manager = Manager::with_gate(&cfg, gate);
     cogitator::manager::spawn_idle_sweeper(manager.clone());
@@ -166,7 +168,7 @@ async fn start_node_gated(
     let base = format!("http://{}", listener.local_addr().unwrap());
     let state = state.with_listen(&listener.local_addr().unwrap().to_string());
     tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });
-    Harness { base, infer, manage, low, client: reqwest::Client::new(), dir, manager }
+    Harness { base, infer, manage, low, interactive, client: reqwest::Client::new(), dir, manager }
 }
 
 impl Harness {
@@ -387,6 +389,179 @@ async fn busy_model_is_not_evicted() {
     assert_eq!(h.chat("b", json!({})).await.status(), 200, "after the request ends, a can be evicted");
     let h = std::sync::Arc::try_unwrap(h).ok().unwrap();
     h.finish().await;
+}
+
+#[tokio::test]
+async fn interactive_preempts_automated_work_and_reloads_only_on_demand() {
+    let h = start("preempt", vec![engine("a", 4000, 1, 600), engine("b", 4000, 1, 600)]).await;
+    assert_eq!(h.chat("a", json!({})).await.status(), 200);
+    let long = slow_chat(&h, &h.infer, "a", 5000);
+    wait_for_model(&h, "a", false, 1).await;
+    let newcomer = slow_chat(&h, &h.interactive, "b", 0);
+    wait_for_model(&h, "a", true, 1).await;
+    let refused = h.chat("a", json!({})).await;
+    assert_preempted(refused).await;
+    assert_preempted(long.await.unwrap()).await;
+    assert_eq!(newcomer.await.unwrap().status(), 200);
+    assert!(!h.manager.is_loaded("a"));
+    assert_eq!(h.manager.unload("b").await, cogitator::manager::Unload::Done);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!h.manager.is_loaded("a"), "the victim stays unloaded after the newcomer leaves");
+    assert_eq!(h.chat("a", json!({})).await.status(), 200);
+    h.finish().await;
+}
+
+fn slow_chat(h: &Harness, key: &str, model: &str, sleep_ms: u64) -> tokio::task::JoinHandle<reqwest::Response> {
+    let request = h.client.post(format!("{}/v1/chat/completions", h.base)).bearer_auth(key).json(&json!({"model": model, "messages": [], "sleep_ms": sleep_ms}));
+    tokio::spawn(async move { request.send().await.unwrap() })
+}
+
+async fn wait_for_model(h: &Harness, id: &str, draining: bool, in_flight: u32) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if h.manager.view().models.iter().any(|m| m.id == id && m.draining == draining && m.in_flight == in_flight) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+}
+
+async fn assert_preempted(resp: reqwest::Response) {
+    assert_eq!(resp.status(), 503);
+    assert_eq!(resp.headers()["x-cogitator-retry"], "elsewhere");
+    assert_eq!(resp.headers()["retry-after"], "1");
+    assert_eq!(resp.json::<Value>().await.unwrap()["error"]["code"], "preempted");
+}
+
+#[tokio::test]
+async fn interactive_drain_ends_early_when_automated_work_finishes() {
+    let h = start("preempt-finish", vec![engine("a", 4000, 1, 600), engine("b", 4000, 1, 600)]).await;
+    let lease = h.manager.ensure_loaded("a", Class::Normal).await.unwrap();
+    let newcomer = slow_chat(&h, &h.interactive, "b", 0);
+    wait_for_model(&h, "a", true, 1).await;
+    let began = std::time::Instant::now();
+    drop(lease);
+    assert_eq!(newcomer.await.unwrap().status(), 200);
+    assert!(began.elapsed() < Duration::from_secs(1), "the load does not wait out the full drain");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn interactive_leases_and_resident_engines_are_protected() {
+    let h = start("preempt-protected", vec![engine("a", 4000, 1, 600), engine("b", 4000, 1, 600)]).await;
+    let automated = h.manager.ensure_loaded("a", Class::Normal).await.unwrap();
+    let interactive = h.manager.ensure_loaded("a", Class::Interactive).await.unwrap();
+    assert_eq!(h.chat_as(&h.interactive, "b").await.status(), 503);
+    assert!(!h.manager.view().models.iter().find(|m| m.id == "a").unwrap().draining);
+    drop((automated, interactive));
+    h.finish().await;
+    let h = start("preempt-resident", vec![service("guard", 4000), engine("b", 4000, 0, 600)]).await;
+    let lease = h.manager.ensure_loaded("guard", Class::Normal).await.unwrap();
+    assert_eq!(h.chat_as(&h.interactive, "b").await.status(), 503);
+    drop(lease);
+    assert_eq!(h.chat_as(&h.interactive, "b").await.status(), 503);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn normal_and_low_keys_cannot_raise_their_class_with_a_header() {
+    let h = start("preempt-header", vec![engine("a", 4000, 1, 600), engine("b", 4000, 1, 600)]).await;
+    let lease = h.manager.ensure_loaded("a", Class::Normal).await.unwrap();
+    for key in [&h.infer, &h.low] {
+        let resp = h.client.post(format!("{}/v1/chat/completions", h.base)).bearer_auth(key).header("x-cogitator-class", "interactive").json(&json!({"model": "b", "messages": []})).send().await.unwrap();
+        assert_eq!(resp.status(), 503);
+        assert_eq!(resp.json::<Value>().await.unwrap()["error"]["code"], "no_capacity");
+    }
+    let lowered = h.client.post(format!("{}/v1/chat/completions", h.base)).bearer_auth(&h.interactive).header("x-cogitator-class", "low").json(&json!({"model": "b", "messages": []})).send().await.unwrap();
+    assert_eq!(lowered.status(), 503);
+    assert!(h.manager.is_loaded("a"));
+    drop(lease);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn preempted_and_draining_candidates_fall_through_a_role_chain() {
+    let h = start_with("preempt-chain", vec![engine("a", 4000, 1, 600), engine("b", 4000, 1, 600), engine("c", 0, 1, 600)], vec![role("work", &["a", "c"])]).await;
+    assert_eq!(h.chat("a", json!({})).await.status(), 200);
+    let long = slow_chat(&h, &h.infer, "work", 2000);
+    wait_for_model(&h, "a", false, 1).await;
+    let newcomer = slow_chat(&h, &h.interactive, "b", 0);
+    wait_for_model(&h, "a", true, 1).await;
+    let next = h.chat("work", json!({})).await;
+    assert_eq!(next.status(), 200);
+    assert_eq!(next.headers()["x-cogitator-model"], "c");
+    assert_eq!(newcomer.await.unwrap().status(), 200);
+    let next = long.await.unwrap();
+    assert_eq!(next.status(), 200);
+    assert_eq!(next.headers()["x-cogitator-model"], "c");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn an_old_lease_cannot_decrement_a_reloaded_engine() {
+    let h = start("preempt-generation", vec![engine("a", 4000, 1, 600), engine("b", 4000, 1, 600)]).await;
+    let old = h.manager.ensure_loaded("a", Class::Normal).await.unwrap();
+    let b = h.manager.ensure_loaded("b", Class::Interactive).await.unwrap();
+    assert!(old.is_preempted());
+    drop(b);
+    let new = h.manager.ensure_loaded("a", Class::Interactive).await.unwrap();
+    drop(old);
+    wait_for_model(&h, "a", false, 1).await;
+    assert!(!new.is_preempted());
+    assert_eq!(h.chat_as(&h.interactive, "b").await.status(), 503);
+    drop(new);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_preempted_stream_ends_without_a_body_error() {
+    let h = start("preempt-stream", vec![engine("a", 4000, 1, 600), engine("b", 4000, 1, 600)]).await;
+    let stream = h.chat("a", json!({"stream": true, "stream_delay_ms": 1000})).await;
+    assert_eq!(stream.status(), 200);
+    let newcomer = slow_chat(&h, &h.interactive, "b", 0);
+    assert_eq!(newcomer.await.unwrap().status(), 200);
+    let body = stream.text().await.unwrap();
+    assert!(!body.contains("[DONE]"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn preempted_work_fails_over_to_a_peer_copy() {
+    let far = node("preempt-peer-far", "far", vec![engine("a", 4000, 1, 600)], vec![], vec![]).await;
+    let near = node("preempt-peer-near", "near", vec![engine("a", 4000, 1, 600), engine("b", 4000, 1, 600)], vec![role("work", &["a", "a@far"])], vec![peer_of("far", &far)]).await;
+    assert_eq!(near.chat("a", json!({})).await.status(), 200);
+    let long = slow_chat(&near, &near.infer, "work", 2000);
+    wait_for_model(&near, "a", false, 1).await;
+    let newcomer = slow_chat(&near, &near.interactive, "b", 0);
+    wait_for_model(&near, "a", true, 1).await;
+    let refused = near.chat("work", json!({})).await;
+    assert_eq!(refused.status(), 200);
+    assert_eq!(refused.headers()["x-cogitator-host"], "far");
+    assert_eq!(newcomer.await.unwrap().status(), 200);
+    let retried = long.await.unwrap();
+    assert_eq!(retried.status(), 200);
+    assert_eq!(retried.headers()["x-cogitator-host"], "far");
+    near.finish().await;
+    far.finish().await;
+}
+
+#[tokio::test]
+async fn fleet_interactive_class_requires_an_interactive_peer_key() {
+    let far = node("preempt-fleet-far", "far", vec![engine("a", 4000, 1, 600), engine("b", 4000, 1, 600)], vec![], vec![]).await;
+    let mut peer = peer_of("far", &far);
+    let normal = node("preempt-fleet-normal", "near", vec![], vec![], vec![peer.clone()]).await;
+    let lease = far.manager.ensure_loaded("a", Class::Normal).await.unwrap();
+    assert_eq!(normal.chat_as(&normal.interactive, "b@far").await.status(), 503);
+    assert!(!lease.is_preempted());
+    peer.key = Some(far.interactive.clone());
+    let interactive = node("preempt-fleet-interactive", "near", vec![], vec![], vec![peer]).await;
+    assert_eq!(interactive.chat_as(&interactive.interactive, "b@far").await.status(), 200);
+    assert!(lease.is_preempted());
+    drop(lease);
+    normal.finish().await;
+    interactive.finish().await;
+    far.finish().await;
 }
 
 #[tokio::test]

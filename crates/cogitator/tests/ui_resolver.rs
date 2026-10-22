@@ -160,8 +160,14 @@ async fn the_stream_pushes_a_snapshot_and_wants_a_manage_key() {
     let mut resp = h.client.get(&url).bearer_auth(&h.manage).send().await.unwrap();
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.headers()["content-type"], "text/event-stream");
-    let first = resp.chunk().await.unwrap().expect("a first frame");
-    let text = String::from_utf8(first.to_vec()).unwrap();
+    // The snapshot is larger than one network chunk, so read until the frame's blank-line terminator.
+    let mut frame = Vec::new();
+    while !frame.ends_with(b"
+
+") {
+        frame.extend_from_slice(&resp.chunk().await.unwrap().expect("a first frame"));
+    }
+    let text = String::from_utf8(frame).unwrap();
     let doc: Value = serde_json::from_str(text.strip_prefix("data: ").unwrap().trim()).unwrap();
     assert!(doc["hosts"]["self"]["name"].is_string());
     assert!(doc["installs"]["requests"].is_array());

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 /// Set on a request one Cogitator forwards to another. The receiver serves it from its own models only, so two
 /// machines whose chains name each other can never pass a request back and forth.
@@ -37,11 +38,41 @@ pub struct Peer {
     url: String,
     key: Option<String>,
     state: Mutex<PeerState>,
+    /// Counts the times this peer was marked down, so a request in flight to it can stop waiting the moment it is.
+    down_epoch: watch::Sender<u64>,
 }
 
 impl Peer {
     pub fn is_up(&self) -> bool {
         !self.state.lock().unwrap().down
+    }
+
+    /// Fires each time the peer is marked down. A request in flight to a machine that vanished (power cut, cable pulled) gets
+    /// no reset from the network and would otherwise wait on it for minutes; this lets it give up at the next poll instead.
+    pub fn watch_down(&self) -> watch::Receiver<u64> {
+        self.down_epoch.subscribe()
+    }
+
+    fn announce_down(&self) {
+        self.down_epoch.send_modify(|n| *n += 1);
+    }
+}
+
+/// Why a forwarded request did not come back.
+#[derive(Debug)]
+pub enum ForwardError {
+    /// The peer refused, reset, or timed out the connection.
+    Net(reqwest::Error),
+    /// The peer was marked down while the request waited on it.
+    PeerDown,
+}
+
+impl std::fmt::Display for ForwardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ForwardError::Net(e) => write!(f, "{e}"),
+            ForwardError::PeerDown => write!(f, "the peer went down while this request waited on it"),
+        }
     }
 }
 
@@ -79,6 +110,7 @@ impl Fleet {
                 url: p.url.trim_end_matches('/').to_string(),
                 key,
                 state: Mutex::new(PeerState::default()),
+                down_epoch: watch::channel(0).0,
             }));
         }
         let refuse = cfg.roles.iter().filter(|r| r.degrade == Degrade::Refuse).map(|r| r.name.clone()).collect();
@@ -102,6 +134,8 @@ impl Fleet {
         let mut s = peer.state.lock().unwrap();
         s.down = true;
         s.error = Some(why.to_string());
+        drop(s);
+        peer.announce_down();
     }
 
     /// Checks every peer now and again every few seconds. Does nothing when there are no peers.
@@ -167,6 +201,7 @@ impl Fleet {
                 s.error = Some(why);
                 s.models.clear();
                 s.ledger = None;
+                peer.announce_down();
             }
         }
     }
@@ -180,7 +215,8 @@ impl Fleet {
         content_type: Option<&HeaderValue>,
         body: Bytes,
         class: Class,
-    ) -> Result<reqwest::Response, reqwest::Error> {
+    ) -> Result<reqwest::Response, ForwardError> {
+        let mut gone = peer.watch_down();
         let mut req = self.http.request(method, format!("{}{path}", peer.url)).header(VIA_HEADER, &self.name).body(body);
         if class != Class::Normal {
             req = req.header(CLASS_HEADER, if class == Class::Low { "low" } else { "interactive" });
@@ -191,7 +227,14 @@ impl Fleet {
         if let Some(ct) = content_type {
             req = req.header(header::CONTENT_TYPE, ct);
         }
-        req.send().await
+        // Marked down between the caller's check and now: do not start a wait nothing will end.
+        if !peer.is_up() {
+            return Err(ForwardError::PeerDown);
+        }
+        tokio::select! {
+            sent = req.send() => sent.map_err(ForwardError::Net),
+            _ = gone.changed() => Err(ForwardError::PeerDown),
+        }
     }
 
     /// Every model the peers that are up report, named `model@peer`, for `/v1/models`.
@@ -278,6 +321,41 @@ pub fn with_defaults(content_type: Option<&str>, body: &Bytes, defaults: &std::c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_forward_stops_waiting_when_its_peer_is_marked_down() {
+        // A peer that accepts the connection and never answers, like a machine whose cable was pulled.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let _held = std::thread::spawn(move || {
+            let conn = silent.accept();
+            std::thread::sleep(Duration::from_secs(30));
+            drop(conn);
+        });
+        let fleet = Arc::new(Fleet::solo("here"));
+        let peer = Arc::new(Peer { name: "there".into(), url, key: None, state: Mutex::new(PeerState::default()), down_epoch: watch::channel(0).0 });
+        let marker = {
+            let (fleet, peer) = (fleet.clone(), peer.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                fleet.mark_down(&peer, "test");
+            })
+        };
+        let began = Instant::now();
+        let out = fleet.forward(&peer, Method::POST, "/v1/chat/completions", None, Bytes::from_static(b"{}"), Class::Normal).await;
+        marker.await.unwrap();
+        assert!(matches!(out, Err(ForwardError::PeerDown)), "the wait ends as soon as the peer is marked down");
+        assert!(began.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_forward_to_a_peer_already_down_returns_at_once() {
+        let fleet = Fleet::solo("here");
+        let peer = Peer { name: "there".into(), url: "http://127.0.0.1:9".into(), key: None, state: Mutex::new(PeerState::default()), down_epoch: watch::channel(0).0 };
+        fleet.mark_down(&peer, "test");
+        let out = fleet.forward(&peer, Method::POST, "/v1/models", None, Bytes::new(), Class::Normal).await;
+        assert!(matches!(out, Err(ForwardError::PeerDown)));
+    }
 
     #[test]
     fn defaults_fill_missing_fields_and_never_override_the_clients() {

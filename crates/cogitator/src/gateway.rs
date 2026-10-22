@@ -1035,6 +1035,12 @@ struct Served {
 /// Streams an upstream answer back with the headers that say who served it. Whatever must outlive the request (a
 /// local lease, an in-flight count) rides inside the stream, so the model stays pinned until the client has read the last byte.
 fn relay<H: Send + 'static>(resp: reqwest::Response, held: H, served: Served) -> Response {
+    relay_until(resp, held, served, None)
+}
+
+/// Like `relay`, and the stream ends cleanly when `gone` fires (the peer it comes from was marked down), so a client is not
+/// left hanging on a machine that has vanished mid-answer.
+fn relay_until<H: Send + 'static>(resp: reqwest::Response, held: H, served: Served, gone: Option<tokio::sync::watch::Receiver<u64>>) -> Response {
     let mut out = Response::builder().status(resp.status());
     if let Ok(v) = HeaderValue::from_str(&served.model) {
         out = out.header("x-cogitator-model", v);
@@ -1054,7 +1060,15 @@ fn relay<H: Send + 'static>(resp: reqwest::Response, held: H, served: Served) ->
             out = out.header(name, value);
         }
     }
-    let stream = resp.bytes_stream().take_while(|chunk| {
+    let ended = async move {
+        match gone {
+            Some(mut rx) => {
+                let _ = rx.changed().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let stream = resp.bytes_stream().take_until(ended).take_while(|chunk| {
         if let Err(e) = chunk {
             tracing::warn!(error = %e, "upstream stream ended after an engine failure or preemption");
         }
@@ -1158,10 +1172,11 @@ async fn proxy_chain(
                     body
                 };
                 let hold = state.manager.hold(member);
+                let gone = peer.watch_down();
                 match fleet.forward(peer, parts.method.clone(), path, content_type, body, class).await {
                     Ok(resp) if !fleet::should_fail_over(resp.status().as_u16()) => {
                         let model = resp.headers().get("x-cogitator-model").and_then(|v| v.to_str().ok()).unwrap_or(name).to_string();
-                        return relay(resp, hold, served(peer_name, &model));
+                        return relay_until(resp, hold, served(peer_name, &model), Some(gone));
                     }
                     Ok(resp) => {
                         if resp.headers().get("x-cogitator-error").is_some_and(|v| v == "preempted") {
@@ -1172,6 +1187,10 @@ async fn proxy_chain(
                             fleet.mark_down(peer, "the peer rejected this host's key");
                         }
                         tried.push(format!("{peer_name}/{name}: answered {status}"));
+                    }
+                    Err(fleet::ForwardError::PeerDown) => {
+                        tracing::warn!(peer = %peer_name, "peer went down while the request waited on it");
+                        tried.push(format!("{peer_name}/{name}: peer went down mid-request"));
                     }
                     Err(e) => {
                         tracing::warn!(peer = %peer_name, error = %e, "peer did not answer");

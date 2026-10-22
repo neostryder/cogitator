@@ -164,7 +164,11 @@ pub fn build(node: &str, served: &[Served], roles: &[(String, Vec<String>)], cat
         .map(|m| {
             let entry = catalog.models.iter().find(|c| c.id == m.id);
             let facts = EngineFacts { command: &m.command, args: &m.args };
-            let kind = kind_of(entry.map(|c| c.kind.as_str()), Some(&facts));
+            let mut kind = kind_of(entry.map(|c| c.kind.as_str()), Some(&facts));
+            // A catalog entry that ships a vision projector reads images whatever its listed kind.
+            if kind == "text" && entry.is_some_and(|c| c.files.iter().any(|f| f.role == "mmproj")) {
+                kind = "vision";
+            }
             let context = context_tokens(&m.args);
             let settings = match kind {
                 "embedding" => embedding_settings(),
@@ -211,6 +215,15 @@ mod tests {
         assert_eq!(kind_of(None, Some(&EngineFacts { command: "llama-server", args: &vis })), "vision");
         assert_eq!(kind_of(None, Some(&EngineFacts { command: "/usr/local/bin/cogitator-asr", args: &[] })), "speech");
         assert_eq!(kind_of(None, None), "text");
+    }
+
+    #[test]
+    fn a_text_entry_with_a_projector_file_counts_as_vision() {
+        use cogitator_core::catalog::{CatalogFile, CatalogModel};
+        let entry = CatalogModel { id: "g".into(), title: "G".into(), kind: "text".into(), source: "hf:o/r".into(), revision: "r".into(), license: "mit".into(), base: "b".into(), provenance: "p".into(), memory_mb: 1, origin: None, files: vec![CatalogFile { path: "p.gguf".into(), sha256: "x".into(), size: 1, role: "mmproj".into() }] };
+        let served = vec![Served { id: "g".into(), state: "idle".into(), memory_mb: 1, command: "llama-server".into(), args: Vec::new() }];
+        let doc = build("n", &served, &[], &Catalog { models: vec![entry] });
+        assert_eq!(doc["models"][0]["kind"], "vision");
     }
 
     #[test]

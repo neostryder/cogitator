@@ -143,3 +143,56 @@ path = "MOSS-Transcribe-Diarize-Q8_0.gguf"
 sha256 = "2f9039f1f06c7795de78f45ec1abea2712e881eb0f5c7ff8a080e66e1a3ce015"
 size = 986900160
 role = "model"
+
+[[model]]
+id = "gemma-4-12b-it-qat"
+title = "Gemma 4 12B instruct, QAT, UD-Q4_K_XL, with vision"
+kind = "text"
+source = "hf:unsloth/gemma-4-12B-it-qat-GGUF"
+revision = "980b060c40a8539ac159e0501a3e0f66a6365af3"
+license = "apache-2.0"
+base = "google/gemma-4-12B-it-qat-q4_0-unquantized"
+provenance = "Unsloth's dynamic quantization of Google's quantization-aware-trained Gemma 4 12B."
+memory_mb = 8200
+[[model.file]]
+path = "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf"
+sha256 = "90fd44e29e0d7cffeb0fd00dc73cfdab9ed0b0e95306ecf7821ea634c940c370"
+size = 6716356800
+role = "model"
+[[model.file]]
+path = "mmproj-BF16.gguf"
+sha256 = "dcb8103adad042b1bf99df767aaf34eb37c5a73a4a2f0417e4d7ba557e91664f"
+size = 175115840
+role = "mmproj"
+
+[[model]]
+id = "mimo-v2.6-distill-qwen-9b"
+title = "MiMo V2.6 Distill Qwen 9B, Q4_K_M (coding and agentic tool use)"
+kind = "text"
+source = "hf:bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF"
+revision = "4371da10c84fb26da3592d4cf312d24aa82b7b65"
+license = "mit"
+base = "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"
+provenance = "Xiaomi's agentic distillation of Qwen3.5-9B, quantized to GGUF by bartowski. The weights are Xiaomi's; the pin proves only that the file is the one published at this commit."
+memory_mb = 7200
+[[model.file]]
+path = "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf"
+sha256 = "4bca6f18c73f72270c7a20c2ea2bea581de8246e318714277120369d34048c81"
+size = 5841049120
+role = "model"
+
+[[model]]
+id = "cohere-transcribe-03-2026"
+title = "Cohere Transcribe 03-2026 2B, Q8_0 (speech to text, 14 languages)"
+kind = "speech"
+source = "hf:handy-computer/cohere-transcribe-03-2026-gguf"
+revision = "7353b6040bdc1be9e5a3823d99d5fe12afe88264"
+license = "apache-2.0"
+base = "CohereLabs/cohere-transcribe-03-2026"
+provenance = "Quantized to GGUF and WER-checked against the reference implementation by handy-computer, the transcribe.cpp authors. The model is Cohere Labs'."
+memory_mb = 3600
+[[model.file]]
+path = "cohere-transcribe-03-2026-Q8_0.gguf"
+sha256 = "931916663432fd895423a4291a8400221802b288967ca2d435fc5e3141c9e71e"
+size = 2410655232
+role = "model"

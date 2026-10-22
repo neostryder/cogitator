@@ -36,6 +36,18 @@ impl Gateway {
         self.finish(self.http.get(format!("{}{path}", self.base)).bearer_auth(&self.key)).await
     }
 
+    /// A file the gateway serves (a finished media job's output), with its content type.
+    pub async fn get_bytes(&self, path: &str) -> Result<(Vec<u8>, String)> {
+        let resp = self.http.get(format!("{}{path}", self.base)).bearer_auth(&self.key).send().await.context("the Cogitator gateway did not answer")?;
+        let status = resp.status();
+        let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
+        let bytes = resp.bytes().await?;
+        if !status.is_success() {
+            bail!("{status}: could not fetch {path}");
+        }
+        Ok((bytes.to_vec(), content_type))
+    }
+
     pub async fn post(&self, path: &str, body: &Value) -> Result<Value> {
         self.finish(self.http.post(format!("{}{path}", self.base)).bearer_auth(&self.key).json(body)).await
     }

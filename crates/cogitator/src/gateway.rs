@@ -124,6 +124,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/cogitator/discovery", get(discovery_doc))
         .route("/v1/cogitator/ensure", post(ensure))
         .route("/v1/cogitator/catalog", get(catalog))
+        .route("/v1/cogitator/capabilities", get(capabilities))
         .route("/v1/cogitator/installs", get(list_installs).post(request_install))
         .route("/v1/cogitator/app/{id}/{*path}", any(app_proxy))
         .route("/api/v1/media/jobs", get(media_list).post(media_submit))
@@ -450,6 +451,27 @@ async fn media_model_preview(State(state): State<AppState>, Query(q): Query<Hash
         }
         None => error(StatusCode::NOT_FOUND, "no_preview", "no preview for that model"),
     }
+}
+
+/// What each served model takes in and gives back, and the settings a client may offer for it (see `capabilities`).
+async fn capabilities(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let view = state.manager.view();
+    let served: Vec<_> = view
+        .models
+        .iter()
+        .map(|m| {
+            let cfg = state.manager.engine_config(&m.id);
+            crate::capabilities::Served {
+                id: m.id.clone(),
+                state: m.state.to_string(),
+                memory_mb: m.memory_mb,
+                command: cfg.as_ref().map(|c| c.command.to_string_lossy().to_string()).unwrap_or_default(),
+                args: cfg.map(|c| c.args).unwrap_or_default(),
+            }
+        })
+        .collect();
+    let catalog = cogitator_core::catalog::Catalog::for_data(state.manager.data_dir());
+    Json(crate::capabilities::build(state.fleet.name(), &served, &state.manager.role_names(), &catalog))
 }
 
 async fn catalog(State(state): State<AppState>) -> Json<serde_json::Value> {

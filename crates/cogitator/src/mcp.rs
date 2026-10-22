@@ -31,6 +31,19 @@ pub fn tools() -> Value {
          "inputSchema": {"type": "object", "properties": {"model": model, "input": {"type": "array", "items": {"type": "string"}}}, "required": ["model", "input"]}},
         {"name": "cogitator_transcribe", "description": "Transcribe an audio file that this machine can read.",
          "inputSchema": {"type": "object", "properties": {"model": model, "path": {"type": "string"}, "language": {"type": "string"}}, "required": ["model", "path"]}},
+        {"name": "cogitator_capabilities", "description": "Describe every model and media task on this host: what each takes in and gives back, the settings it accepts (with a plain-language tooltip and an advanced flag for each), and advice on how to prompt it. Read this before choosing a model or settings, and before writing an image prompt.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "cogitator_media_create", "description": "Make an image from a text description on this host's image model, and return the picture inline. Read the media prompting advice from cogitator_capabilities first. Waits for the picture; a busy machine may queue the job.",
+         "inputSchema": {"type": "object", "properties": {
+            "prompt": {"type": "string", "description": "What the picture shows, in plain sentences: subject, setting, light, style. No negative prompt."},
+            "width": {"type": "integer", "description": "Pixels, a multiple of 16 from 256 to 2048. Default 1024."},
+            "height": {"type": "integer", "description": "Pixels, a multiple of 16 from 256 to 2048. Default 1024."},
+            "steps": {"type": "integer", "description": "Refinement passes, 1 to 50. Default 4."},
+            "seed": {"type": "integer", "description": "Repeat a picture by reusing its seed. Omit for a new one."},
+            "wait_secs": {"type": "integer", "description": "How long to wait for the picture, up to 600. Default 180. If it is not done, the job id comes back and cogitator_media_job collects it later."}
+         }, "required": ["prompt"]}},
+        {"name": "cogitator_media_job", "description": "Check a media job by id and return its pictures inline when it is done.",
+         "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"]}},
         {"name": "cogitator_catalog", "description": "List the pinned models that can be installed.",
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "cogitator_request_install", "description": "Ask the owner to install a catalog model. Nothing downloads until the owner approves.",
@@ -99,6 +112,20 @@ pub async fn call(gw: &Gateway, name: &str, args: &Value) -> Result<Value> {
             }
             gw.post_form("/v1/audio/transcriptions", form).await
         }
+        "cogitator_capabilities" => gw.get("/v1/cogitator/capabilities").await,
+        "cogitator_media_create" => {
+            let mut body = json!({"task": "create", "prompt": arg(args, "prompt")?});
+            for key in ["width", "height", "steps", "seed"] {
+                if let Some(v) = args.get(key) {
+                    body[key] = v.clone();
+                }
+            }
+            let job = gw.post("/api/v1/media/jobs", &body).await?;
+            let id = job["id"].as_str().ok_or_else(|| anyhow!("the gateway returned no job id"))?.to_string();
+            let wait = args.get("wait_secs").and_then(Value::as_u64).unwrap_or(180).min(600);
+            collect_job(gw, &id, wait).await
+        }
+        "cogitator_media_job" => collect_job(gw, arg(args, "job_id")?, 0).await,
         "cogitator_catalog" => gw.get("/v1/cogitator/catalog").await,
         "cogitator_request_install" => gw.post("/v1/cogitator/installs", &json!({"catalog_id": arg(args, "catalog_id")?})).await,
         "cogitator_installs" => gw.get("/v1/cogitator/installs").await,
@@ -106,6 +133,50 @@ pub async fn call(gw: &Gateway, name: &str, args: &Value) -> Result<Value> {
         "cogitator_yield" => gw.post("/api/v1/yield", &json!({})).await,
         other => Err(anyhow!("unknown tool {other}")),
     }
+}
+
+/// Waits up to `wait_secs` for a media job, then reports it. A finished job's pictures ride along under `_images` so the
+/// reply can carry them as inline image content instead of a link the agent cannot open.
+async fn collect_job(gw: &Gateway, id: &str, wait_secs: u64) -> Result<Value> {
+    use base64::Engine as _;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+    let job = loop {
+        let job = gw.get(&format!("/api/v1/media/jobs/{id}")).await?;
+        let state = job["state"].as_str().unwrap_or("");
+        if matches!(state, "done" | "failed" | "cancelled") || std::time::Instant::now() >= deadline {
+            break job;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    };
+    let mut images = Vec::new();
+    if job["state"] == "done" {
+        for file in job["files"].as_array().into_iter().flatten() {
+            let (Some(url), Some(kind)) = (file["url"].as_str(), file["content_type"].as_str()) else { continue };
+            if kind.starts_with("image/") {
+                let (bytes, _) = gw.get_bytes(url).await?;
+                images.push(json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes), "mime": kind}));
+            }
+        }
+    }
+    Ok(json!({
+        "job_id": id,
+        "state": job["state"],
+        "held_reason": job["held_reason"],
+        "error": job["error"],
+        "provenance": job["provenance"],
+        "files": job["files"].as_array().map(|f| f.iter().map(|x| x["name"].clone()).collect::<Vec<_>>()),
+        "_images": images,
+    }))
+}
+
+/// Turns a tool's result into MCP content: the JSON as text, then any `_images` as image blocks.
+fn content_of(mut value: Value) -> Value {
+    let images = value.as_object_mut().and_then(|o| o.remove("_images")).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+    let mut content = vec![json!({"type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default()})];
+    for img in images {
+        content.push(json!({"type": "image", "data": img["data"], "mimeType": img["mime"]}));
+    }
+    json!({"content": content})
 }
 
 /// Handles one JSON-RPC message; returns the response to write, if the message wants one.
@@ -126,7 +197,7 @@ pub async fn handle(gw: &Gateway, msg: &Value) -> Option<Value> {
             let name = msg["params"]["name"].as_str().unwrap_or("");
             let args = msg["params"].get("arguments").cloned().unwrap_or_else(|| json!({}));
             let result = match call(gw, name, &args).await {
-                Ok(v) => json!({"content": [{"type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default()}]}),
+                Ok(v) => content_of(v),
                 Err(e) => json!({"isError": true, "content": [{"type": "text", "text": e.to_string()}]}),
             };
             reply(result)
@@ -154,4 +225,32 @@ pub async fn serve(gw: Gateway) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn images_ride_as_image_blocks_after_the_text() {
+        let out = content_of(json!({"state": "done", "_images": [{"data": "AAAA", "mime": "image/png"}]}));
+        let content = out["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert!(!content[0]["text"].as_str().unwrap().contains("_images"));
+        assert_eq!((content[1]["type"].as_str(), content[1]["mimeType"].as_str()), (Some("image"), Some("image/png")));
+    }
+
+    #[test]
+    fn a_plain_result_is_one_text_block() {
+        assert_eq!(content_of(json!({"ok": true}))["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_media_and_capability_tools_are_listed() {
+        let names: Vec<_> = tools().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        for n in ["cogitator_capabilities", "cogitator_media_create", "cogitator_media_job"] {
+            assert!(names.iter().any(|x| x == n), "{n} is listed");
+        }
+    }
 }

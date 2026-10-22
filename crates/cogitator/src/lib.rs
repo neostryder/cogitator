@@ -2,6 +2,7 @@ pub mod activity;
 pub mod asr;
 pub mod audio;
 pub mod browse;
+pub mod capabilities;
 pub mod client;
 pub mod comfy;
 pub mod discovery;

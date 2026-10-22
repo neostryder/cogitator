@@ -1446,6 +1446,31 @@ async fn a_running_game_closes_the_gate_to_everyone_and_unloads_the_idle_gated_e
 }
 
 #[tokio::test]
+async fn a_machine_with_a_game_running_leaves_the_peer_roster_and_returns_when_the_game_exits() {
+    let (h, dial) = gated_node("gate-roster").await;
+    let models = |via: bool| {
+        let mut req = h.client.get(format!("{}/v1/models", h.base)).bearer_auth(&h.infer);
+        if via {
+            req = req.header("x-cogitator-via", "another-machine");
+        }
+        async move { req.send().await.unwrap() }
+    };
+    assert_eq!(models(true).await.status(), 200, "a quiet machine is on the roster");
+
+    dial.lock().unwrap().games = vec!["Game.exe".into()];
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let gone = models(true).await;
+    assert_eq!(gone.status(), 503, "a peer's poll is refused while a game runs");
+    assert_eq!(gone.headers().get("x-cogitator-error").and_then(|v| v.to_str().ok()), Some("yielding"));
+    assert_eq!(models(false).await.status(), 200, "the owner's own clients still see the models");
+
+    dial.lock().unwrap().games.clear();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(models(true).await.status(), 200, "the machine rejoins once the game exits");
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn pausing_the_gate_by_hand_frees_the_gpu_until_it_is_resumed() {
     let (h, _dial) = gated_node("gate-pause").await;
     assert_eq!(served_by(&h.chat_as(&h.infer, "work").await), "heavy");

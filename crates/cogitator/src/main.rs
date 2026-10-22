@@ -21,6 +21,9 @@ struct Cli {
 enum Cmd {
     /// Write a config for this machine (and a launchd service file on macOS); needs no existing config.
     Init(InitArgs),
+    /// Start Cogitator with the machine (Linux: a systemd unit that runs at boot, before anyone logs in).
+    #[command(subcommand)]
+    Service(ServiceCmd),
     /// Run the agent and gateway.
     Serve,
     /// Check the config file and exit.
@@ -61,9 +64,25 @@ struct InitArgs {
     /// A role: `name=model,model@peer`, with `;refuse` at the end to forbid answering from a different model. Repeat for more.
     #[arg(long = "role")]
     roles: Vec<String>,
+    /// A shared machine (someone else games on it): gate every engine so a running game empties the GPU and takes this machine off the fleet roster until the game exits.
+    #[arg(long)]
+    gated: bool,
+    /// With --gated, an executable name that counts as a game. Steam launches are recognized on their own. Repeat for more.
+    #[arg(long = "game")]
+    games: Vec<String>,
     /// Replace an existing config.
     #[arg(long)]
     force: bool,
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// Linux: install the systemd unit for this config, enable it and start it (run with sudo).
+    Install {
+        /// The account the service runs as, which defaults to the one that ran sudo.
+        #[arg(long)]
+        user: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -180,12 +199,15 @@ async fn main() -> Result<()> {
     if let Cmd::Init(args) = &cli.command {
         return run_init(args);
     }
+    if let Cmd::Service(ServiceCmd::Install { user }) = &cli.command {
+        return run_service_install(&cli.config, user.as_deref());
+    }
     let cfg = Config::load(&cli.config).with_context(|| format!("loading {}", cli.config.display()))?;
     init_logging(&cfg, matches!(cli.command, Cmd::Serve));
     let keys_path = cfg.data_dir.join("keys.json");
 
     match cli.command {
-        Cmd::Init(_) => unreachable!("handled before the config loads"),
+        Cmd::Init(_) | Cmd::Service(_) => unreachable!("handled before the config loads"),
         Cmd::Check => println!("config ok: {} engine(s)", cfg.engines.len()),
         Cmd::Keys(KeysCmd::New { name, scope, class }) => {
             let mut store = KeyStore::open(&keys_path)?;
@@ -335,6 +357,8 @@ fn run_init(args: &InitArgs) -> Result<()> {
         peers,
         roles,
         exe: std::env::current_exe().context("finding this executable")?,
+        gated: args.gated,
+        games: args.games.clone(),
     };
     let written = cogitator::init::write(&opts, args.force).map_err(anyhow::Error::msg)?;
     for f in &written {
@@ -342,9 +366,26 @@ fn run_init(args: &InitArgs) -> Result<()> {
     }
     println!("ledger: {total} MB total, {floor} MB kept free, {} MB for models", total.saturating_sub(floor));
     println!("next: cogitator --config {} engines install llama-cpp, then models pull <id>, then keys new <name> --scope manage", home.join("cogitator.toml").display());
-    if written.len() > 1 {
+    if written.len() > 1 && std::env::consts::OS == "linux" {
+        println!("then start it at boot: sudo {} --config {} service install", opts.exe.display(), home.join("cogitator.toml").display());
+    } else if written.len() > 1 {
         println!("then start it at login: launchctl bootstrap gui/$(id -u) {}", written[1].display());
     }
+    Ok(())
+}
+
+/// `service install` exists only for Linux so far. The other platforms still use what `init` printed.
+fn run_service_install(config: &std::path::Path, user: Option<&str>) -> Result<()> {
+    if std::env::consts::OS != "linux" {
+        anyhow::bail!("service install is for Linux; on macOS use the launchd file `init` wrote, and on Windows the installer's scheduled task");
+    }
+    let config = std::fs::canonicalize(config).with_context(|| format!("finding {}", config.display()))?;
+    let home = config.parent().context("the config has no folder")?.to_path_buf();
+    let exe = std::env::current_exe().context("finding this executable")?;
+    let sudo_user = std::env::var("SUDO_USER").ok();
+    let user = user.map(str::to_string).or(sudo_user).context("pass --user: the account the service should run as")?;
+    let unit = cogitator::init::install_systemd(&exe, &config, &home, Some(&user)).map_err(anyhow::Error::msg)?;
+    println!("installed {} and started it; it now runs at boot as {user}", unit.display());
     Ok(())
 }
 

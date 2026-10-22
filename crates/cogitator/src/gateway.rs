@@ -516,7 +516,14 @@ async fn health() -> Json<serde_json::Value> {
     Json(json!({"status": "ok"}))
 }
 
-async fn list_models(State(state): State<AppState>, headers: axum::http::HeaderMap) -> Json<serde_json::Value> {
+async fn list_models(State(state): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    // A machine stepping aside for its owner (a game, or a hand pause) leaves the shared roster: a peer's poll gets a
+    // refusal and drops this machine and its models until the answer comes back. The owner's own clients still see them.
+    if headers.contains_key(fleet::VIA_HEADER)
+        && let Some(why) = state.manager.gate().and_then(|g| g.media_hold())
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "yielding", &format!("this machine has stepped out of the fleet: {why}"));
+    }
     let view = state.manager.view();
     let mut data: Vec<_> = view
         .models
@@ -532,7 +539,7 @@ async fn list_models(State(state): State<AppState>, headers: axum::http::HeaderM
     if !headers.contains_key(fleet::VIA_HEADER) {
         data.extend(state.fleet.peer_models());
     }
-    Json(json!({"object": "list", "data": data}))
+    Json(json!({"object": "list", "data": data})).into_response()
 }
 
 async fn discovery_doc(State(state): State<AppState>) -> Json<serde_json::Value> {

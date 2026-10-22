@@ -5,6 +5,9 @@
 //! than `vram_headroom_mb` of video memory free. A request the gate refuses falls to the next member of its
 //! role chain, so work moves to another machine instead of queueing here.
 //!
+//! On a Linux node a Steam launch counts as a game, and the gateway answers a peer's roster poll with a refusal while the gate
+//! holds, so the machine drops out of the fleet until the game exits.
+//!
 //! The owner can also pause the gate by hand (from the tray or the API): until the pause ends it behaves as if a game were
 //! running, so nothing gated loads and idle gated engines unload, with no game to name.
 
@@ -222,11 +225,86 @@ pub fn process_table() -> Vec<(u32, u32, String)> {
     system::process_table()
 }
 
+/// NVIDIA's management library, loaded at run time so a machine without the driver simply reads no GPU.
+#[cfg(any(windows, target_os = "linux"))]
+mod nvml {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    #[cfg(windows)]
+    const LIBRARY: &str = "nvml.dll";
+    #[cfg(target_os = "linux")]
+    const LIBRARY: &str = "libnvidia-ml.so.1";
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct NvmlMemory {
+        total: u64,
+        free: u64,
+        used: u64,
+    }
+
+    struct Nvml {
+        // Kept so the library stays loaded while the device handle is in use.
+        _lib: libloading::Library,
+        memory: unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32,
+        name: Option<unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> i32>,
+        device: usize,
+    }
+
+    fn nvml() -> Option<&'static Nvml> {
+        static NVML: OnceLock<Option<Nvml>> = OnceLock::new();
+        NVML.get_or_init(|| {
+            // SAFETY: NVML's exported C functions have these signatures; the library stays loaded for the life of the process.
+            unsafe {
+                let lib = libloading::Library::new(LIBRARY).ok()?;
+                let init: libloading::Symbol<unsafe extern "C" fn() -> i32> = lib.get(b"nvmlInit_v2\0").ok()?;
+                let by_index: libloading::Symbol<unsafe extern "C" fn(u32, *mut *mut c_void) -> i32> = lib.get(b"nvmlDeviceGetHandleByIndex_v2\0").ok()?;
+                let memory: libloading::Symbol<unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32> = lib.get(b"nvmlDeviceGetMemoryInfo\0").ok()?;
+                if init() != 0 {
+                    return None;
+                }
+                let mut device: *mut c_void = std::ptr::null_mut();
+                if by_index(0, &mut device) != 0 {
+                    return None;
+                }
+                let memory = *memory;
+                let name = lib.get::<unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> i32>(b"nvmlDeviceGetName\0").ok().map(|f| *f);
+                Some(Nvml { _lib: lib, memory, name, device: device as usize })
+            }
+        })
+        .as_ref()
+    }
+
+    pub fn gpu_name() -> Option<String> {
+        let n = nvml()?;
+        let get = n.name?;
+        let mut buf = [0u8; 96];
+        // SAFETY: `device` came from NVML and the length passed is the buffer's real length.
+        let rc = unsafe { get(n.device as *mut c_void, buf.as_mut_ptr(), buf.len() as u32) };
+        if rc != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+        let name = String::from_utf8_lossy(&buf[..len]).trim().to_string();
+        (!name.is_empty()).then_some(name)
+    }
+
+    pub fn vram() -> Option<(u64, u64)> {
+        let n = nvml()?;
+        let mut m = NvmlMemory::default();
+        // SAFETY: `device` came from NVML and `m` is a valid NVML memory struct.
+        let rc = unsafe { (n.memory)(n.device as *mut c_void, &mut m) };
+        (rc == 0).then_some((m.free / (1 << 20), m.total / (1 << 20)))
+    }
+}
+
 #[cfg(windows)]
 mod system {
     use super::Sample;
     use std::ffi::c_void;
-    use std::sync::OnceLock;
+
+    pub use super::nvml::{gpu_name, vram};
 
     #[repr(C)]
     struct LastInputInfo {
@@ -246,14 +324,6 @@ mod system {
         priority: i32,
         flags: u32,
         exe: [u16; 260],
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct NvmlMemory {
-        total: u64,
-        free: u64,
-        used: u64,
     }
 
     #[link(name = "user32")]
@@ -321,60 +391,6 @@ mod system {
         found
     }
 
-    struct Nvml {
-        // Kept so the library stays loaded while the device handle is in use.
-        _lib: libloading::Library,
-        memory: unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32,
-        name: Option<unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> i32>,
-        device: usize,
-    }
-
-    fn nvml() -> Option<&'static Nvml> {
-        static NVML: OnceLock<Option<Nvml>> = OnceLock::new();
-        NVML.get_or_init(|| {
-            // SAFETY: NVML's exported C functions have these signatures; the library stays loaded for the life of the process.
-            unsafe {
-                let lib = libloading::Library::new("nvml.dll").ok()?;
-                let init: libloading::Symbol<unsafe extern "C" fn() -> i32> = lib.get(b"nvmlInit_v2\0").ok()?;
-                let by_index: libloading::Symbol<unsafe extern "C" fn(u32, *mut *mut c_void) -> i32> = lib.get(b"nvmlDeviceGetHandleByIndex_v2\0").ok()?;
-                let memory: libloading::Symbol<unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32> = lib.get(b"nvmlDeviceGetMemoryInfo\0").ok()?;
-                if init() != 0 {
-                    return None;
-                }
-                let mut device: *mut c_void = std::ptr::null_mut();
-                if by_index(0, &mut device) != 0 {
-                    return None;
-                }
-                let memory = *memory;
-                let name = lib.get::<unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> i32>(b"nvmlDeviceGetName\0").ok().map(|f| *f);
-                Some(Nvml { _lib: lib, memory, name, device: device as usize })
-            }
-        })
-        .as_ref()
-    }
-
-    pub fn gpu_name() -> Option<String> {
-        let n = nvml()?;
-        let get = n.name?;
-        let mut buf = [0u8; 96];
-        // SAFETY: `device` came from NVML and the length passed is the buffer's real length.
-        let rc = unsafe { get(n.device as *mut c_void, buf.as_mut_ptr(), buf.len() as u32) };
-        if rc != 0 {
-            return None;
-        }
-        let len = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-        let name = String::from_utf8_lossy(&buf[..len]).trim().to_string();
-        (!name.is_empty()).then_some(name)
-    }
-
-    pub fn vram() -> Option<(u64, u64)> {
-        let n = nvml()?;
-        let mut m = NvmlMemory::default();
-        // SAFETY: `device` came from NVML and `m` is a valid NVML memory struct.
-        let rc = unsafe { (n.memory)(n.device as *mut c_void, &mut m) };
-        (rc == 0).then_some((m.free / (1 << 20), m.total / (1 << 20)))
-    }
-
     pub struct Sensors;
 
     impl super::Sensors for Sensors {
@@ -385,7 +401,105 @@ mod system {
     }
 }
 
-#[cfg(not(windows))]
+/// The part of a /proc/<pid>/stat line this gate needs: the parent pid and the command name. The name sits in
+/// parentheses and may itself hold spaces and parentheses, so the last `)` ends it.
+#[cfg(any(target_os = "linux", test))]
+fn parse_stat(stat: &str) -> Option<(u32, String)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    let name = stat.get(open + 1..close)?.to_string();
+    let parent = stat.get(close + 1..)?.split_whitespace().nth(1)?.parse().ok()?;
+    Some((parent, name))
+}
+
+/// The NUL-separated words of /proc/<pid>/cmdline, which is empty for a kernel thread.
+#[cfg(any(target_os = "linux", test))]
+fn split_cmdline(raw: &[u8]) -> Vec<String> {
+    raw.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect()
+}
+
+/// The file name of a path written with either kind of separator, since a Windows game under Wine shows its own.
+#[cfg(any(target_os = "linux", test))]
+fn base_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The Steam app id when this command line is Steam launching a game (`reaper SteamLaunch AppId=<n> -- <game>`).
+/// Steam's helper processes run all day, so only a launch counts as a game being played.
+#[cfg(any(target_os = "linux", test))]
+fn steam_app(args: &[String]) -> Option<&str> {
+    if base_name(args.first()?) != "reaper" || !args.iter().any(|a| a == "SteamLaunch") {
+        return None;
+    }
+    args.iter().find_map(|a| a.strip_prefix("AppId=")).filter(|id| !id.is_empty() && *id != "0")
+}
+
+/// Names the game a process is, if it is one: a Steam launch, or a configured executable that is its command name or
+/// the file name of any word on its command line (which finds a Windows game under Wine or Proton).
+#[cfg(any(target_os = "linux", test))]
+fn game_label(comm: &str, args: &[String], games: &[String]) -> Option<String> {
+    if let Some(id) = steam_app(args) {
+        return Some(format!("a Steam game (AppId {id})"));
+    }
+    games
+        .iter()
+        .find(|g| g.eq_ignore_ascii_case(comm) || args.iter().any(|a| g.eq_ignore_ascii_case(base_name(a))))
+        .cloned()
+}
+
+#[cfg(target_os = "linux")]
+mod system {
+    use super::Sample;
+
+    pub use super::nvml::{gpu_name, vram};
+
+    fn pids() -> Vec<(u32, std::path::PathBuf)> {
+        let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+        dir.flatten().filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, e.path()))).collect()
+    }
+
+    /// Every running process as (pid, parent pid, command name).
+    pub fn process_table() -> Vec<(u32, u32, String)> {
+        pids()
+            .into_iter()
+            .filter_map(|(pid, path)| {
+                let (parent, name) = super::parse_stat(&std::fs::read_to_string(path.join("stat")).ok()?)?;
+                Some((pid, parent, name))
+            })
+            .collect()
+    }
+
+    fn running(games: &[String]) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        for (_, path) in pids() {
+            let Ok(raw) = std::fs::read(path.join("cmdline")) else { continue };
+            let args = super::split_cmdline(&raw);
+            if args.is_empty() {
+                continue;
+            }
+            let comm = std::fs::read_to_string(path.join("comm")).unwrap_or_default();
+            if let Some(label) = super::game_label(comm.trim(), &args, games)
+                && !found.contains(&label)
+            {
+                found.push(label);
+            }
+        }
+        found
+    }
+
+    /// A Linux box is read for its games, video memory and RAM. Nobody's keyboard is watched (a Wayland session offers
+    /// no portable idle clock), so the person is never "present": only a game or the owner's pause holds work back.
+    pub struct Sensors;
+
+    impl super::Sensors for Sensors {
+        fn sample(&self, games: &[String]) -> Sample {
+            let (free, total) = vram().map_or((None, None), |(f, t)| (Some(f), Some(t)));
+            Sample { idle_secs: u64::MAX, games: running(games), vram_free_mb: free, vram_total_mb: total, ram_free_mb: crate::platform::available_ram_mb() }
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod system {
     use super::Sample;
 
@@ -401,7 +515,7 @@ mod system {
         None
     }
 
-    /// Only the Windows desktop is gated; elsewhere the gate is always open.
+    /// Only Windows and Linux machines are gated. Elsewhere the gate is always open.
     pub struct Sensors;
 
     impl super::Sensors for Sensors {
@@ -432,6 +546,49 @@ mod tests {
 
     fn quiet() -> Sample {
         Sample { idle_secs: 900, games: Vec::new(), vram_free_mb: Some(13000), vram_total_mb: Some(16303), ram_free_mb: Some(40000) }
+    }
+
+    fn words(line: &str) -> Vec<String> {
+        split_cmdline(line.replace(' ', "\0").as_bytes())
+    }
+
+    #[test]
+    fn a_stat_line_gives_the_parent_and_a_command_name_that_may_hold_parentheses() {
+        assert_eq!(parse_stat("4242 (llama-server) S 1 4242 4242 0 -1"), Some((1, "llama-server".to_string())));
+        assert_eq!(parse_stat("77 (Web Content (gpu)) R 3100 77 77 0"), Some((3100, "Web Content (gpu)".to_string())));
+        assert_eq!(parse_stat("garbage"), None);
+    }
+
+    #[test]
+    fn a_steam_launch_is_a_game_but_steams_helpers_are_not() {
+        let games: Vec<String> = Vec::new();
+        let launch = words("/home/x/.local/share/Steam/ubuntu12_32/reaper SteamLaunch AppId=1245620 -- /home/x/proton waitforexitandrun Game.exe");
+        assert_eq!(game_label("reaper", &launch, &games).as_deref(), Some("a Steam game (AppId 1245620)"));
+        assert_eq!(game_label("steam", &words("/usr/lib/steam/steam -steamdeck"), &games), None);
+        assert_eq!(game_label("steamwebhelper", &words("steamwebhelper -lang=en_US"), &games), None);
+        assert_eq!(game_label("reaper", &words("reaper SteamLaunch AppId=0 --"), &games), None);
+        assert_eq!(game_label("reaper", &words("reaper something else"), &games), None);
+    }
+
+    #[test]
+    fn a_configured_game_matches_its_command_name_or_any_file_name_on_its_command_line() {
+        let games = vec!["Game.exe".to_string(), "retroarch".to_string()];
+        assert_eq!(game_label("retroarch", &words("/usr/bin/retroarch -f"), &games).as_deref(), Some("retroarch"));
+        assert_eq!(game_label("wine64-preloader", &words("Z:\\games\\Game.exe"), &games).as_deref(), Some("Game.exe"));
+        assert_eq!(game_label("proton", &words("proton run /games/game.EXE"), &games).as_deref(), Some("Game.exe"));
+        assert_eq!(game_label("bash", &words("bash -c ./build-games.sh"), &games), None);
+        assert_eq!(game_label("kworker", &[], &games), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_linux_sensors_read_this_process_from_proc() {
+        let me = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        let s = system::Sensors.sample(&[me.clone(), "no-such-game".to_string()]);
+        assert_eq!(s.games, vec![me], "a configured name that is running is found, one that is not is ignored");
+        assert!(s.ram_free_mb.is_some());
+        assert_eq!(s.idle_secs, u64::MAX, "nobody's keyboard is watched on Linux");
+        assert!(process_table().iter().any(|(pid, _, _)| *pid == std::process::id()));
     }
 
     #[test]

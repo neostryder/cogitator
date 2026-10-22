@@ -1,7 +1,7 @@
 //! `cogitator init`: writes a config for this machine (and a launchd service file on macOS), so a new host
 //! is one command, not a hand-written file. Engine paths come from the pinned manifest for this platform.
 
-use cogitator_core::config::{Config, Degrade, LedgerConfig, PeerConfig, RegisterTemplate, RoleConfig};
+use cogitator_core::config::{Config, Degrade, GateConfig, LedgerConfig, PeerConfig, RegisterTemplate, RoleConfig};
 use cogitator_core::manifest::{Manifest, host_platform};
 use std::path::{Path, PathBuf};
 
@@ -15,6 +15,10 @@ pub struct InitOptions {
     pub roles: Vec<RoleConfig>,
     /// The `cogitator` executable the service runs; `cogitator-asr` is expected beside it.
     pub exe: PathBuf,
+    /// A shared machine: every engine is gated, so a game (or the owner's pause) empties the GPU and takes the machine off the fleet roster.
+    pub gated: bool,
+    /// Executables that count as a game on a gated machine, beside the Steam launches that are always recognized on Linux.
+    pub games: Vec<String>,
 }
 
 /// The standard per-user folder for this platform.
@@ -111,7 +115,7 @@ pub fn build_config(opts: &InitOptions) -> Result<Config, String> {
         idle_ttl_secs: idle,
         health_path: "/health".into(),
         startup_timeout_secs: startup,
-        gated: false,
+        gated: opts.gated,
     };
     let mut register = std::collections::HashMap::new();
     register.insert("text".to_string(), template(&llama, chat_args.clone(), 0, 120, 300));
@@ -130,7 +134,8 @@ pub fn build_config(opts: &InitOptions) -> Result<Config, String> {
         roles: opts.roles.clone(),
         register,
         register_port_base: 18200,
-        gate: None,
+        // A gated machine keeps nothing back for a desktop: when a person is on it, they are gaming, and then it steps out entirely.
+        gate: opts.gated.then(|| GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: opts.games.clone(), notify: false }),
         media: None,
     };
     cfg.validate().map_err(|e| e.to_string())?;
@@ -173,7 +178,71 @@ pub fn launchd_plist(exe: &Path, config: &Path, home: &Path) -> String {
     )
 }
 
-/// Writes `cogitator.toml` (and on macOS the launchd plist) under `opts.home`. Returns the files written.
+/// A system service for a Linux box that is a fleet node: starts at boot with nobody logged in, restarts if it exits, and runs
+/// below everything a person does. It pulls in `cogitator-awake.service`, which keeps the machine awake while it serves.
+pub fn systemd_unit(exe: &Path, config: &Path, home: &Path, user: Option<&str>) -> String {
+    let user = user.map(|u| format!("User={u}\n")).unwrap_or_default();
+    format!(
+        r#"[Unit]
+Description=Cogitator model host (agent and gateway)
+After=network-online.target
+Wants=network-online.target cogitator-awake.service
+
+[Service]
+Type=simple
+{user}WorkingDirectory={home}
+ExecStart="{exe}" --config "{config}" serve
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+Nice=10
+CPUWeight=50
+IOWeight=50
+
+[Install]
+WantedBy=multi-user.target
+"#,
+        home = home.display(),
+        exe = exe.display(),
+        config = config.display(),
+    )
+}
+
+/// The sleep and idle inhibitor, as its own root unit because only root may take a blocking inhibitor. It lives and dies with
+/// the Cogitator service, so a stopped node lets the machine sleep again.
+pub fn systemd_awake_unit() -> String {
+    r#"[Unit]
+Description=Keep the machine awake while Cogitator serves
+PartOf=cogitator.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/systemd-inhibit --what=sleep:idle --who=Cogitator "--why=Cogitator fleet node" --mode=block /usr/bin/sleep infinity
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+"#
+    .to_string()
+}
+
+/// Puts the units in `/etc/systemd/system`, enables them and starts them. Needs root. Returns the main unit's path.
+pub fn install_systemd(exe: &Path, config: &Path, home: &Path, user: Option<&str>) -> Result<PathBuf, String> {
+    let unit = PathBuf::from("/etc/systemd/system/cogitator.service");
+    std::fs::write(&unit, systemd_unit(exe, config, home, user)).map_err(|e| format!("writing {}: {e} (run it with sudo)", unit.display()))?;
+    let awake = PathBuf::from("/etc/systemd/system/cogitator-awake.service");
+    std::fs::write(&awake, systemd_awake_unit()).map_err(|e| format!("writing {}: {e}", awake.display()))?;
+    for args in [&["daemon-reload"][..], &["enable", "--now", "cogitator-awake.service", "cogitator.service"][..]] {
+        let status = std::process::Command::new("systemctl").args(args).status().map_err(|e| format!("systemctl: {e}"))?;
+        if !status.success() {
+            return Err(format!("systemctl {} failed", args.join(" ")));
+        }
+    }
+    Ok(unit)
+}
+
+/// Writes `cogitator.toml` (and on macOS the launchd plist, on Linux the systemd unit) under `opts.home`. Returns the files written.
 pub fn write(opts: &InitOptions, force: bool) -> Result<Vec<PathBuf>, String> {
     let cfg = build_config(opts)?;
     let config_path = opts.home.join("cogitator.toml");
@@ -189,6 +258,12 @@ pub fn write(opts: &InitOptions, force: bool) -> Result<Vec<PathBuf>, String> {
         let plist = opts.home.join("com.cogitator.agent.plist");
         std::fs::write(&plist, launchd_plist(&opts.exe, &config_path, &opts.home)).map_err(|e| e.to_string())?;
         written.push(plist);
+    }
+    if std::env::consts::OS == "linux" {
+        let unit = opts.home.join("cogitator.service");
+        let user = std::env::var("USER").ok().filter(|u| u != "root");
+        std::fs::write(&unit, systemd_unit(&opts.exe, &config_path, &opts.home, user.as_deref())).map_err(|e| e.to_string())?;
+        written.push(unit);
     }
     Ok(written)
 }
@@ -207,6 +282,8 @@ mod tests {
             peers: vec![parse_peer("eru,http://192.168.2.100:8470,/keys/eru.key").unwrap()],
             roles: vec![parse_role("describe=gemma-4-e4b-it-qat,gemma-4-e4b-it-qat@eru").unwrap(), parse_role("embed=nomic-embed-text-v1.5;refuse").unwrap()],
             exe: PathBuf::from(if cfg!(windows) { "C:/bin/cogitator.exe" } else { "/opt/cogitator/cogitator" }),
+            gated: false,
+            games: Vec::new(),
         }
     }
 
@@ -251,5 +328,34 @@ mod tests {
         assert!(plist.contains("com.cogitator.agent"));
         assert!(plist.contains("<string>serve</string>"));
         assert!(plist.contains("<key>KeepAlive</key><true/>"));
+    }
+
+    #[test]
+    fn a_gated_machine_gates_every_engine_and_holds_no_headroom_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options(dir.path());
+        if build_config(&opts).is_err() {
+            return;
+        }
+        assert!(build_config(&opts).unwrap().gate.is_none());
+        opts.gated = true;
+        opts.games = vec!["retroarch".into()];
+        let cfg = build_config(&opts).unwrap();
+        let gate = cfg.gate.expect("a gate is configured");
+        assert_eq!((gate.vram_headroom_mb, gate.games, gate.notify), (0, vec!["retroarch".to_string()], false));
+        assert!(cfg.register.values().all(|t| t.gated), "every template is gated");
+    }
+
+    #[test]
+    fn the_systemd_unit_starts_at_boot_restarts_and_keeps_the_machine_awake() {
+        let unit = systemd_unit(Path::new("/usr/local/bin/cogitator"), Path::new("/home/claude/.local/share/cogitator/cogitator.toml"), Path::new("/home/claude/.local/share/cogitator"), Some("claude"));
+        assert!(unit.contains("User=claude\n"));
+        assert!(unit.contains("WantedBy=multi-user.target"));
+        assert!(unit.contains("Restart=always"));
+        assert!(unit.contains("Wants=network-online.target cogitator-awake.service"));
+        let awake = systemd_awake_unit();
+        assert!(awake.contains("PartOf=cogitator.service") && awake.contains("--what=sleep:idle") && awake.contains("--mode=block"));
+        assert!(unit.contains("ExecStart=\"/usr/local/bin/cogitator\" --config \"/home/claude/.local/share/cogitator/cogitator.toml\" serve"));
+        assert!(!systemd_unit(Path::new("/x"), Path::new("/y"), Path::new("/z"), None).contains("User="));
     }
 }

@@ -122,6 +122,13 @@ impl Gate {
     /// engine is already running, which never needs memory but is still refused to a background caller while the
     /// person is present, so a steady trickle of background work cannot keep it loaded.
     pub fn check(&self, class: Class, need_mb: u64, loaded: bool) -> Result<(), String> {
+        self.check_reclaiming(class, need_mb, loaded, 0)
+    }
+
+    /// As `check`, counting `reclaimable_mb` of video memory that Cogitator's own idle engines hold and the ledger would
+    /// free for this load, so swapping one model for another on a card they cannot share is not mistaken for a desktop
+    /// that needs the memory.
+    pub fn check_reclaiming(&self, class: Class, need_mb: u64, loaded: bool, reclaimable_mb: u64) -> Result<(), String> {
         let s = self.sample();
         if let Some(left) = self.paused_for() {
             return Err(format!("paused by the owner for {} more min", left.as_secs().div_ceil(60)));
@@ -134,7 +141,7 @@ impl Gate {
         }
         if !loaded
             && let Some(free) = s.vram_free_mb
-            && free < need_mb + self.cfg.vram_headroom_mb
+            && free + reclaimable_mb < need_mb + self.cfg.vram_headroom_mb
         {
             return Err(format!("only {free} MB of video memory is free and loading needs {need_mb} MB plus {} MB for the desktop", self.cfg.vram_headroom_mb));
         }
@@ -680,6 +687,16 @@ mod tests {
         assert!(g.check(Class::Normal, 100, true).is_err());
         assert!(g.check(Class::Low, 100, false).is_err());
         assert!(g.forces_unload().is_some());
+    }
+
+    #[test]
+    fn memory_an_idle_engine_would_give_up_counts_toward_a_load_but_the_desktops_share_does_not() {
+        let (g, cell) = gate(quiet());
+        cell.lock().unwrap().vram_free_mb = Some(1600);
+        g.last.lock().unwrap().take();
+        assert!(g.check(Class::Normal, 7200, false).is_err(), "nothing to reclaim");
+        assert!(g.check_reclaiming(Class::Normal, 7200, false, 9000).is_ok(), "the idle model's memory is available");
+        assert!(g.check_reclaiming(Class::Normal, 7200, false, 3000).is_err(), "still short, even after the eviction");
     }
 
     #[test]

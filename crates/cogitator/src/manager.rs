@@ -334,7 +334,17 @@ impl Manager {
     /// Why the load gate refuses this engine to a caller right now, if it does. Only gated, on-demand engines are subject to it.
     fn gate_refusal(&self, cfg: &EngineConfig, class: Class, loaded: bool) -> Option<String> {
         let gate = self.gate.as_ref()?;
-        (cfg.gated && !cfg.resident).then(|| gate.check(class, cfg.memory_mb, loaded).err()).flatten()
+        if !(cfg.gated && !cfg.resident) {
+            return None;
+        }
+        // Idle engines the ledger would evict for this one are not a reason to refuse it; a background caller evicts nothing.
+        let reclaimable: u64 = if class == Class::Low {
+            0
+        } else {
+            let ledger = self.ledger.lock().unwrap();
+            ledger.entries().iter().filter(|e| e.id != cfg.id && !e.resident && !e.draining && e.in_flight == 0 && e.priority >= cfg.priority).map(|e| e.mb).sum()
+        };
+        gate.check_reclaiming(class, cfg.memory_mb, loaded, reclaimable).err()
     }
 
     /// The gated engines that are loaded now: id, MB, requests in flight, and seconds until an idle one unloads.

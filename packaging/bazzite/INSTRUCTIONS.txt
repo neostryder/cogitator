@@ -1,0 +1,33 @@
+COGITATOR BOX SETUP (Bazzite)
+
+This drive adds an account called claude that logs in by SSH key only, and starts the SSH server. It changes no passwords and leaves games and files alone. If a line on screen starts with STOP, do not restart: photograph the screen and get help.
+
+Keep the thumb drive (label COGITATOR) plugged into the Bazzite box, and use a regular USB keyboard.
+
+PATH A works if anyone knows the main account's password. Otherwise use PATH B.
+
+PATH A
+
+1. Log in on the Bazzite box and open Konsole, the terminal app.
+2. Type sudo bash "$(findmnt -n -o TARGET -S LABEL=COGITATOR)/setup.sh" and press Enter. Enter the main account's password when asked.
+3. When the screen says DONE, restart the box from the normal menu. It should come back to the login screen.
+
+PATH B
+
+1. Turn the box fully off, switch it on, and tap Esc about once a second until the boot menu appears. If you land on a grub> prompt, type exit and press Enter.
+2. The menu boots by itself after a few seconds, so press the Down arrow the moment it shows, then Up to return to the top entry (the one ending in ostree:0).
+3. A prompt for a disk password, or for a GRUB username and password, means stop and get help.
+4. Press e to edit the entry, then press Down until the cursor sits on the line that starts with linux. It wraps over several rows. Press End to jump to its very end.
+5. Type a space and then init=/bin/bash. Press Ctrl+X to boot. A prompt like bash-5.3# appears after a moment, and one press of Enter helps if the screen is full of text.
+6. The main disk is read-only here, so the drive gets mounted under /dev, which is writable. Type mkdir /dev/u and press Enter, then mount LABEL=COGITATOR /dev/u and Enter, then bash /dev/u/setup.sh and Enter.
+7. If mount cannot find the label, type cat /proc/partitions, look for the roughly 14 GB drive (sdb1 or sda1, for example), and use that name in place of LABEL=COGITATOR, as in mount /dev/sdb1 /dev/u.
+8. When the screen says DONE, type sync and press Enter, then type /sbin/reboot -ff and press Enter. A STOP line instead means do not restart: photograph the screen and get help.
+9. Let the box boot normally and wait for the login screen.
+
+AFTER EITHER PATH
+
+Unplug the thumb drive. Everything after this happens over the network.
+
+LATER, IN THE BIOS
+
+Set AC Power Recovery (also called Restore on AC Power Loss or After Power Loss) to Power On, so the box turns itself back on after a power cut. Stay Off and Last State both leave it off.

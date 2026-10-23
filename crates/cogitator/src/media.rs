@@ -1,7 +1,8 @@
-//! The media job queue: accepts a request, holds it until the machine can run it, runs it on the ComfyUI engine the
-//! manager supervises, keeps the result, and records where it came from.
+//! The media job queue: accepts a request, holds it until the machine can run it, runs it on the engine the manager
+//! supervises for the model it names (a stable-diffusion.cpp server, or ComfyUI), keeps the result, and records where it
+//! came from.
 //!
-//! ComfyUI runs one graph at a time, so one worker drains the queue. A job is `queued` until the engine is up, `held` while the
+//! Either engine runs one job at a time, so one worker drains the queue. A job is `queued` until the engine is up, `held` while the
 //! manager says it must wait (a low-class job that would evict a language model, a closed gate, no room), `running`, and then
 //! `done`, `failed` or `cancelled`. Held is not an error: the job retries by itself and says why it waits.
 
@@ -10,7 +11,8 @@ use crate::gate::MediaPlan;
 use crate::manager::{LoadError, Manager, Unload};
 use crate::modelstore::{self, ModelEntry};
 use crate::recipes::{self, CREATE_MODELS, CREATE_RECIPE, CREATE_VERSION, CreateParams};
-use cogitator_core::config::{MEDIA_ENGINE_ID, MediaConfig, MediaMode};
+use crate::sdcpp::{self, SdClient, SdError};
+use cogitator_core::config::{MEDIA_ENGINE_ID, MediaConfig, MediaMode, SdConfig, SdKind, SdModel};
 use cogitator_core::keys::Class;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -115,7 +117,8 @@ pub struct MediaQueue {
 
 struct Inner {
     manager: Arc<Manager>,
-    media: MediaConfig,
+    media: Option<MediaConfig>,
+    sd: Option<SdConfig>,
     /// The mode the running ComfyUI was started in; meaningful only while it is loaded.
     mode: Mutex<Option<MediaMode>>,
     dir: PathBuf,
@@ -154,22 +157,96 @@ fn content_type(name: &str) -> &'static str {
     }
 }
 
+/// What makes a job: a stable-diffusion.cpp model, or the ComfyUI recipe.
+#[derive(Clone)]
+enum Backend {
+    Comfy,
+    Sd(SdModel),
+}
+
+impl Backend {
+    fn engine_id(&self) -> String {
+        match self {
+            Backend::Comfy => MEDIA_ENGINE_ID.to_string(),
+            Backend::Sd(model) => model.engine_id(),
+        }
+    }
+}
+
+/// RAM that must stay available beyond a model's own `memory_mb` before its server is started cold.
+const SD_RAM_FLOOR_MB: u64 = 4096;
+/// The picture size a video model makes when a job names none.
+const VIDEO_SIZE: (u32, u32) = (832, 480);
+
+/// Fills what a job left open from the model's own settings: its steps, and for a video model the size, frame count and rate.
+fn apply_sd_defaults(params: &mut CreateParams, model: &SdModel, request: &Value) {
+    let given = |key: &str| !matches!(request.get(key), None | Some(Value::Null));
+    params.model = Some(model.name.clone());
+    if !given("steps") {
+        if let Some(steps) = model.steps {
+            params.steps = steps;
+        } else if model.kind == SdKind::Video {
+            params.steps = 30;
+        }
+    }
+    if model.kind == SdKind::Video {
+        if !given("width") {
+            params.width = VIDEO_SIZE.0;
+        }
+        if !given("height") {
+            params.height = VIDEO_SIZE.1;
+        }
+        params.frames.get_or_insert(model.frames.unwrap_or(33));
+        params.fps.get_or_insert(model.fps.unwrap_or(16));
+    }
+}
+
+/// The model files named in an `sd-server` argument list, by the flag that loads them.
+fn sd_model_files(model: &SdModel) -> Vec<(String, PathBuf)> {
+    const FLAGS: [&str; 12] = ["-m", "--model", "--diffusion-model", "--high-noise-diffusion-model", "--llm", "--vae", "--clip_l", "--clip_g", "--t5xxl", "--clip_vision", "--tokenizer", "--taesd"];
+    model
+        .args
+        .windows(2)
+        .filter(|w| FLAGS.contains(&w[0].as_str()))
+        .map(|w| (w[0].trim_start_matches('-').to_string(), PathBuf::from(&w[1])))
+        .filter(|(_, path)| path.is_file())
+        .collect()
+}
+
+impl From<SdError> for ComfyError {
+    fn from(e: SdError) -> Self {
+        match e {
+            SdError::Cancelled => ComfyError::Cancelled,
+            SdError::TimedOut => ComfyError::TimedOut,
+            other => ComfyError::Failed(other.to_string()),
+        }
+    }
+}
+
 impl MediaQueue {
     /// Opens the queue under the manager's data folder, reloading jobs a restart interrupted or finished. `None` when the
-    /// host has no `[media]` engine.
+    /// host has neither a `[media]` engine nor `[sd]` models.
     pub fn open(manager: Arc<Manager>) -> Option<Self> {
-        let media = manager.media_config()?.clone();
-        let root = manager.data_dir().join("media");
-        for dir in cogitator_core::config::MediaConfig::work_dirs(manager.data_dir()) {
-            let _ = std::fs::create_dir_all(dir);
+        let media = manager.media_config().cloned();
+        let sd = manager.sd_config().cloned();
+        if media.is_none() && sd.is_none() {
+            return None;
         }
+        let root = manager.data_dir().join("media");
+        if media.is_some() {
+            for dir in cogitator_core::config::MediaConfig::work_dirs(manager.data_dir()) {
+                let _ = std::fs::create_dir_all(dir);
+            }
+        }
+        let keep_secs = media.as_ref().map(|m| m.keep_results_secs).or_else(|| sd.as_ref().map(|s| s.keep_results_secs)).unwrap_or(7 * 24 * 3600);
         let queue = Self {
             inner: Arc::new(Inner {
                 dir: root.join("jobs"),
                 comfy_output: root.join("comfyui").join("output"),
-                model_dirs: media.model_search_dirs(),
-                keep: Duration::from_secs(media.keep_results_secs),
+                model_dirs: media.as_ref().map(MediaConfig::model_search_dirs).unwrap_or_default(),
+                keep: Duration::from_secs(keep_secs),
                 media,
+                sd,
                 mode: Mutex::new(None),
                 manager,
                 jobs: Mutex::new(HashMap::new()),
@@ -198,7 +275,11 @@ impl MediaQueue {
         if task != "create" {
             return Err(SubmitError::Invalid(format!("unknown task {task:?}; this build offers: create")));
         }
-        let params = CreateParams::from_request(request).map_err(SubmitError::Invalid)?;
+        let mut params = CreateParams::from_request(request).map_err(SubmitError::Invalid)?;
+        if let Backend::Sd(model) = self.inner.backend_for(params.model.as_deref()).map_err(SubmitError::Invalid)? {
+            apply_sd_defaults(&mut params, &model, request);
+            params.validate().map_err(SubmitError::Invalid)?;
+        }
         let now = unix_now();
         let job = Job {
             id: new_id(),
@@ -396,17 +477,31 @@ impl Inner {
             self.update(id, |j| j.state = JobState::Cancelled);
             return;
         }
-        let mode = match self.plan(class) {
+        let backend = match self.backend_for(params.model.as_deref()) {
+            Ok(backend) => backend,
+            Err(why) => {
+                self.update(id, |j| {
+                    j.state = JobState::Failed;
+                    j.error = Some(why);
+                });
+                return;
+            }
+        };
+        let engine_id = backend.engine_id();
+        let mode = match self.plan(class, &backend) {
             MediaPlan::Held(why) => {
+                self.release_models(&backend).await;
                 self.hold(id, format!("the machine is kept free right now: {why}"));
-                self.release_models().await;
                 return;
             }
             MediaPlan::Gentle => MediaMode::Gentle,
             MediaPlan::Full => MediaMode::Full,
         };
-        self.settle_mode(mode).await;
-        let lease = match self.manager.ensure_loaded(MEDIA_ENGINE_ID, class).await {
+        // Only ComfyUI has modes; a stable-diffusion.cpp server is started the same way whoever is at the machine.
+        if matches!(backend, Backend::Comfy) {
+            self.settle_mode(mode).await;
+        }
+        let lease = match self.manager.ensure_loaded(&engine_id, class).await {
             Ok(lease) => lease,
             Err(e @ (LoadError::Deferred | LoadError::NoCapacity | LoadError::GateClosed(_) | LoadError::Preempted(_))) => {
                 let reason = match &e {
@@ -437,7 +532,6 @@ impl Inner {
             j.state = JobState::Running;
             j.held = None;
         });
-        let client = ComfyClient::local(lease.port);
         let preempted = Arc::new(AtomicBool::new(false));
         let outcome = tokio::select! {
             biased;
@@ -445,7 +539,7 @@ impl Inner {
                 self.hold(id, "preempted: interactive work needs the memory; retry elsewhere".to_string());
                 return;
             }
-            outcome = self.generate(&client, id, &params, &cancel, &preempted) => outcome,
+            outcome = self.generate(&backend, lease.port, id, &params, &cancel, &preempted) => outcome,
         };
         if lease.is_preempted() {
             self.hold(id, "preempted: interactive work needs the memory; retry elsewhere".to_string());
@@ -456,8 +550,8 @@ impl Inner {
         // The job goes back to waiting and starts over when the machine is free again.
         if matches!(outcome, Err(ComfyError::Cancelled)) && !cancel.load(Ordering::SeqCst) && preempted.load(Ordering::SeqCst) {
             let why = self.preempting().unwrap_or_else(|| "a game or the owner's pause".to_string());
+            self.release_models(&backend).await;
             self.hold(id, format!("interrupted: {why}"));
-            self.release_models().await;
             return;
         }
         match outcome {
@@ -468,7 +562,7 @@ impl Inner {
                     j.provenance = Some(provenance);
                     j.error = None;
                 });
-                self.hash_models_in_background(id);
+                self.hash_models_in_background(id, self.model_paths(&backend));
             }
             Err(ComfyError::Cancelled) => self.update(id, |j| j.state = JobState::Cancelled),
             Err(e) => self.update(id, |j| {
@@ -485,9 +579,13 @@ impl Inner {
 
     /// The state this job runs in. Without a gate nothing senses the person, so a background job runs Gentle and a job someone
     /// started and waits on runs Full.
-    fn plan(&self, class: Class) -> MediaPlan {
+    fn plan(&self, class: Class, backend: &Backend) -> MediaPlan {
+        let (need_mb, ram_floor_mb) = match backend {
+            Backend::Comfy => self.media.as_ref().map_or((0, SD_RAM_FLOOR_MB), |m| (m.memory_mb, m.ram_floor_mb)),
+            Backend::Sd(model) => (model.memory_mb, SD_RAM_FLOOR_MB),
+        };
         match self.manager.gate() {
-            Some(gate) => gate.media_plan(class, self.manager.is_loaded(MEDIA_ENGINE_ID), self.media.memory_mb, self.media.ram_floor_mb),
+            Some(gate) => gate.media_plan(class, self.manager.is_loaded(&backend.engine_id()), need_mb, ram_floor_mb),
             None if class == Class::Low => MediaPlan::Gentle,
             None => MediaPlan::Full,
         }
@@ -507,17 +605,28 @@ impl Inner {
         if self.manager.is_loaded(MEDIA_ENGINE_ID) {
             return;
         }
-        let configured = self.manager.reconfigure(self.media.engine(self.manager.data_dir(), wanted)).await;
+        let Some(media) = &self.media else { return };
+        let configured = self.manager.reconfigure(media.engine(self.manager.data_dir(), wanted)).await;
         *self.mode.lock().unwrap() = configured.then_some(wanted);
     }
 
-    /// Asks ComfyUI to let go of its models and video memory without stopping the process, so a game gets the card back at once
-    /// and the next job reloads (from the disk cache) instead of paying for Python's start as well.
-    async fn release_models(&self) {
-        if self.manager.is_loaded(MEDIA_ENGINE_ID)
-            && let Some(engine) = self.manager.engine_config(MEDIA_ENGINE_ID)
-        {
-            let _ = ComfyClient::local(engine.port).free().await;
+    /// Gives the card back for a game: ComfyUI is asked to let go of its models and video memory without stopping the process,
+    /// so the next job reloads (from the disk cache) instead of paying for Python's start as well.
+    async fn release_models(&self, backend: &Backend) {
+        let id = backend.engine_id();
+        if !self.manager.is_loaded(&id) {
+            return;
+        }
+        match backend {
+            Backend::Comfy => {
+                if let Some(engine) = self.manager.engine_config(&id) {
+                    let _ = ComfyClient::local(engine.port).free().await;
+                }
+            }
+            // A stable-diffusion.cpp server cannot drop its model and keep running, so it stops; the next job starts it.
+            Backend::Sd(_) => {
+                self.manager.unload(&id).await;
+            }
         }
     }
 
@@ -531,13 +640,13 @@ impl Inner {
         });
     }
 
-    async fn generate(&self, client: &ComfyClient, id: &str, params: &CreateParams, cancel: &Arc<AtomicBool>, preempted: &Arc<AtomicBool>) -> Result<(Vec<StoredFile>, Value), ComfyError> {
-        let graph = recipes::create_graph(params, &format!("cogitator/{id}"));
-        let prompt_id = client.submit(&graph).await?;
+    /// A check the engines poll while a job runs: true once the caller cancelled it, or a game or the owner's pause needs the
+    /// machine (and then `preempted` says which).
+    fn stop_check(&self, cancel: &Arc<AtomicBool>, preempted: &Arc<AtomicBool>) -> impl Fn() -> bool + use<> {
         let flag = cancel.clone();
         let manager = self.manager.clone();
         let preempted = preempted.clone();
-        let stop = move || {
+        move || {
             if flag.load(Ordering::SeqCst) {
                 return true;
             }
@@ -546,8 +655,100 @@ impl Inner {
                 preempted.store(true, Ordering::SeqCst);
             }
             hold
+        }
+    }
+
+    /// Which engine makes a job: the model it names, else the first image model `[sd]` lists, else the ComfyUI recipe.
+    fn backend_for(&self, model: Option<&str>) -> Result<Backend, String> {
+        let sd = self.sd.as_ref();
+        match model {
+            Some(name) => {
+                if let Some(found) = sd.and_then(|s| s.model(name)) {
+                    return Ok(Backend::Sd(found.clone()));
+                }
+                if name == MEDIA_ENGINE_ID && self.media.is_some() {
+                    return Ok(Backend::Comfy);
+                }
+                Err(format!("unknown model {name:?}; this host offers: {}", self.model_names().join(", ")))
+            }
+            None => match sd.and_then(|s| s.models.iter().find(|m| m.kind == SdKind::Image)) {
+                Some(found) => Ok(Backend::Sd(found.clone())),
+                None if self.media.is_some() => Ok(Backend::Comfy),
+                None => Err("this host has no image model".to_string()),
+            },
+        }
+    }
+
+    /// The model names a job may ask for.
+    fn model_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.sd.iter().flat_map(|s| s.models.iter().map(|m| m.name.clone())).collect();
+        if self.media.is_some() {
+            names.push(MEDIA_ENGINE_ID.to_string());
+        }
+        names
+    }
+
+    /// The model files a backend loads, in the order its provenance lists them; `None` where a file was not found.
+    fn model_paths(&self, backend: &Backend) -> Vec<Option<PathBuf>> {
+        match backend {
+            Backend::Comfy => CREATE_MODELS.iter().map(|m| find_model(&self.model_dirs, m.file)).collect(),
+            Backend::Sd(model) => sd_model_files(model).into_iter().map(|(_, path)| Some(path)).collect(),
+        }
+    }
+
+    async fn generate(&self, backend: &Backend, port: u16, id: &str, params: &CreateParams, cancel: &Arc<AtomicBool>, preempted: &Arc<AtomicBool>) -> Result<(Vec<StoredFile>, Value), ComfyError> {
+        match backend {
+            Backend::Comfy => self.generate_comfy(&ComfyClient::local(port), id, params, cancel, preempted).await,
+            Backend::Sd(model) => self.generate_sd(&SdClient::local(port), model, id, params, cancel, preempted).await,
+        }
+    }
+
+    async fn generate_sd(&self, client: &SdClient, model: &SdModel, id: &str, params: &CreateParams, cancel: &Arc<AtomicBool>, preempted: &Arc<AtomicBool>) -> Result<(Vec<StoredFile>, Value), ComfyError> {
+        let sample = sdcpp::Sample { prompt: &params.prompt, width: params.width, height: params.height, steps: params.steps, seed: params.seed, cfg: model.cfg, sampler: model.sampler.as_deref() };
+        let body = match model.kind {
+            SdKind::Image => sdcpp::image_request(&sample),
+            SdKind::Video => sdcpp::video_request(&sample, params.frames.unwrap_or(33), params.fps.unwrap_or(16)),
         };
-        let outputs = client.wait(&prompt_id, JOB_DEADLINE, stop).await?;
+        let job = client.submit(model.kind, &body).await?;
+        let made = client.wait(&job, JOB_DEADLINE, self.stop_check(cancel, preempted)).await?;
+        let job_dir = self.dir.join(id);
+        std::fs::create_dir_all(&job_dir).map_err(|e| ComfyError::Failed(format!("cannot keep the result: {e}")))?;
+        let mut stored = Vec::new();
+        for (i, file) in made.iter().enumerate() {
+            let name = format!("{i}.{}", file.ext);
+            std::fs::write(job_dir.join(&name), &file.bytes).map_err(|e| ComfyError::Failed(format!("cannot keep the result: {e}")))?;
+            stored.push(StoredFile { content_type: content_type(&name).to_string(), bytes: file.bytes.len() as u64, name });
+        }
+        Ok((stored, self.sd_provenance(model, params)))
+    }
+
+    fn sd_provenance(&self, model: &SdModel, params: &CreateParams) -> Value {
+        let models: Vec<Value> = sd_model_files(model)
+            .into_iter()
+            .map(|(role, path)| {
+                let md = std::fs::metadata(&path).ok();
+                json!({"role": role, "file": path.file_name().map(|n| n.to_string_lossy().into_owned()), "size": md.as_ref().map(|m| m.len()), "modified": md.as_ref().and_then(mtime_secs), "sha256": self.cached_hash(&path)})
+            })
+            .collect();
+        let version = self.sd.as_ref().and_then(|s| s.command.parent()).and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
+        let mut parameters = params.as_json();
+        parameters["cfg"] = json!(model.cfg);
+        parameters["sampler"] = json!(model.sampler);
+        json!({
+            "recipe": format!("sd-{}", model.name),
+            "recipe_version": 1,
+            "engine": {"name": "stable-diffusion.cpp", "version": version},
+            "models": models,
+            "loras": [],
+            "seed": params.seed,
+            "parameters": parameters,
+        })
+    }
+
+    async fn generate_comfy(&self, client: &ComfyClient, id: &str, params: &CreateParams, cancel: &Arc<AtomicBool>, preempted: &Arc<AtomicBool>) -> Result<(Vec<StoredFile>, Value), ComfyError> {
+        let graph = recipes::create_graph(params, &format!("cogitator/{id}"));
+        let prompt_id = client.submit(&graph).await?;
+        let outputs = client.wait(&prompt_id, JOB_DEADLINE, self.stop_check(cancel, preempted)).await?;
         if outputs.is_empty() {
             return Err(ComfyError::Failed("the job finished without saving anything".into()));
         }
@@ -610,12 +811,13 @@ impl Inner {
 
     /// Hashes any model file the job used that has no cached hash yet, then fills the hashes into the job's provenance. A
     /// model is several gigabytes, so this runs in the background; a job is already `done` while it works.
-    fn hash_models_in_background(self: &Arc<Self>, id: &str) {
-        let missing: Vec<PathBuf> = CREATE_MODELS
+    fn hash_models_in_background(self: &Arc<Self>, id: &str, paths: Vec<Option<PathBuf>>) {
+        let missing: Vec<PathBuf> = paths
             .iter()
-            .filter_map(|m| find_model(&self.model_dirs, m.file))
+            .flatten()
             .filter(|p| self.cached_hash(p).is_none())
-            .filter(|p| self.hashing.lock().unwrap().insert(p.clone()))
+            .filter(|p| self.hashing.lock().unwrap().insert((*p).clone()))
+            .cloned()
             .collect();
         if missing.is_empty() {
             return;
@@ -629,7 +831,7 @@ impl Inner {
                 }
                 me.hashing.lock().unwrap().remove(&path);
             }
-            me.fill_hashes(&id);
+            me.fill_hashes(&id, &paths);
         });
     }
 
@@ -641,8 +843,8 @@ impl Inner {
         let _ = std::fs::write(self.hash_cache_path(), serde_json::to_vec_pretty(&cache).unwrap_or_default());
     }
 
-    fn fill_hashes(&self, id: &str) {
-        let hashes: Vec<Option<String>> = CREATE_MODELS.iter().map(|m| find_model(&self.model_dirs, m.file).and_then(|p| self.cached_hash(&p))).collect();
+    fn fill_hashes(&self, id: &str, paths: &[Option<PathBuf>]) {
+        let hashes: Vec<Option<String>> = paths.iter().map(|p| p.as_ref().and_then(|p| self.cached_hash(p))).collect();
         self.update(id, |j| {
             if let Some(models) = j.provenance.as_mut().and_then(|p| p["models"].as_array_mut()) {
                 for (entry, hash) in models.iter_mut().zip(&hashes) {

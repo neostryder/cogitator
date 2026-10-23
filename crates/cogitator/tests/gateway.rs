@@ -147,6 +147,7 @@ async fn start_node_gated(
         register_port_base: free_port(),
         gate: None,
         media: None,
+        sd: None,
     };
     cfg.validate().unwrap();
     let keys_path = dir.join("keys.json");

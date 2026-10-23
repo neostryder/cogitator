@@ -29,6 +29,14 @@ pub struct CreateParams {
     pub height: u32,
     pub steps: u32,
     pub seed: u64,
+    /// The model that makes it, by the name `[sd]` gives it (or `comfyui` for the ComfyUI recipe). Unset, the host's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// For a video model: how many frames, and how many per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
 }
 
 const MAX_PROMPT_CHARS: usize = 4000;
@@ -51,7 +59,17 @@ impl CreateParams {
             None | Some(Value::Null) => random_seed(),
             Some(v) => v.as_u64().ok_or("seed must be a whole number from 0 up")?,
         };
-        let params = Self { prompt, width: size("width")?, height: size("height")?, steps, seed };
+        let model = match req.get("model") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(str::trim).filter(|m| !m.is_empty()).ok_or("model must be a name")?.to_string()),
+        };
+        let count = |key: &str| -> Result<Option<u32>, String> {
+            match req.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()).map(Some).ok_or_else(|| format!("{key} must be a whole number")),
+            }
+        };
+        let params = Self { prompt, width: size("width")?, height: size("height")?, steps, seed, model, frames: count("frames")?, fps: count("fps")? };
         params.validate()?;
         Ok(params)
     }
@@ -68,12 +86,24 @@ impl CreateParams {
         if !(1..=50).contains(&self.steps) {
             return Err("steps must be from 1 to 50".into());
         }
+        if self.frames.is_some_and(|f| !(1..=241).contains(&f)) {
+            return Err("frames must be from 1 to 241".into());
+        }
+        if self.fps.is_some_and(|f| !(1..=60).contains(&f)) {
+            return Err("fps must be from 1 to 60".into());
+        }
         Ok(())
     }
 
     /// The parameters as the provenance block records them.
     pub fn as_json(&self) -> Value {
-        json!({"prompt": self.prompt, "width": self.width, "height": self.height, "steps": self.steps, "seed": self.seed, "cfg": 1.0, "sampler": "euler"})
+        let mut out = json!({"prompt": self.prompt, "width": self.width, "height": self.height, "steps": self.steps, "seed": self.seed, "cfg": 1.0, "sampler": "euler"});
+        for (key, value) in [("model", self.model.as_deref().map(Value::from)), ("frames", self.frames.map(Value::from)), ("fps", self.fps.map(Value::from))] {
+            if let Some(value) = value {
+                out[key] = value;
+            }
+        }
+        out
     }
 }
 
@@ -133,6 +163,19 @@ mod tests {
         assert!(err(json!({"prompt": "x", "steps": "four"})).contains("steps"));
         assert!(err(json!({"prompt": "x", "seed": -1})).contains("seed"));
         assert!(err(json!({"prompt": "x".repeat(4001)})).contains("4000"));
+        assert!(err(json!({"prompt": "x", "model": 3})).contains("model"));
+        assert!(err(json!({"prompt": "x", "model": "  "})).contains("model"));
+        assert!(err(json!({"prompt": "x", "frames": 0})).contains("frames"));
+        assert!(err(json!({"prompt": "x", "fps": 120})).contains("fps"));
+    }
+
+    #[test]
+    fn a_job_can_name_its_model_and_a_clip_length() {
+        let p = CreateParams::from_request(&json!({"prompt": "rain", "model": " wan-ti2v ", "frames": 33, "fps": 16})).unwrap();
+        assert_eq!((p.model.as_deref(), p.frames, p.fps), (Some("wan-ti2v"), Some(33), Some(16)));
+        let plain = CreateParams::from_request(&json!({"prompt": "rain"})).unwrap();
+        assert_eq!((plain.model.as_deref(), plain.frames, plain.fps), (None, None, None));
+        assert!(plain.as_json().get("model").is_none(), "a job that names nothing records nothing extra");
     }
 
     #[test]

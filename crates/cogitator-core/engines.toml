@@ -123,3 +123,59 @@ url = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.3.1
 sha256 = "904adfa090946c1f4902e7117c03cf245e45c041a370c2ea5547eccf8d00126f"
 size = 1811963
 unpack = "targz"
+
+# stable-diffusion.cpp: one ggml runtime for image and video diffusion models (Qwen-Image 2.1, FLUX.3 Klein, MOSS-Image,
+# LTX-2.5, Wan2.2 and more). Cogitator runs its `sd-server` the way it runs llama-server and talks to the async job API under
+# /sdcpp/v1. Digests are the ones GitHub shows for the master-995-fd21ecf release assets, and the Linux Vulkan one was
+# confirmed against the downloaded file. The Windows CUDA build needs the separate CUDA runtime archive.
+[[engine]]
+id = "sd-cpp"
+version = "master-995-fd21ecf"
+binary = "sd-server"
+
+[[engine.artifact]]
+platform = "windows-x86_64"
+variant = "cuda12"
+name = "sd-master-fd21ecf-bin-win-cuda12-x64.zip"
+url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-995-fd21ecf/sd-master-fd21ecf-bin-win-cuda12-x64.zip"
+sha256 = "959063b5bdd3b7780d4ae0023adc47a6e0f4cea2d36f9f6585336341259cdb18"
+size = 343780980
+unpack = "zip"
+
+[[engine.artifact]]
+platform = "windows-x86_64"
+variant = "cuda12"
+name = "cudart-sd-bin-win-cu12-x64.zip"
+url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-995-fd21ecf/cudart-sd-bin-win-cu12-x64.zip"
+sha256 = "fe20366827d357c00797eebb58244dddab7fd9a348d70090c3871004c320f38d"
+size = 563452046
+unpack = "zip"
+
+[[engine.artifact]]
+platform = "windows-x86_64"
+variant = "vulkan"
+name = "sd-master-fd21ecf-bin-win-vulkan-x64.zip"
+url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-995-fd21ecf/sd-master-fd21ecf-bin-win-vulkan-x64.zip"
+sha256 = "5cbc57846997511da8d2d18748eb83b85e58e2ed9879668cc81117da2c315544"
+size = 29516145
+unpack = "zip"
+
+# The Linux Vulkan build runs on NVIDIA, AMD and Intel without a CUDA runtime.
+[[engine.artifact]]
+platform = "linux-x86_64"
+variant = "vulkan"
+name = "sd-master-fd21ecf-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip"
+url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-995-fd21ecf/sd-master-fd21ecf-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip"
+sha256 = "e7c6732da6c5d35eae5c592805a9f888cfc1921c3d3f98239e9f36009af6b6a3"
+size = 36888600
+unpack = "zip"
+
+# Apple Silicon; the zip name carries the macOS version it was built on.
+[[engine.artifact]]
+platform = "macos-aarch64"
+variant = "metal"
+name = "sd-master-fd21ecf-bin-Darwin-macOS-26.6.2-arm64.zip"
+url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-995-fd21ecf/sd-master-fd21ecf-bin-Darwin-macOS-26.6.2-arm64.zip"
+sha256 = "3ee05d3f230b124834d2e67df7915017ef9b7ded9d811f72b8d5124fa93a4dd3"
+size = 36882788
+unpack = "zip"

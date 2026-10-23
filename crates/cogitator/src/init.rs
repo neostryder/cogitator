@@ -137,6 +137,7 @@ pub fn build_config(opts: &InitOptions) -> Result<Config, String> {
         // A gated machine keeps nothing back for a desktop: when a person is on it, they are gaming, and then it steps out entirely.
         gate: opts.gated.then(|| GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: opts.games.clone(), notify: false }),
         media: None,
+        sd: None,
     };
     cfg.validate().map_err(|e| e.to_string())?;
     Ok(cfg)

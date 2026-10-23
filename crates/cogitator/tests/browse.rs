@@ -121,6 +121,7 @@ async fn start(tag: &str) -> Harness {
         register_port_base: 0,
         gate: None,
         media: None,
+        sd: None,
     };
     cfg.validate().unwrap();
     let keys_path = dir.join("keys.json");

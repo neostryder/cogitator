@@ -1,4 +1,5 @@
-//! A stand-in engine for tests: health, chat (plain and streamed), embeddings, and enough of ComfyUI's API to run a job, on one port.
+//! A stand-in engine for tests: health, chat (plain and streamed), embeddings, and enough of ComfyUI's and stable-diffusion.cpp's
+//! APIs to run a job, on one port.
 
 use axum::extract::State;
 use axum::response::sse::{Event, Sse};
@@ -52,7 +53,8 @@ async fn main() {
         .route("/load", get(load))
         .route("/classify", post(classify))
         .with_state(Fake { name: args.name, crash: args.crash_on_chat, busy: args.busy })
-        .merge(comfy_routes(argv));
+        .merge(comfy_routes(argv))
+        .merge(sd_routes());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await.expect("bind");
     axum::serve(listener, app).await.expect("serve");
 }
@@ -259,4 +261,99 @@ async fn comfy_free(State(c): State<Comfy>) {
 
 async fn comfy_freed(State(c): State<Comfy>) -> Json<Value> {
     Json(json!({"count": c.freed.load(Ordering::SeqCst)}))
+}
+
+/// One job in the pretend stable-diffusion.cpp server. A prompt containing "slow" takes three seconds (long enough to cancel)
+/// and one containing "boom" fails, the same words the pretend ComfyUI answers to.
+struct SdJob {
+    kind: String,
+    started: Instant,
+    run_for: Duration,
+    fail: bool,
+    cancelled: bool,
+    body: Value,
+}
+
+impl SdJob {
+    fn status(&self) -> &'static str {
+        if self.cancelled {
+            "cancelled"
+        } else if self.started.elapsed() < self.run_for {
+            "generating"
+        } else if self.fail {
+            "failed"
+        } else {
+            "completed"
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Sd {
+    jobs: Arc<Mutex<HashMap<String, SdJob>>>,
+    next: Arc<AtomicU64>,
+}
+
+fn sd_routes() -> Router {
+    Router::new()
+        .route("/sdcpp/v1/capabilities", get(|| async { Json(json!({"current_mode": "img_gen", "supported_modes": ["img_gen", "vid_gen"]})) }))
+        .route("/sdcpp/v1/img_gen", post(|state: State<Sd>, body: Json<Value>| sd_submit(state, body, "img_gen")))
+        .route("/sdcpp/v1/vid_gen", post(|state: State<Sd>, body: Json<Value>| sd_submit(state, body, "vid_gen")))
+        .route("/sdcpp/v1/jobs/{id}", get(sd_job))
+        .route("/sdcpp/v1/jobs/{id}/cancel", post(sd_cancel))
+        .route("/sdcpp/v1/last", get(sd_last))
+        .with_state(Sd::default())
+}
+
+async fn sd_submit(State(c): State<Sd>, Json(body): Json<Value>, kind: &str) -> Response {
+    let Some(prompt) = body["prompt"].as_str().filter(|p| !p.is_empty()) else {
+        return (axum::http::StatusCode::BAD_REQUEST, Json(json!({"error": "prompt is required"}))).into_response();
+    };
+    let id = format!("job_{}", c.next.fetch_add(1, Ordering::SeqCst));
+    let job = SdJob {
+        kind: kind.to_string(),
+        started: Instant::now(),
+        run_for: Duration::from_millis(if prompt.contains("slow") { 3000 } else { 100 }),
+        fail: prompt.contains("boom"),
+        cancelled: false,
+        body,
+    };
+    c.jobs.lock().unwrap().insert(id.clone(), job);
+    (axum::http::StatusCode::ACCEPTED, Json(json!({"id": id, "kind": kind, "status": "queued", "created": 0, "poll_url": format!("/sdcpp/v1/jobs/{id}")}))).into_response()
+}
+
+async fn sd_job(State(c): State<Sd>, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+    use base64::Engine as _;
+    let jobs = c.jobs.lock().unwrap();
+    let Some(job) = jobs.get(&id) else { return (axum::http::StatusCode::NOT_FOUND, Json(json!({"error": "no such job"}))).into_response() };
+    let status = job.status();
+    let png = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG fake sd image");
+    let clip = base64::engine::general_purpose::STANDARD.encode(b"fake webm");
+    let result = match (status, job.kind.as_str()) {
+        ("completed", "img_gen") => json!({"output_format": "png", "images": [{"index": 0, "b64_json": png}]}),
+        ("completed", _) => json!({"output_format": "webm", "mime_type": "video/webm", "fps": 16, "frame_count": 33, "b64_json": clip}),
+        _ => Value::Null,
+    };
+    let error = match status {
+        "failed" => json!({"code": "generation_failed", "message": "out of memory"}),
+        "cancelled" => json!({"code": "cancelled", "message": "job cancelled by client"}),
+        _ => Value::Null,
+    };
+    Json(json!({"id": id, "kind": job.kind, "status": status, "queue_position": 0, "result": result, "error": error})).into_response()
+}
+
+async fn sd_cancel(State(c): State<Sd>, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+    let mut jobs = c.jobs.lock().unwrap();
+    let Some(job) = jobs.get_mut(&id) else { return (axum::http::StatusCode::NOT_FOUND, Json(json!({"error": "no such job"}))).into_response() };
+    if job.status() == "generating" {
+        job.cancelled = true;
+    }
+    Json(json!({"id": id, "status": job.status(), "cancel_requested": true})).into_response()
+}
+
+/// The body of the newest job, so a test can check what was sent.
+async fn sd_last(State(c): State<Sd>) -> Json<Value> {
+    let jobs = c.jobs.lock().unwrap();
+    let last = jobs.iter().max_by_key(|(id, _)| id.trim_start_matches("job_").parse::<u64>().unwrap_or(0));
+    Json(last.map(|(_, j)| json!({"kind": j.kind, "body": j.body})).unwrap_or(Value::Null))
 }

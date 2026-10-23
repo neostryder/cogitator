@@ -31,6 +31,9 @@ pub struct Config {
     /// Image, video and voice generation through a ComfyUI install Cogitator supervises. Unset, there is no media engine.
     #[serde(default)]
     pub media: Option<MediaConfig>,
+    /// Image and video models run by stable-diffusion.cpp's `sd-server`, one supervised engine per model. Unset, there are none.
+    #[serde(default)]
+    pub sd: Option<SdConfig>,
 }
 
 /// The ComfyUI engine behind media generation. Cogitator starts it on demand on 127.0.0.1, keeps it for `idle_ttl_secs`
@@ -275,6 +278,138 @@ impl MediaConfig {
             gated: false,
         }
     }
+}
+
+/// What a stable-diffusion.cpp model makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SdKind {
+    #[default]
+    Image,
+    Video,
+}
+
+/// Image and video models served by stable-diffusion.cpp. Each model is its own `sd-server` process (the server holds one
+/// loaded model, and a process per model lets the manager's ledger, idle sweep and preemption treat it like any other engine),
+/// started on demand on 127.0.0.1 with the arguments that load its files.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SdConfig {
+    /// The `sd-server` binary.
+    pub command: PathBuf,
+    /// The first port given to a model that names none; the rest follow in order.
+    #[serde(default = "default_sd_port_base")]
+    pub port_base: u16,
+    /// Seconds a finished job's files are kept before they are deleted, when there is no `[media]` section to say.
+    #[serde(default = "default_media_keep")]
+    pub keep_results_secs: u64,
+    #[serde(default)]
+    pub models: Vec<SdModel>,
+}
+
+/// One model: the arguments that load it, and how much of the machine it takes.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SdModel {
+    /// The name a job asks for (`"model": "moss-image"`). The engine is `sd-<name>`.
+    pub name: String,
+    #[serde(default)]
+    pub kind: SdKind,
+    /// The model files and its fixed settings (`--diffusion-model`, `--llm`, `--vae`, `--cfg-scale`, `--offload-to-cpu`).
+    /// The listen address and port are added by Cogitator.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// What the model counts for on the memory ledger while loaded, in MB.
+    pub memory_mb: u64,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default = "default_priority")]
+    pub priority: u8,
+    #[serde(default = "default_sd_idle")]
+    pub idle_ttl_secs: u64,
+    #[serde(default = "default_sd_startup")]
+    pub startup_timeout_secs: u64,
+    /// Subject to the `[gate]`: loads only while the person is away, no game runs, and video memory is free.
+    #[serde(default)]
+    pub gated: bool,
+    /// Sampling steps when a job names none.
+    #[serde(default)]
+    pub steps: Option<u32>,
+    /// Guidance scale (`txt_cfg`) sent with each job; unset, the server's own value for the loaded model applies.
+    #[serde(default)]
+    pub cfg: Option<f32>,
+    /// Sampler name sent with each job; unset, the server's default applies.
+    #[serde(default)]
+    pub sampler: Option<String>,
+    /// Frames and frame rate for a video model when a job names none.
+    #[serde(default)]
+    pub frames: Option<u32>,
+    #[serde(default)]
+    pub fps: Option<u32>,
+}
+
+impl SdConfig {
+    pub fn model(&self, name: &str) -> Option<&SdModel> {
+        self.models.iter().find(|m| m.name == name)
+    }
+
+    /// The manager engine for each model, in the order listed.
+    pub fn engines(&self) -> Vec<EngineConfig> {
+        let mut next = self.port_base;
+        self.models
+            .iter()
+            .map(|m| {
+                let port = m.port.unwrap_or_else(|| {
+                    let p = next;
+                    next += 1;
+                    p
+                });
+                m.engine(&self.command, port)
+            })
+            .collect()
+    }
+}
+
+impl SdModel {
+    pub fn engine_id(&self) -> String {
+        format!("sd-{}", self.name)
+    }
+
+    fn engine(&self, command: &Path, port: u16) -> EngineConfig {
+        let mut args: Vec<String> = ["--listen-ip", "127.0.0.1", "--listen-port", "${PORT}"].map(String::from).into();
+        args.extend(self.args.iter().cloned());
+        EngineConfig {
+            id: self.engine_id(),
+            command: command.to_path_buf(),
+            args,
+            port,
+            memory_mb: self.memory_mb,
+            priority: self.priority,
+            idle_ttl_secs: self.idle_ttl_secs,
+            health_path: "/sdcpp/v1/capabilities".into(),
+            startup_timeout_secs: self.startup_timeout_secs,
+            // The shared libraries sit beside the binary; a process started from elsewhere finds them there.
+            cwd: command.parent().map(Path::to_path_buf),
+            env: Default::default(),
+            env_files: Vec::new(),
+            resident: false,
+            serves: Vec::new(),
+            upstream_model: None,
+            passthrough: false,
+            elastic: false,
+            status_path: None,
+            body_defaults: Default::default(),
+            gated: self.gated,
+        }
+    }
+}
+
+fn default_sd_port_base() -> u16 {
+    18400
+}
+fn default_sd_idle() -> u64 {
+    600
+}
+fn default_sd_startup() -> u64 {
+    300
 }
 
 fn default_media_port() -> u16 {
@@ -530,6 +665,7 @@ impl Config {
         let text = std::fs::read_to_string(path)?;
         let mut cfg: Config = toml::from_str(&text)?;
         cfg.add_media_engine();
+        cfg.add_sd_engines();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -544,9 +680,30 @@ impl Config {
         }
     }
 
+    /// Puts each `[sd]` model among the engines, unless the file already declares one by that id.
+    pub fn add_sd_engines(&mut self) {
+        let Some(sd) = &self.sd else { return };
+        for engine in sd.engines() {
+            if !self.engines.iter().any(|e| e.id == engine.id) {
+                self.engines.push(engine);
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if let Some(media) = &self.media {
             media.samples.validate()?;
+        }
+        if let Some(sd) = &self.sd {
+            let mut names = std::collections::HashSet::new();
+            for m in &sd.models {
+                if m.name.trim().is_empty() || m.name.contains(['/', '\\', ':', ' ']) {
+                    return Err(ConfigError::Invalid(format!("sd model name {:?} is not usable", m.name)));
+                }
+                if !names.insert(m.name.as_str()) {
+                    return Err(ConfigError::Invalid(format!("duplicate sd model {}", m.name)));
+                }
+            }
         }
         let mut ids = std::collections::HashSet::new();
         let mut ports = std::collections::HashSet::new();
@@ -811,6 +968,77 @@ chain = [{chain}]
 name = \"bilbo\"
 url = \"http://192.168.2.154:8470\"
 ";
+
+    fn sd_config(extra: &str) -> Config {
+        let text = format!(
+            "listen = \"127.0.0.1:1\"
+data_dir = \"data\"
+[ledger]
+total_mb = 20000
+floor_mb = 0
+[sd]
+command = \"engines/sd-server\"
+port_base = 18400
+{extra}"
+        );
+        let mut cfg: Config = toml::from_str(&text).expect("test config parses");
+        cfg.add_sd_engines();
+        cfg
+    }
+
+    const MOSS: &str = "[[sd.models]]
+name = \"moss-image\"
+memory_mb = 6000
+steps = 20
+cfg = 3.0
+args = [\"--diffusion-model\", \"moss.gguf\", \"--offload-to-cpu\"]
+";
+
+    #[test]
+    fn each_sd_model_becomes_an_engine_that_listens_where_the_manager_says() {
+        let cfg = sd_config(&format!("{MOSS}[[sd.models]]
+name = \"reel\"
+kind = \"video\"
+memory_mb = 9000
+port = 18450
+"));
+        cfg.validate().unwrap();
+        let sd = cfg.sd.as_ref().unwrap();
+        assert_eq!((sd.model("moss-image").map(|m| m.kind), sd.model("reel").map(|m| m.kind)), (Some(SdKind::Image), Some(SdKind::Video)));
+        let moss = cfg.engines.iter().find(|e| e.id == "sd-moss-image").expect("the model is an engine");
+        assert_eq!(moss.port, 18400, "a model with no port takes the next one from the base");
+        assert_eq!(moss.args, ["--listen-ip", "127.0.0.1", "--listen-port", "${PORT}", "--diffusion-model", "moss.gguf", "--offload-to-cpu"]);
+        assert_eq!((moss.memory_mb, moss.idle_ttl_secs, moss.health_path.as_str()), (6000, 600, "/sdcpp/v1/capabilities"));
+        assert_eq!(moss.command, PathBuf::from("engines/sd-server"));
+        assert_eq!(moss.cwd, Some(PathBuf::from("engines")), "the libraries beside the binary are found from its own folder");
+        assert_eq!(cfg.engines.iter().find(|e| e.id == "sd-reel").unwrap().port, 18450);
+    }
+
+    #[test]
+    fn two_sd_models_may_not_share_a_name_or_use_one_that_breaks_a_path() {
+        assert!(sd_config(&format!("{MOSS}{MOSS}")).validate().is_err());
+        assert!(sd_config("[[sd.models]]
+name = \"a/b\"
+memory_mb = 1
+").validate().is_err());
+        assert!(sd_config("[[sd.models]]
+name = \"a b\"
+memory_mb = 1
+").validate().is_err());
+        assert!(sd_config(MOSS).validate().is_ok());
+    }
+
+    #[test]
+    fn a_model_the_file_already_declares_as_an_engine_is_left_as_written() {
+        let mut cfg = sd_config(MOSS);
+        let written = cfg.engines.pop().unwrap();
+        let mut custom = written.clone();
+        custom.memory_mb = 1234;
+        cfg.engines.push(custom);
+        cfg.add_sd_engines();
+        assert_eq!(cfg.engines.iter().filter(|e| e.id == "sd-moss-image").count(), 1);
+        assert_eq!(cfg.engines[0].memory_mb, 1234);
+    }
 
     #[test]
     fn a_role_may_name_a_model_on_a_declared_peer() {

@@ -51,6 +51,7 @@ async fn a_real_comfyui_makes_a_picture_through_the_queue() {
         register_port_base: 0,
         gate: None,
         media: Some(media),
+        sd: None,
     };
     cfg.add_media_engine();
     cfg.validate().unwrap();

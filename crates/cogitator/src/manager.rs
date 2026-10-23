@@ -68,6 +68,7 @@ pub struct Manager {
     engines: RwLock<HashMap<String, Arc<Engine>>>,
     templates: HashMap<String, RegisterTemplate>,
     media: Option<cogitator_core::config::MediaConfig>,
+    sd: Option<cogitator_core::config::SdConfig>,
     port_base: u16,
     roles: HashMap<String, Vec<String>>,
     /// Roles whose requests go to the least busy member rather than the first.
@@ -208,6 +209,7 @@ impl Manager {
             engines: RwLock::new(engines),
             templates: cfg.register.clone(),
             media: cfg.media.clone(),
+            sd: cfg.sd.clone(),
             port_base: cfg.register_port_base,
             roles: cfg.roles.iter().map(|r| (r.name.clone(), r.chain.clone())).collect(),
             spread: cfg.roles.iter().filter(|r| r.spread).map(|r| r.name.clone()).collect(),
@@ -230,6 +232,11 @@ impl Manager {
     /// The `[media]` settings, when this host generates media.
     pub fn media_config(&self) -> Option<&cogitator_core::config::MediaConfig> {
         self.media.as_ref()
+    }
+
+    /// The `[sd]` models, when this host runs stable-diffusion.cpp.
+    pub fn sd_config(&self) -> Option<&cogitator_core::config::SdConfig> {
+        self.sd.as_ref()
     }
 
     /// The priority a catalog model of `kind` gets when it is registered as an engine, if the config can serve that kind.

@@ -193,8 +193,14 @@ fn embedding_vectors(value: &serde_json::Value) -> Option<Vec<Vec<f64>>> {
     value["data"].as_array().and_then(|data| data.iter().map(|entry| entry["embedding"].as_array().map(|vector| vector.iter().filter_map(serde_json::Value::as_f64).collect::<Vec<_>>())).collect::<Option<Vec<_>>>())
 }
 
-async fn embed_texts(state: &AppState, class: Class, caller: &str, texts: &[String]) -> Option<Vec<Vec<f64>>> {
-    let body = serde_json::to_vec(&json!({"model": "embed", "input": texts})).ok()?;
+/// The role that serves similarity scoring. EmbeddingGemma 2 wants a different prefix on a query than on a document.
+const SIMILAR_ROLE: &str = "embed-gemma2";
+const QUERY_PREFIX: &str = "task: search result | query: ";
+const DOCUMENT_PREFIX: &str = "title: none | text: ";
+
+async fn embed_texts(state: &AppState, class: Class, caller: &str, prefix: &str, texts: &[String]) -> Option<Vec<Vec<f64>>> {
+    let input: Vec<String> = texts.iter().map(|text| format!("{prefix}{text}")).collect();
+    let body = serde_json::to_vec(&json!({"model": SIMILAR_ROLE, "input": input})).ok()?;
     let request = Request::builder().method("POST").uri("/v1/embeddings").header(header::CONTENT_TYPE, "application/json").body(Body::from(body)).ok()?;
     let mut note = Note::default();
     let response = proxy_run(state, class, caller, request, &mut note).await;
@@ -209,10 +215,10 @@ async fn media_similar(State(state): State<AppState>, Extension(Caller(caller)):
         Ok(input) if (1..=200).contains(&input.query.chars().count()) && (1..=200).contains(&input.items.len()) && input.items.iter().all(|item| !item.id.is_empty() && item.text.chars().count() <= 800) => input,
         _ => return error(StatusCode::BAD_REQUEST, "source_error", "Send a query of 1 to 200 characters and 1 to 200 items with ids and text up to 800 characters."),
     };
-    if !state.manager.has_model("embed") {
+    if !state.manager.has_model(SIMILAR_ROLE) {
         return Json(json!({"available": false, "scores": {}})).into_response();
     }
-    let Some(query) = embed_texts(&state, class, &caller, std::slice::from_ref(&input.query)).await.and_then(|rows| rows.into_iter().next()) else {
+    let Some(query) = embed_texts(&state, class, &caller, QUERY_PREFIX, std::slice::from_ref(&input.query)).await.and_then(|rows| rows.into_iter().next()) else {
         return Json(json!({"available": false, "scores": {}})).into_response();
     };
     let cache = MEDIA_EMBED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -222,7 +228,8 @@ async fn media_similar(State(state): State<AppState>, Extension(Caller(caller)):
     {
         let cached = cache.lock().unwrap();
         for item in &input.items {
-            let key: [u8; 32] = sha2::Sha256::digest(item.text.as_bytes()).into();
+            let key: [u8; 32] = sha2::Sha256::digest(format!("{SIMILAR_ROLE}
+{DOCUMENT_PREFIX}{}", item.text).as_bytes()).into();
             keys.push(key);
             if let Some(vector) = cached.get(&key) { vectors.insert(key, vector.clone()); }
             else { missing.push((key, item.text.clone())); }
@@ -230,7 +237,7 @@ async fn media_similar(State(state): State<AppState>, Extension(Caller(caller)):
     }
     if !missing.is_empty() {
         let texts: Vec<_> = missing.iter().map(|(_, text)| text.clone()).collect();
-        let Some(embedded) = embed_texts(&state, class, &caller, &texts).await.filter(|rows| rows.len() == missing.len()) else {
+        let Some(embedded) = embed_texts(&state, class, &caller, DOCUMENT_PREFIX, &texts).await.filter(|rows| rows.len() == missing.len()) else {
             return Json(json!({"available": false, "scores": {}})).into_response();
         };
         let mut cached = cache.lock().unwrap();

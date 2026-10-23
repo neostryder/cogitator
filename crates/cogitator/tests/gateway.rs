@@ -57,7 +57,7 @@ fn role(name: &str, chain: &[&str]) -> RoleConfig {
 
 #[tokio::test]
 async fn media_similar_ranks_with_the_embed_role_and_validates_requests() {
-    let h = start_with("similar-embed", vec![engine("vectors", 1000, 1, 600)], vec![role("embed", &["vectors"])]).await;
+    let h = start_with("similar-embed", vec![engine("vectors", 1000, 1, 600)], vec![role("embed-gemma2", &["vectors"])]).await;
     let path = format!("{}/api/v1/media/similar", h.base);
     let body = json!({"query": "portrait", "items": [{"id": "same", "text": "portrait"}, {"id": "near", "text": "portrait art"}, {"id": "far", "text": "zzz"}]});
     assert_eq!(h.client.post(&path).json(&body).send().await.unwrap().status(), 401);
@@ -92,7 +92,7 @@ async fn media_similar_ranks_with_the_embed_role_and_validates_requests() {
 async fn media_similar_reports_unreachable_embeddings_without_an_error() {
     let mut broken = engine("unreachable", 1000, 1, 600);
     broken.command = "./missing-embedding-engine".into();
-    let h = start_with("similar-unreachable", vec![broken], vec![role("embed", &["unreachable"])]).await;
+    let h = start_with("similar-unreachable", vec![broken], vec![role("embed-gemma2", &["unreachable"])]).await;
     let response = h.client.post(format!("{}/api/v1/media/similar", h.base)).bearer_auth(&h.infer).json(&json!({"query": "portrait", "items": [{"id": "a", "text": "portrait"}]})).send().await.unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(response.json::<Value>().await.unwrap(), json!({"available": false, "scores": {}}));

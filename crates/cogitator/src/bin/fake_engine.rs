@@ -131,16 +131,25 @@ async fn transcribe(State(Fake { name, .. }): State<Fake>, body: axum::body::Byt
     Json(json!({"served_by": name, "text": "hello from audio", "bytes": body.len()}))
 }
 
-async fn embeddings(State(Fake { name, .. }): State<Fake>, Json(body): Json<Value>) -> Json<Value> {
+/// The two prefixes EmbeddingGemma 2 is trained with. The stand-in strips them before counting, the way the real model reads them as instructions, and refuses the role when an input arrives without one.
+const GEMMA_PREFIXES: [&str; 2] = ["task: search result | query: ", "title: none | text: "];
+
+async fn embeddings(State(Fake { name, .. }): State<Fake>, Json(body): Json<Value>) -> Response {
     let inputs = body["input"].as_array().cloned().unwrap_or_else(|| vec![body["input"].clone()]);
-    let data: Vec<_> = inputs.iter().enumerate().map(|(index, input)| {
+    let wants_prefix = body["model"] == "embed-gemma2";
+    let texts: Vec<String> = inputs.iter().map(|input| input.as_str().unwrap_or_default().to_string()).collect();
+    if wants_prefix && texts.iter().any(|text| !GEMMA_PREFIXES.iter().any(|prefix| text.starts_with(prefix))) {
+        return (axum::http::StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "embed-gemma2 input needs a query or document prefix"}}))).into_response();
+    }
+    let data: Vec<_> = texts.iter().enumerate().map(|(index, input)| {
         let mut vector = [0_u32; 26];
-        for byte in input.as_str().unwrap_or_default().to_ascii_lowercase().bytes().filter(u8::is_ascii_lowercase) {
+        let bare = GEMMA_PREFIXES.iter().find_map(|prefix| input.strip_prefix(prefix)).unwrap_or(input);
+        for byte in bare.to_ascii_lowercase().bytes().filter(u8::is_ascii_lowercase) {
             vector[(byte - b'a') as usize] += 1;
         }
         json!({"index": index, "embedding": vector})
     }).collect();
-    Json(json!({"model": body.get("model"), "served_by": name, "data": data}))
+    Json(json!({"model": body.get("model"), "served_by": name, "data": data})).into_response()
 }
 
 /// One job in the pretend ComfyUI. A prompt containing "slow" takes three seconds (long enough to cancel), one containing

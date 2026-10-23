@@ -1447,6 +1447,44 @@ async fn a_running_game_closes_the_gate_to_everyone_and_unloads_the_idle_gated_e
 }
 
 #[tokio::test]
+async fn the_governor_tells_a_batch_worker_to_go_on_wait_or_stop_as_the_machine_changes() {
+    let (h, dial) = gated_node("gate-governor").await;
+    let ask = |query: &'static str| {
+        let h = &h;
+        async move {
+            let resp = h.client.get(format!("{}/v1/cogitator/governor?{query}", h.base)).bearer_auth(&h.infer).send().await.unwrap();
+            (resp.status().as_u16(), resp.json::<Value>().await.unwrap())
+        }
+    };
+    let (status, quiet) = ask("class=embed").await;
+    assert_eq!((status, quiet["answer"].as_str(), quiet["class"].as_str()), (200, Some("proceed"), Some("embed")));
+
+    dial.lock().unwrap().idle_secs = 100;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (_, present) = ask("class=vector-index").await;
+    assert_eq!(present["answer"], "defer");
+    assert_eq!(present["retry_after_secs"], 200);
+    assert_eq!(ask("class=embed&interactive=true").await.1["answer"], "proceed", "a person waiting on a search is never held for their own presence");
+
+    dial.lock().unwrap().games = vec!["Game.exe".into()];
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (_, game) = ask("class=derive&interactive=true").await;
+    assert_eq!(game["answer"], "stop");
+    assert!(game["reasons"][0].as_str().unwrap().contains("Game.exe"));
+
+    assert_eq!(ask("class=thumbnail").await.0, 400);
+    let denied = h.client.get(format!("{}/v1/cogitator/governor?class=embed", h.base)).send().await.unwrap();
+    assert_eq!(denied.status(), 401);
+}
+
+#[tokio::test]
+async fn a_node_with_no_gate_always_says_proceed() {
+    let h = start("governor-ungated", vec![engine("only", 500, 1, 600)]).await;
+    let doc: Value = h.client.get(format!("{}/v1/cogitator/governor?class=embed", h.base)).bearer_auth(&h.infer).send().await.unwrap().json().await.unwrap();
+    assert_eq!(doc["answer"], "proceed");
+}
+
+#[tokio::test]
 async fn a_machine_with_a_game_running_leaves_the_peer_roster_and_returns_when_the_game_exits() {
     let (h, dial) = gated_node("gate-roster").await;
     let models = |via: bool| {

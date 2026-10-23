@@ -125,6 +125,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/cogitator/ensure", post(ensure))
         .route("/v1/cogitator/catalog", get(catalog))
         .route("/v1/cogitator/capabilities", get(capabilities))
+        .route("/v1/cogitator/governor", get(governor))
         .route("/v1/cogitator/installs", get(list_installs).post(request_install))
         .route("/v1/cogitator/app/{id}/{*path}", any(app_proxy))
         .route("/api/v1/media/jobs", get(media_list).post(media_submit))
@@ -479,6 +480,19 @@ async fn capabilities(State(state): State<AppState>) -> Json<serde_json::Value> 
         .collect();
     let catalog = cogitator_core::catalog::Catalog::for_data(state.manager.data_dir());
     Json(crate::capabilities::build(state.fleet.name(), &served, &state.manager.role_names(), &catalog))
+}
+
+/// The resource governor answer for a batch worker between units of accelerated work (`class` is embed, derive or
+/// vector-index; `interactive=true` marks work a person is waiting on).
+async fn governor(State(state): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let Some(class) = q.get("class").and_then(|c| crate::governor::WorkClass::parse(c)) else {
+        return error(StatusCode::BAD_REQUEST, "bad_class", "class must be embed, derive or vector-index");
+    };
+    let interactive = q.get("interactive").is_some_and(|v| v == "true" || v == "1");
+    match state.manager.gate() {
+        Some(gate) => Json(serde_json::to_value(crate::governor::judge(gate, class, interactive)).unwrap_or_else(|_| json!({}))).into_response(),
+        None => Json(crate::governor::ungated(class)).into_response(),
+    }
 }
 
 async fn catalog(State(state): State<AppState>) -> Json<serde_json::Value> {

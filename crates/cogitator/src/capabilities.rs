@@ -3,7 +3,7 @@
 //! renders its controls from this document instead of hard-coding them per model, and it uses the same shape for hosted
 //! models, so a person sees one settings panel whatever answers.
 
-use cogitator_core::catalog::Catalog;
+use cogitator_core::catalog::{Catalog, CatalogModel};
 use serde_json::{Value, json};
 
 /// Version of the document's shape. A client that does not know the version shows only the model list.
@@ -157,6 +157,25 @@ pub fn media_tasks() -> Vec<Value> {
     })]
 }
 
+/// What identifies the vectors an embedding model makes, so a caller can tell two vector spaces apart: the exact weights
+/// (source, pinned revision and file hash), the vector length, and the text put before a query and before a document.
+/// Two vectors are comparable only when every part matches. A model with no catalog entry reports only its id.
+pub fn embedding_fingerprint(id: &str, entry: Option<&CatalogModel>) -> Value {
+    let Some(c) = entry else {
+        return json!({"model": id, "revision": null, "sha256": null, "dimension": null, "query_prefix": "", "document_prefix": ""});
+    };
+    let weights = c.files.iter().find(|f| f.role == "model");
+    json!({
+        "model": c.id,
+        "source": c.source,
+        "revision": c.revision,
+        "sha256": weights.map(|f| f.sha256.as_str()),
+        "dimension": c.dimension,
+        "query_prefix": c.query_prefix,
+        "document_prefix": c.document_prefix,
+    })
+}
+
 /// Builds the whole document.
 pub fn build(node: &str, served: &[Served], roles: &[(String, Vec<String>)], catalog: &Catalog) -> Value {
     let models: Vec<Value> = served
@@ -175,7 +194,7 @@ pub fn build(node: &str, served: &[Served], roles: &[(String, Vec<String>)], cat
                 "speech" => speech_settings(),
                 _ => text_settings(context),
             };
-            json!({
+            let mut doc = json!({
                 "id": m.id,
                 "title": entry.map(|c| c.title.as_str()).unwrap_or(m.id.as_str()),
                 "kind": kind,
@@ -186,7 +205,11 @@ pub fn build(node: &str, served: &[Served], roles: &[(String, Vec<String>)], cat
                 "modalities": modalities(kind),
                 "endpoint": endpoint(kind),
                 "settings": settings,
-            })
+            });
+            if kind == "embedding" {
+                doc["fingerprint"] = embedding_fingerprint(&m.id, entry);
+            }
+            doc
         })
         .collect();
     json!({
@@ -220,7 +243,7 @@ mod tests {
     #[test]
     fn a_text_entry_with_a_projector_file_counts_as_vision() {
         use cogitator_core::catalog::{CatalogFile, CatalogModel};
-        let entry = CatalogModel { id: "g".into(), title: "G".into(), kind: "text".into(), source: "hf:o/r".into(), revision: "r".into(), license: "mit".into(), base: "b".into(), provenance: "p".into(), memory_mb: 1, origin: None, files: vec![CatalogFile { path: "p.gguf".into(), sha256: "x".into(), size: 1, role: "mmproj".into() }] };
+        let entry = CatalogModel { id: "g".into(), title: "G".into(), kind: "text".into(), source: "hf:o/r".into(), revision: "r".into(), license: "mit".into(), base: "b".into(), provenance: "p".into(), memory_mb: 1, origin: None, dimension: None, query_prefix: String::new(), document_prefix: String::new(), files: vec![CatalogFile { path: "p.gguf".into(), sha256: "x".into(), size: 1, role: "mmproj".into() }] };
         let served = vec![Served { id: "g".into(), state: "idle".into(), memory_mb: 1, command: "llama-server".into(), args: Vec::new() }];
         let doc = build("n", &served, &[], &Catalog { models: vec![entry] });
         assert_eq!(doc["models"][0]["kind"], "vision");
@@ -265,5 +288,42 @@ mod tests {
         assert_eq!(doc["roles"][0]["chain"], json!(["chat"]));
         assert_eq!(doc["media"][0]["task"], "create");
         assert!(doc["media"][0]["prompting"].as_str().unwrap().contains("negative prompt"));
+    }
+
+    #[test]
+    fn an_embedding_model_reports_what_identifies_its_vectors() {
+        use cogitator_core::catalog::CatalogFile;
+        let entry = CatalogModel {
+            id: "nomic".into(),
+            title: "Nomic".into(),
+            kind: "embedding".into(),
+            source: "hf:o/r".into(),
+            revision: "abc".into(),
+            license: "mit".into(),
+            base: "b".into(),
+            provenance: "p".into(),
+            memory_mb: 0,
+            origin: None,
+            dimension: Some(768),
+            query_prefix: "search_query: ".into(),
+            document_prefix: "search_document: ".into(),
+            files: vec![
+                CatalogFile { path: "p.gguf".into(), sha256: "deadbeef".into(), size: 1, role: "model".into() },
+                CatalogFile { path: "m.gguf".into(), sha256: "other".into(), size: 1, role: "mmproj".into() },
+            ],
+        };
+        let catalog = Catalog { models: vec![entry] };
+        let served = vec![
+            Served { id: "nomic".into(), state: "idle".into(), memory_mb: 300, command: "llama-server".into(), args: args(&["--embeddings"]) },
+            Served { id: "mystery".into(), state: "idle".into(), memory_mb: 300, command: "llama-server".into(), args: args(&["--embeddings"]) },
+            Served { id: "chat".into(), state: "idle".into(), memory_mb: 6000, command: "llama-server".into(), args: args(&["-c", "4096"]) },
+        ];
+        let doc = build("bazzite", &served, &[], &catalog);
+        let f = &doc["models"][0]["fingerprint"];
+        assert_eq!((f["model"].as_str(), f["revision"].as_str(), f["sha256"].as_str(), f["dimension"].as_u64()), (Some("nomic"), Some("abc"), Some("deadbeef"), Some(768)));
+        assert_eq!((f["query_prefix"].as_str(), f["document_prefix"].as_str()), (Some("search_query: "), Some("search_document: ")));
+        let unknown = &doc["models"][1]["fingerprint"];
+        assert_eq!((unknown["model"].as_str(), unknown["sha256"].is_null(), unknown["dimension"].is_null()), (Some("mystery"), true, true));
+        assert!(doc["models"][2].get("fingerprint").is_none());
     }
 }

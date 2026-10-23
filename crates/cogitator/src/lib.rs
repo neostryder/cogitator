@@ -12,6 +12,7 @@ pub mod fetch;
 pub mod fit;
 pub mod fleet;
 pub mod gate;
+pub mod governor;
 pub mod gateway;
 pub mod gguf;
 pub mod icon;

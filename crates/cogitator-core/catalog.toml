@@ -67,6 +67,9 @@ source = "hf:nomic-ai/nomic-embed-text-v1.5-GGUF"
 revision = "0188c9bf409793f810680a5a431e7b899c46104c"
 license = "apache-2.0"
 base = "nomic-ai/nomic-embed-text-v1.5"
+dimension = 768
+query_prefix = "search_query: "
+document_prefix = "search_document: "
 provenance = "Published by Nomic AI, the model's authors."
 memory_mb = 0
 [[model.file]]
@@ -83,6 +86,9 @@ source = "hf:unsloth/embeddinggemma-2-GGUF"
 revision = "031f0d4b35536f69ab3509d4893c923264fcf253"
 license = "apache-2.0"
 base = "google/embeddinggemma-2"
+dimension = 768
+query_prefix = "task: search result | query: "
+document_prefix = "title: none | text: "
 provenance = "Unsloth's GGUF conversion of Google DeepMind's EmbeddingGemma 2; needs llama.cpp b11642 or newer (architecture gemma-embedding2)."
 memory_mb = 0
 [[model.file]]

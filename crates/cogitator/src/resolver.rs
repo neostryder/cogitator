@@ -826,6 +826,9 @@ pub async fn pin(endpoint: &str, req: PinRequest, data_dir: &Path) -> Result<Cat
         provenance,
         memory_mb: req.memory_mb.unwrap_or_else(|| estimate_mb(&req.kind, weights, projector)).min(1_000_000),
         origin: Some(format!("https://huggingface.co/{repo}")),
+        dimension: None,
+        query_prefix: String::new(),
+        document_prefix: String::new(),
         files,
     };
     Catalog::add_local(data_dir, entry.clone())?;

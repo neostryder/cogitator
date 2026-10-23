@@ -221,6 +221,9 @@ fn entry_for(data: &[u8], declared: &str) -> cogitator_core::catalog::CatalogMod
         provenance: "test".into(),
         memory_mb: 100,
         origin: None,
+        dimension: None,
+        query_prefix: String::new(),
+        document_prefix: String::new(),
         files: vec![CatalogFile { path: "m/model.gguf".into(), sha256: declared.into(), size: data.len() as u64, role: "model".into() }],
     }
 }

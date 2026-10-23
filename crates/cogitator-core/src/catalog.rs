@@ -28,6 +28,14 @@ pub struct CatalogModel {
     /// Where an owner-added entry came from (the page it was resolved from); absent for the shipped catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// For an embedding model: the length of the vector it returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension: Option<u32>,
+    /// For an embedding model: the text put before a search query and before a stored document, empty when it wants none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub query_prefix: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub document_prefix: String,
     #[serde(default, rename = "file")]
     pub files: Vec<CatalogFile>,
 }

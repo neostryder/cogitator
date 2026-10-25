@@ -45,16 +45,30 @@ pub struct Access {
     team: String,
     aud: String,
     emails: HashSet<String>,
+    /// Allow-list entries with a `*` in the part before the `@` (`aaron*@example.com`), as (local pattern, domain).
+    patterns: Vec<(String, String)>,
     http: reqwest::Client,
     cache: Mutex<Cache>,
 }
 
 impl Access {
     pub fn new(cfg: &AccessConfig) -> Self {
+        let mut emails = HashSet::new();
+        let mut patterns = Vec::new();
+        for entry in cfg.manage_emails.iter().map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()) {
+            match entry.split_once('@') {
+                Some((local, domain)) if local.contains('*') && !domain.contains('*') && !domain.is_empty() => patterns.push((local.to_string(), domain.to_string())),
+                _ if entry.contains('*') => tracing::warn!(entry = %entry, "ignoring an allow-list entry: a wildcard may only stand before the @ and the domain must be spelled out"),
+                _ => {
+                    emails.insert(entry);
+                }
+            }
+        }
         Access {
             team: cfg.team_domain.trim().trim_start_matches("https://").trim_end_matches('/').to_string(),
             aud: cfg.aud.trim().to_string(),
-            emails: cfg.manage_emails.iter().map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).collect(),
+            emails,
+            patterns,
             http: reqwest::Client::builder().timeout(FETCH_TIMEOUT).build().expect("http client"),
             cache: Mutex::new(Cache { set: None, fetched: None }),
         }
@@ -82,7 +96,7 @@ impl Access {
         let claims = decode::<Claims>(token, &key, &rules).map_err(|_| Refusal::Invalid)?.claims;
         let email = claims.email.map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty());
         match email {
-            Some(e) if self.emails.contains(&e) => Ok(e),
+            Some(e) if self.allows(&e) => Ok(e),
             other => Err(Refusal::NotAllowed(other)),
         }
     }
@@ -113,8 +127,50 @@ impl Access {
         serde_json::from_str::<JwkSet>(&body).ok()
     }
 
-    /// Whether this email may manage the machine; the cabinet uses it to say who is signed in.
-    pub fn may_manage(&self, email: &str) -> bool {
-        self.emails.contains(&email.to_ascii_lowercase())
+    /// Whether this email may manage the machine, by exact entry or by a wildcard entry.
+    pub fn allows(&self, email: &str) -> bool {
+        let email = email.to_ascii_lowercase();
+        if self.emails.contains(&email) {
+            return true;
+        }
+        let Some((local, domain)) = email.split_once('@') else { return false };
+        self.patterns.iter().any(|(pattern, d)| d == domain && glob(pattern, local))
+    }
+}
+
+/// Matches `text` against a pattern where `*` stands for any run of characters, including none.
+fn glob(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    if !text.starts_with(first) || text.len() < first.len() + last.len() || !text.ends_with(last) {
+        return false;
+    }
+    let mut rest = &text[first.len()..text.len() - last.len()];
+    for part in &parts[1..parts.len() - 1] {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glob;
+
+    #[test]
+    fn wildcards_match_any_run_including_none() {
+        assert!(glob("aaron*", "aaron"));
+        assert!(glob("aaron*", "aaron-github"));
+        assert!(glob("a*n*b", "aaron-b"));
+        assert!(!glob("aaron*", "xaaron"));
+        assert!(!glob("a*n*b", "ab"));
+        assert!(!glob("aaron*b", "aaron"));
+        assert!(glob("exact", "exact"));
+        assert!(!glob("exact", "exactly"));
     }
 }

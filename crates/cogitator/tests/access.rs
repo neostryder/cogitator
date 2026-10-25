@@ -134,7 +134,8 @@ struct Gateway {
 }
 
 async fn gateway(access: Option<AccessConfig>) -> Gateway {
-    let dir = std::env::temp_dir().join(format!("cog-access-{}-{}", access.is_some(), std::process::id()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!("cog-access-{}-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = Config {
@@ -218,4 +219,17 @@ async fn a_gateway_with_no_access_config_ignores_the_header_entirely() {
     assert_eq!(g.get("/api/v1/ledger", Some(&good(&Claims::default()))).await.status(), 401);
     let me = g.get("/api/v1/whoami", Some(&good(&Claims::default()))).await.json::<Value>().await.unwrap();
     assert_eq!(me, json!({"access": false, "signed_in": false, "manage": false}));
+}
+
+#[tokio::test]
+async fn wildcard_entries_match_before_the_at_sign_only() {
+    let cfg = AccessConfig { team_domain: TEAM.into(), aud: AUD.into(), manage_emails: vec!["aaron*@example.com".into(), "*@*".into(), "anyone@*.com".into()] };
+    let access = Access::with_keys(&cfg, serde_json::from_str::<JwkSet>(&keys().jwks).unwrap());
+    let token = |email: &'static str| good(&Claims { email: Some(email), ..Claims::default() });
+    assert_eq!(access.verify(&token("aaron@example.com")).await, Ok("aaron@example.com".to_string()));
+    assert_eq!(access.verify(&token("Aaron-GitHub@Example.com")).await, Ok("aaron-github@example.com".to_string()));
+    assert_eq!(access.verify(&token("aaron@other.com")).await, Err(Refusal::NotAllowed(Some("aaron@other.com".into()))));
+    assert_eq!(access.verify(&token("nate@example.com")).await, Err(Refusal::NotAllowed(Some("nate@example.com".into()))));
+    assert_eq!(access.verify(&token("anyone@evil.com")).await, Err(Refusal::NotAllowed(Some("anyone@evil.com".into()))));
+    assert_eq!(access.verify(&token("nate@other.com")).await, Err(Refusal::NotAllowed(Some("nate@other.com".into()))));
 }

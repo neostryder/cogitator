@@ -34,6 +34,21 @@ pub struct Config {
     /// Image and video models run by stable-diffusion.cpp's `sd-server`, one supervised engine per model. Unset, there are none.
     #[serde(default)]
     pub sd: Option<SdConfig>,
+    /// Sign-in through Cloudflare Access: a request that carries a valid Access token for one of these emails is a manager
+    /// without a key. Unset, only keys open the gateway.
+    #[serde(default)]
+    pub access: Option<AccessConfig>,
+}
+
+/// Cloudflare Access sign-in for people. Machines keep using keys.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AccessConfig {
+    /// The Zero Trust team domain, such as `rpgm.cloudflareaccess.com`.
+    pub team_domain: String,
+    /// The Access application's audience tag; a token minted for any other application is refused.
+    pub aud: String,
+    /// Emails that may manage this machine. An Access sign-in by anyone else gets no rights here.
+    pub manage_emails: Vec<String>,
 }
 
 /// The ComfyUI engine behind media generation. Cogitator starts it on demand on 127.0.0.1, keeps it for `idle_ttl_secs`

@@ -138,6 +138,7 @@ pub fn build_config(opts: &InitOptions) -> Result<Config, String> {
         gate: opts.gated.then(|| GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: opts.games.clone(), notify: false }),
         media: None,
         sd: None,
+        access: None,
     };
     cfg.validate().map_err(|e| e.to_string())?;
     Ok(cfg)

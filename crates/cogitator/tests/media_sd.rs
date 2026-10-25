@@ -117,6 +117,7 @@ async fn start(tag: &str, with_comfy: bool, models: &[(&str, SdKind)]) -> Harnes
         gate: None,
         media,
         sd: (!models.is_empty()).then_some(sd),
+        access: None,
     };
     cfg.validate().unwrap();
     let keys_path = dir.join("keys.json");

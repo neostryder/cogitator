@@ -8,3 +8,10 @@ edition = "2024"
 rust-version = "1.98"
 license = "UNLICENSED"
 publish = false
+
+# RSA key generation in the Access sign-in tests is far too slow unoptimized.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3

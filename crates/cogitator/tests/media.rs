@@ -100,6 +100,7 @@ async fn start_with(tag: &str, with_media: bool, keep_results_secs: u64) -> Harn
         gate: None,
         media: with_media.then(|| media_config(vec![dir.join("models")], keep_results_secs)),
         sd: None,
+        access: None,
     };
     cfg.validate().unwrap();
     let keys_path = dir.join("keys.json");
@@ -506,6 +507,7 @@ async fn restart_over(old: &Harness) -> Harness {
         gate: None,
         media: Some(media_config(vec![old.dir.join("models")], 7 * 24 * 3600)),
         sd: None,
+        access: None,
     };
     let manager = Manager::new(&cfg);
     let state = gateway::app_state(manager.clone(), old.dir.join("keys.json")).unwrap();
@@ -534,6 +536,7 @@ async fn the_engine_idles_out_after_its_ttl_like_any_other() {
         gate: None,
         media: Some(media_config(Vec::new(), 3600)),
         sd: None,
+        access: None,
     };
     let keys_path = dir.join("keys.json");
     let mut store = KeyStore::open(&keys_path).unwrap();
@@ -623,6 +626,7 @@ async fn mode_node(tag: &str, gate: Option<Arc<Gate>>) -> Harness {
         gate: None,
         media: Some(media),
         sd: None,
+        access: None,
     };
     cfg.add_media_engine();
     cfg.validate().unwrap();

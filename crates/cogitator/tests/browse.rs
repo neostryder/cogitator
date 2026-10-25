@@ -122,6 +122,7 @@ async fn start(tag: &str) -> Harness {
         gate: None,
         media: None,
         sd: None,
+        access: None,
     };
     cfg.validate().unwrap();
     let keys_path = dir.join("keys.json");

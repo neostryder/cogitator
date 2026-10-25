@@ -148,6 +148,7 @@ async fn start_node_gated(
         gate: None,
         media: None,
         sd: None,
+        access: None,
     };
     cfg.validate().unwrap();
     let keys_path = dir.join("keys.json");

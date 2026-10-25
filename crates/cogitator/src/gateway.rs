@@ -43,6 +43,7 @@ pub struct AppState {
     pub(crate) sources: Option<Arc<crate::sources::SourceClient>>,
     pub profiles: Arc<crate::profiles::ProfileService>,
     samples: crate::samples::SampleService,
+    access: Option<Arc<crate::access::Access>>,
 }
 
 impl AppState {
@@ -67,6 +68,12 @@ impl AppState {
     /// Replaces the install queue, for a host that downloads from somewhere other than Hugging Face.
     pub fn with_installs(mut self, installs: InstallQueue) -> Self {
         self.installs = installs;
+        self
+    }
+
+    /// Lets people the Cloudflare Access gate has already identified in without a key.
+    pub fn with_access(mut self, access: Arc<crate::access::Access>) -> Self {
+        self.access = Some(access);
         self
     }
 }
@@ -113,7 +120,7 @@ pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, 
     let samples = crate::samples::SampleService::open(&manager, media.clone());
     let installs = InstallQueue::open(manager.data_dir().to_path_buf(), installer::hf_endpoint())
         .with_registrar(Arc::new(move || registrar.register_installed()));
-    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default(), media, sources, profiles, samples })
+    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default(), media, sources, profiles, samples, access: None })
 }
 
 pub fn router(state: AppState) -> Router {
@@ -173,7 +180,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/{*path}", get(crate::ui::asset))
         .route("/favicon.ico", get(|h| crate::ui::asset(Some(axum::extract::Path("favicon.ico".into())), axum::extract::Query(Default::default()), h)))
         .layer(tower_http::compression::CompressionLayer::new());
-    Router::new().route("/health", get(health)).merge(ui).merge(infer).merge(manage).with_state(state)
+    Router::new().route("/health", get(health)).route("/api/v1/whoami", get(whoami)).merge(ui).merge(infer).merge(manage).with_state(state)
 }
 
 static MEDIA_EMBED_CACHE: std::sync::OnceLock<Mutex<HashMap<[u8; 32], Vec<f64>>>> = std::sync::OnceLock::new();
@@ -283,7 +290,15 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 async fn auth(State(state): State<AppState>, mut req: Request, next: Next, needed: Scope) -> Response {
     let Some(secret) = bearer(req.headers()) else {
-        return error(StatusCode::UNAUTHORIZED, "missing_key", "missing bearer key");
+        return match access_identity(&state, req.headers()).await {
+            Some(Ok(email)) => {
+                req.extensions_mut().insert(Class::Interactive);
+                req.extensions_mut().insert(Caller(email));
+                next.run(req).await
+            }
+            Some(Err(refusal)) => access_refusal(refusal),
+            None => error(StatusCode::UNAUTHORIZED, "missing_key", "missing bearer key"),
+        };
     };
     let verdict = state.keys.lock().unwrap().check(secret, needed);
     match verdict {
@@ -300,6 +315,34 @@ async fn auth(State(state): State<AppState>, mut req: Request, next: Next, neede
         Err(StatusCode::FORBIDDEN) => error(StatusCode::FORBIDDEN, "insufficient_scope", "key lacks the required scope"),
         Err(_) => error(StatusCode::UNAUTHORIZED, "invalid_key", "invalid key"),
     }
+}
+
+/// The signed-in person, when the Access gate is configured and the request carries its token. `None` means the
+/// request did not try to sign in that way (no Access config, or no token), so the caller falls back to the key rules.
+async fn access_identity(state: &AppState, headers: &HeaderMap) -> Option<Result<String, crate::access::Refusal>> {
+    let access = state.access.as_ref()?;
+    let token = headers.get(crate::access::TOKEN_HEADER)?.to_str().ok()?;
+    Some(access.verify(token).await)
+}
+
+fn access_refusal(refusal: crate::access::Refusal) -> Response {
+    use crate::access::Refusal;
+    match refusal {
+        Refusal::Invalid => error(StatusCode::UNAUTHORIZED, "invalid_access_token", "the sign-in token could not be verified"),
+        Refusal::NotAllowed(_) => error(StatusCode::FORBIDDEN, "not_allowed", "this account may not manage this machine"),
+        Refusal::KeysUnavailable => error(StatusCode::SERVICE_UNAVAILABLE, "access_keys_unavailable", "Cloudflare's signing keys could not be fetched"),
+    }
+}
+
+/// Tells the cabinet who is signed in so it can skip the key box. No auth: it only describes the caller.
+async fn whoami(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let access = state.access.is_some();
+    let body = match access_identity(&state, &headers).await {
+        Some(Ok(email)) => json!({ "access": access, "signed_in": true, "email": email, "manage": true }),
+        Some(Err(crate::access::Refusal::NotAllowed(email))) => json!({ "access": access, "signed_in": true, "email": email, "manage": false }),
+        _ => json!({ "access": access, "signed_in": false, "manage": false }),
+    };
+    Json(body).into_response()
 }
 
 /// The name of the key that made the request.

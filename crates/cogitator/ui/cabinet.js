@@ -67,10 +67,22 @@ export function short(hash) {
 // ---- the key ----
 const KEY = 'cab.key';
 let key = null;
+// Set when Cloudflare Access has already signed this visitor in: the gateway then needs no key from the browser.
+let access = null;
 try { key = sessionStorage.getItem(KEY) || localStorage.getItem(KEY); } catch (e) { /* storage blocked: the gate asks each visit */ }
 
 export class ApiError extends Error {
   constructor(message, status, code) { super(message); this.status = status; this.code = code; }
+}
+
+/** The request header that proves who is asking: nothing when Access vouches for the visitor, else the key. */
+function auth() {
+  return access ? {} : { authorization: 'Bearer ' + key };
+}
+
+/** Whether a person is signed in by key or by Cloudflare Access. */
+function signedIn() {
+  return Boolean(access || key);
 }
 
 export function setKey(value, remember) {
@@ -84,7 +96,7 @@ export function setKey(value, remember) {
 export async function api(path, opts = {}) {
   const r = await fetch(path, {
     method: opts.method || 'GET',
-    headers: { authorization: 'Bearer ' + key, ...(opts.body ? { 'content-type': 'application/json' } : {}) },
+    headers: { ...auth(), ...(opts.body ? { 'content-type': 'application/json' } : {}) },
     body: opts.body ? JSON.stringify(opts.body) : undefined,
     signal: opts.signal,
   });
@@ -101,7 +113,7 @@ export async function api(path, opts = {}) {
 
 // A picture the gateway serves behind the key, as an object URL an <img> can show (an <img> cannot send the key itself).
 export async function apiBlob(path) {
-  const r = await fetch(path, { headers: { authorization: 'Bearer ' + key } });
+  const r = await fetch(path, { headers: auth() });
   if (!r.ok) throw new ApiError(r.statusText, r.status);
   return URL.createObjectURL(await r.blob());
 }
@@ -171,7 +183,7 @@ export async function refresh() {
 }
 
 async function hold(signal) {
-  const r = await fetch('/api/v1/stream', { headers: { authorization: 'Bearer ' + key }, signal });
+  const r = await fetch('/api/v1/stream', { headers: auth(), signal });
   if (r.status === 401 || r.status === 403) {
     signOut(r.status === 403 ? 'That key can read but not manage. Use a manage key.' : 'That key was refused.');
     return false;
@@ -228,7 +240,7 @@ function stopPolling() {
 }
 // A tab nobody is looking at gives up its connection after a minute and takes it back when it is shown again.
 document.addEventListener('visibilitychange', () => {
-  if (!key) return;
+  if (!signedIn()) return;
   clearTimeout(hiddenTimer);
   if (document.hidden) hiddenTimer = setTimeout(() => { stream?.abort(); stream = null; store.live = false; }, 60000);
   else if (!stream) startPolling();
@@ -236,6 +248,7 @@ document.addEventListener('visibilitychange', () => {
 
 let appEl = null;
 export function signOut(message) {
+  access = null;
   setKey(null, false);
   stopPolling();
   store.hosts = null;
@@ -286,7 +299,17 @@ class CabApp extends HTMLElement {
     appEl = this;
     window.addEventListener('hashchange', () => this.route());
     onData(() => this.updateBar());
-    if (key) this.showApp(); else this.showGate();
+    this.open();
+  }
+
+  /** Asks the gateway who Cloudflare Access says is here; only a visitor it cannot vouch for sees the key box. */
+  async open() {
+    try {
+      const me = await (await fetch('/api/v1/whoami')).json();
+      if (me.signed_in && me.manage) access = { email: me.email };
+      else if (me.signed_in && !key) { this.showGate('Signed in as ' + me.email + ', which may not manage this machine. Enter a manage key instead.'); return; }
+    } catch (e) { /* no answer: fall back to the key box */ }
+    if (signedIn()) this.showApp(); else this.showGate();
   }
 
   showGate(message) {
@@ -331,7 +354,8 @@ class CabApp extends HTMLElement {
       h('a', { class: 'brand', href: '#/' }, icon(ICONS.logo), 'Cogitator'),
       this.tabs,
       h('div', { class: 'bar-end' }, this.status, this.need, this.fxBtn, this.themeBtn,
-        h('button', { type: 'button', onclick: () => signOut() }, 'Lock')),
+        access ? h('span', { class: 'chip quiet', title: 'Signed in through Cloudflare Access' }, access.email)
+          : h('button', { type: 'button', onclick: () => signOut() }, 'Lock')),
     );
     this.replaceChildren(h('div', { class: 'frame' }, bar, this.main));
     this.updateSwitches();

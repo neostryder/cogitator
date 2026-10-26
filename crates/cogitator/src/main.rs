@@ -326,6 +326,7 @@ async fn main() -> Result<()> {
             manager::spawn_idle_sweeper(manager.clone());
             manager::spawn_gate_watch(manager.clone());
             manager::spawn_resident_watchdog(manager.clone());
+            manager::spawn_warm_keeper(manager.clone());
             let fleet = std::sync::Arc::new(cogitator::fleet::Fleet::from_config(&cfg).map_err(anyhow::Error::msg)?);
             fleet.spawn_poller();
             let mut state = gateway::app_state(manager.clone(), keys_path)?.with_listen(&cfg.listen).with_fleet(fleet);

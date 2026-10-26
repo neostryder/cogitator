@@ -56,6 +56,7 @@ pub fn engine_for(
         env: Default::default(),
         env_files: Vec::new(),
         resident: false,
+        warm: false,
         serves: Vec::new(),
         upstream_model: None,
         passthrough: false,

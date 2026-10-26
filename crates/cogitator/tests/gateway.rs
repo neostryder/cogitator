@@ -37,6 +37,7 @@ fn engine(id: &str, mb: u64, priority: u8, idle: u64) -> EngineConfig {
         env: Default::default(),
         env_files: Vec::new(),
         resident: false,
+        warm: false,
         serves: Vec::new(),
         upstream_model: None,
         passthrough: false,
@@ -140,7 +141,7 @@ async fn start_node_gated(
         name: Some(name.into()),
         peers,
         data_dir: dir.clone(),
-        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000, preempt_drain_secs: 1 },
+        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000, preempt_drain_secs: 1, cap_percent: None },
         engines,
         roles,
         register,
@@ -161,6 +162,7 @@ async fn start_node_gated(
     let manager = Manager::with_gate(&cfg, gate);
     cogitator::manager::spawn_idle_sweeper(manager.clone());
     cogitator::manager::spawn_resident_watchdog(manager.clone());
+    cogitator::manager::spawn_warm_keeper(manager.clone());
     cogitator::manager::spawn_gate_watch(manager.clone());
     let installs = cogitator::installs::InstallQueue::open(dir.clone(), "http://127.0.0.1:9".into());
     let fleet = std::sync::Arc::new(cogitator::fleet::Fleet::from_config(&cfg).unwrap());
@@ -1596,4 +1598,40 @@ async fn when_nothing_else_can_serve_a_closed_gate_answers_503_with_the_reason()
     assert_eq!(resp.status(), 503);
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["error"]["code"], "gate_closed");
+}
+
+fn warm(id: &str, mb: u64) -> EngineConfig {
+    EngineConfig { warm: true, ..engine(id, mb, 0, 1) }
+}
+
+#[tokio::test]
+async fn a_warm_engine_stays_loaded_yields_to_a_hefty_newcomer_and_comes_back() {
+    let h = start("warm-evict", vec![warm("humanizer", 3000), engine("big", 6000, 5, 2)]).await;
+    assert!(wait_for_state(&h, "humanizer", "ready", 12).await, "the keeper loads it with no request");
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let l = h.ledger().await;
+    assert_eq!(Harness::state_of(&l, "humanizer"), "ready", "a warm engine does not idle out");
+    let m = l["models"].as_array().unwrap().iter().find(|m| m["id"] == "humanizer").unwrap().clone();
+    assert_eq!(m["warm"], true);
+    assert!(m.get("unloads_in_secs").is_none() || m["unloads_in_secs"].is_null() || m["unloads_in_secs"].as_u64().is_some());
+
+    // Priority 5 is far less important than the warm engine at 0, and it still has to give way.
+    assert_eq!(h.chat("big", json!({})).await.status(), 200);
+    assert_eq!(Harness::state_of(&h.ledger().await, "humanizer"), "installed", "the newcomer took the memory");
+    // The newcomer idles out, and the keeper loads the warm engine again by itself.
+    assert!(wait_for_state(&h, "humanizer", "ready", 20).await, "the warm engine returns once the memory is free");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_call_reloads_an_evicted_warm_engine_and_a_manual_unload_holds_the_keeper_off() {
+    let h = start("warm-hold", vec![warm("humanizer", 3000)]).await;
+    assert!(wait_for_state(&h, "humanizer", "ready", 12).await);
+    let r = h.client.post(format!("{}/api/v1/unload", h.base)).bearer_auth(&h.manage).json(&json!({"model": "humanizer"})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    tokio::time::sleep(std::time::Duration::from_millis(6500)).await;
+    assert_eq!(Harness::state_of(&h.ledger().await, "humanizer"), "installed", "the keeper leaves a hand-unloaded engine alone");
+    assert_eq!(h.chat("humanizer", json!({})).await.status(), 200, "any call spins it back up");
+    assert_eq!(Harness::state_of(&h.ledger().await, "humanizer"), "ready");
+    h.finish().await;
 }

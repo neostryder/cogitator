@@ -284,6 +284,7 @@ impl MediaConfig {
             env: [("PYTHONIOENCODING".to_string(), "utf-8".to_string())].into(),
             env_files: Vec::new(),
             resident: false,
+            warm: false,
             serves: Vec::new(),
             upstream_model: None,
             passthrough: false,
@@ -406,6 +407,7 @@ impl SdModel {
             env: Default::default(),
             env_files: Vec::new(),
             resident: false,
+            warm: false,
             serves: Vec::new(),
             upstream_model: None,
             passthrough: false,
@@ -552,6 +554,10 @@ pub struct LedgerConfig {
     /// `[ledger].preempt_drain_secs` gives automated requests time to finish before an interactive load cuts them. The default is 20 seconds; 0 cuts immediately. Victims reload only on demand.
     #[serde(default = "default_preempt_drain")]
     pub preempt_drain_secs: u64,
+    /// `[ledger].cap_percent` keeps loaded models under this share of `total_mb`, so a busy machine never sits at the edge.
+    /// The budget is the smaller of this cap and `total_mb - floor_mb`; unset, only the floor applies.
+    #[serde(default)]
+    pub cap_percent: Option<u8>,
 }
 
 fn default_preempt_drain() -> u64 {
@@ -560,13 +566,17 @@ fn default_preempt_drain() -> u64 {
 
 impl Default for LedgerConfig {
     fn default() -> Self {
-        Self { total_mb: 8192, floor_mb: 1024, preempt_drain_secs: default_preempt_drain() }
+        Self { total_mb: 8192, floor_mb: 1024, preempt_drain_secs: default_preempt_drain(), cap_percent: None }
     }
 }
 
 impl LedgerConfig {
     pub fn budget_mb(&self) -> u64 {
-        self.total_mb.saturating_sub(self.floor_mb)
+        let after_floor = self.total_mb.saturating_sub(self.floor_mb);
+        match self.cap_percent {
+            Some(pct) => after_floor.min(self.total_mb * u64::from(pct.min(100)) / 100),
+            None => after_floor,
+        }
     }
 }
 
@@ -602,6 +612,10 @@ pub struct EngineConfig {
     /// idled out or swept up by a manual yield, and is started again when it dies. It still counts on the ledger.
     #[serde(default)]
     pub resident: bool,
+    /// Kept loaded while the memory is not needed: an idle warm model never idles out, any newcomer that is not a
+    /// background caller may evict it whatever its priority, and Cogitator loads it again once the memory is free.
+    #[serde(default)]
+    pub warm: bool,
     /// Other model names this engine answers to. A trailing `*` matches a prefix, so `laya:*` routes every
     /// adapter name to one Laya server.
     #[serde(default)]
@@ -792,6 +806,18 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_cap_percent_lowers_the_budget_but_never_raises_it() {
+        let mut l = LedgerConfig { total_mb: 16_303, floor_mb: 1_536, ..Default::default() };
+        assert_eq!(l.budget_mb(), 14_767);
+        l.cap_percent = Some(90);
+        assert_eq!(l.budget_mb(), 14_672, "90 percent of 16303 is below the floor-based budget");
+        l.cap_percent = Some(99);
+        assert_eq!(l.budget_mb(), 14_767, "a cap above the floor changes nothing");
+        l.cap_percent = Some(200);
+        assert_eq!(l.budget_mb(), 14_767);
+    }
+
     use super::*;
 
     fn config(role_members: &str, with_template: bool) -> Config {

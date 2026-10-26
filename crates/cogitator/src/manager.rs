@@ -81,7 +81,13 @@ pub struct Manager {
     gate: Option<Arc<Gate>>,
     http: reqwest::Client,
     preempt_drain_secs: u64,
+    /// Warm engines the owner took down by hand, with when the keeper may bring each back; a manual yield means the
+    /// memory is wanted for something Cogitator does not know about yet.
+    warm_hold: Mutex<HashMap<String, Instant>>,
 }
+
+/// How long a manual unload or yield keeps the warm keeper from loading a warm engine again.
+const WARM_HOLD: Duration = Duration::from_secs(15 * 60);
 
 /// Counts one in-flight request on a chain member while it lives.
 pub struct LoadHold {
@@ -164,6 +170,8 @@ pub struct ModelState {
     pub idle_ttl_secs: u64,
     /// An always-on service: started with Cogitator, never idled out.
     pub resident: bool,
+    /// Kept loaded while nothing needs the memory, and loaded again when the memory comes back.
+    pub warm: bool,
     /// A guest on a shared device that counts for nothing on the ledger and steps aside by itself.
     pub elastic: bool,
     /// Why an elastic engine has stepped aside right now; absent when it has not.
@@ -216,6 +224,7 @@ impl Manager {
             yielded: Mutex::new(HashMap::new()),
             member_load: Mutex::new(HashMap::new()),
             gate,
+            warm_hold: Mutex::new(HashMap::new()),
             http: reqwest::Client::builder().no_proxy().build().expect("http client"),
             preempt_drain_secs: cfg.ledger.preempt_drain_secs,
         })
@@ -349,7 +358,7 @@ impl Manager {
             0
         } else {
             let ledger = self.ledger.lock().unwrap();
-            ledger.entries().iter().filter(|e| e.id != cfg.id && !e.resident && !e.draining && e.in_flight == 0 && e.priority >= cfg.priority).map(|e| e.mb).sum()
+            ledger.entries().iter().filter(|e| e.id != cfg.id && !e.resident && !e.draining && e.in_flight == 0 && (e.warm || e.priority >= cfg.priority)).map(|e| e.mb).sum()
         };
         gate.check_reclaiming(class, cfg.memory_mb, loaded, reclaimable).err()
     }
@@ -403,6 +412,31 @@ impl Manager {
         let mut ids: Vec<String> = self.engines.read().unwrap().values().filter(|e| e.cfg.resident).map(|e| e.cfg.id.clone()).collect();
         ids.sort();
         ids
+    }
+
+    /// The ids of the warm engines.
+    pub fn warm_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.engines.read().unwrap().values().filter(|e| e.cfg.warm && !e.cfg.resident).map(|e| e.cfg.id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    fn hold_warm(&self, id: &str) {
+        if self.engine(id).is_some_and(|e| e.cfg.warm) {
+            self.warm_hold.lock().unwrap().insert(id.to_string(), Instant::now() + WARM_HOLD);
+        }
+    }
+
+    fn warm_held(&self, id: &str) -> bool {
+        let mut hold = self.warm_hold.lock().unwrap();
+        match hold.get(id) {
+            Some(until) if Instant::now() < *until => true,
+            Some(_) => {
+                hold.remove(id);
+                false
+            }
+            None => false,
+        }
     }
 
     fn is_resident(&self, id: &str) -> bool {
@@ -580,6 +614,7 @@ impl Manager {
                         priority: cfg.priority,
                         idle_ttl_secs: cfg.idle_ttl_secs,
                         resident: cfg.resident,
+                        warm: cfg.warm,
                         elastic: cfg.elastic,
                         yielded: self.yield_reasons(id),
                         unloads_in_secs: (e.in_flight == 0 && !cfg.resident)
@@ -595,6 +630,7 @@ impl Manager {
                         priority: cfg.priority,
                         idle_ttl_secs: cfg.idle_ttl_secs,
                         resident: cfg.resident,
+                        warm: cfg.warm,
                         elastic: cfg.elastic,
                         yielded: self.yield_reasons(id),
                         unloads_in_secs: None,
@@ -662,6 +698,10 @@ impl Manager {
     /// Loads on demand; interactive callers may drain automated work to make room.
     pub async fn ensure_loaded(self: &Arc<Self>, id: &str, class: Class) -> Result<Lease, LoadError> {
         let engine = self.engine(id).ok_or(LoadError::NotFound)?;
+        if class != Class::Low {
+            // Someone is asking for this model, so the hold from a manual unload is over.
+            self.warm_hold.lock().unwrap().remove(id);
+        }
         if let Some(why) = self.gate_refusal(&engine.cfg, class, self.is_loaded(id)) {
             return Err(LoadError::GateClosed(why));
         }
@@ -728,6 +768,7 @@ impl Manager {
                 in_flight: 1,
                 interactive_in_flight: u32::from(class == Class::Interactive),
                 resident: engine.cfg.resident,
+                warm: engine.cfg.warm,
                 draining: false,
             });
         }
@@ -839,7 +880,7 @@ impl Manager {
                 .iter()
                 .filter(|e| {
                     let engine = self.engine(&e.id);
-                    if engine.as_ref().is_some_and(|en| en.cfg.resident) {
+                    if engine.as_ref().is_some_and(|en| en.cfg.resident || en.cfg.warm) {
                         return false;
                     }
                     let ttl = engine.map_or(0, |en| en.cfg.idle_ttl_secs) * 1000;
@@ -874,6 +915,7 @@ impl Manager {
             ledger.remove(id);
         }
         tracing::info!(model = %id, "unloaded by the owner");
+        self.hold_warm(id);
         self.kill(id).await;
         Unload::Done
     }
@@ -895,6 +937,7 @@ impl Manager {
             ids
         };
         for id in &ids {
+            self.hold_warm(id);
             self.kill(id).await;
         }
         ids
@@ -920,6 +963,45 @@ pub fn spawn_idle_sweeper(manager: Arc<Manager>) {
         loop {
             tick.tick().await;
             manager.sweep_idle().await;
+        }
+    });
+}
+
+/// Keeps the warm engines loaded: whenever one is not and nothing stops it, it loads as a background caller, which
+/// takes free memory but never evicts anything. A newcomer's eviction therefore sticks until the memory is free again,
+/// and the engine comes back without anyone asking.
+pub fn spawn_warm_keeper(manager: Arc<Manager>) {
+    tokio::spawn(async move {
+        let mut wait: HashMap<String, u64> = HashMap::new();
+        let mut next_try: HashMap<String, Instant> = HashMap::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            for id in manager.warm_ids() {
+                manager.reap_if_exited(&id).await;
+                if manager.is_loaded(&id) {
+                    wait.remove(&id);
+                    continue;
+                }
+                if manager.warm_held(&id) || next_try.get(&id).is_some_and(|t| Instant::now() < *t) {
+                    continue;
+                }
+                match manager.ensure_loaded(&id, Class::Low).await {
+                    Ok(lease) => {
+                        drop(lease);
+                        tracing::info!(model = %id, "warm engine is back");
+                        wait.remove(&id);
+                    }
+                    // Not enough free memory, or the gate is closed: not a fault, try again on the next tick.
+                    Err(LoadError::NoCapacity | LoadError::Deferred | LoadError::GateClosed(_) | LoadError::Preempted(_)) => {}
+                    Err(e) => {
+                        let secs = wait.entry(id.clone()).or_insert(5);
+                        tracing::warn!(model = %id, error = %e, retry_in_secs = *secs, "warm engine did not start");
+                        next_try.insert(id.clone(), Instant::now() + Duration::from_secs(*secs));
+                        *secs = (*secs * 2).min(300);
+                    }
+                }
+            }
         }
     });
 }

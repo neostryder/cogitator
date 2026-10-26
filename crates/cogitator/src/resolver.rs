@@ -953,7 +953,7 @@ Qwen3 is a family of models. See the [docs](https://example.com) and [more](http
     fn picks_the_best_fit_per_machine_and_explains() {
         let (v, mm) = variants_of(&tree(), "text");
         let hosts = vec![
-            HostBudget { name: "eru".into(), up: true, budget_mb: 7000, free_mb: 2400, loaded: Some(vec![cogitator_core::ledger::Entry { id: "chat".into(), mb: 4600, priority: 1, last_used: 0, in_flight: 0, interactive_in_flight: 0, resident: false, draining: false }]), ..Default::default() },
+            HostBudget { name: "eru".into(), up: true, budget_mb: 7000, free_mb: 2400, loaded: Some(vec![cogitator_core::ledger::Entry { id: "chat".into(), mb: 4600, priority: 1, last_used: 0, in_flight: 0, interactive_in_flight: 0, resident: false, warm: false, draining: false }]), ..Default::default() },
             HostBudget { name: "big".into(), up: true, budget_mb: 20000, free_mb: 20000, ..Default::default() },
             HostBudget { name: "tiny".into(), up: true, budget_mb: 1000, free_mb: 1000, ..Default::default() },
             HostBudget { name: "off".into(), up: false, budget_mb: 0, free_mb: 0, ..Default::default() },
@@ -975,8 +975,8 @@ Qwen3 is a family of models. See the [docs](https://example.com) and [more](http
         use cogitator_core::ledger::Entry;
         let variants = vec![Variant { path: "model.gguf".into(), quant: "Q4_K_M".into(), size: 3000, sha256: Some("hash".into()), quality: 78, shards: 1, est_mb: 5000 }];
         let mut host = HostBudget { name: "local".into(), up: true, budget_mb: 7000, free_mb: 1000, loaded: Some(vec![
-            Entry { id: "idle".into(), mb: 2000, priority: 1, last_used: 1, in_flight: 0, interactive_in_flight: 0, resident: false, draining: false },
-            Entry { id: "batch".into(), mb: 4000, priority: 0, last_used: 0, in_flight: 1, interactive_in_flight: 0, resident: false, draining: false },
+            Entry { id: "idle".into(), mb: 2000, priority: 1, last_used: 1, in_flight: 0, interactive_in_flight: 0, resident: false, warm: false, draining: false },
+            Entry { id: "batch".into(), mb: 4000, priority: 0, last_used: 0, in_flight: 1, interactive_in_flight: 0, resident: false, warm: false, draining: false },
         ]), class: Class::Interactive, ..Default::default() };
         let picks = pick_for_hosts(&variants, &[host.clone()], "text", false);
         let pick = picks[0].pick.as_ref().unwrap();

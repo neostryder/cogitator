@@ -143,7 +143,7 @@ async fn gateway(access: Option<AccessConfig>) -> Gateway {
         name: Some("test".into()),
         peers: Vec::new(),
         data_dir: dir.clone(),
-        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000, preempt_drain_secs: 1 },
+        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000, preempt_drain_secs: 1, cap_percent: None },
         engines: Vec::new(),
         roles: Vec::new(),
         register: Default::default(),

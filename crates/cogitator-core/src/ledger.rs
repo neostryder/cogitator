@@ -9,6 +9,9 @@ pub struct Entry {
     pub in_flight: u32,
     pub interactive_in_flight: u32,
     pub resident: bool,
+    /// Kept loaded while nothing needs the memory: idle warm models are victims for any newcomer that is not Low class,
+    /// whatever their priority, and the manager brings them back when the pressure passes.
+    pub warm: bool,
     pub draining: bool,
 }
 
@@ -74,9 +77,11 @@ impl Ledger {
         let mut candidates: Vec<&Entry> = self
             .entries
             .iter()
-            .filter(|e| !e.resident && !e.draining && if e.in_flight == 0 { e.priority >= priority } else { class == Class::Interactive && e.interactive_in_flight == 0 })
+            .filter(|e| !e.resident && !e.draining && if e.in_flight == 0 { e.warm || e.priority >= priority } else { class == Class::Interactive && e.interactive_in_flight == 0 })
             .collect();
-        candidates.sort_by(|a, b| (a.in_flight > 0).cmp(&(b.in_flight > 0)).then(b.priority.cmp(&a.priority)).then(a.last_used.cmp(&b.last_used)));
+        candidates.sort_by(|a, b| {
+            (a.in_flight > 0).cmp(&(b.in_flight > 0)).then(a.warm.cmp(&b.warm)).then(b.priority.cmp(&a.priority)).then(a.last_used.cmp(&b.last_used))
+        });
         let mut evict = Vec::new();
         for c in candidates {
             evict.push(c.id.clone());
@@ -103,7 +108,7 @@ mod tests {
     use super::*;
 
     fn e(id: &str, mb: u64, priority: u8, last_used: u64) -> Entry {
-        Entry { id: id.into(), mb, priority, last_used, in_flight: 0, interactive_in_flight: 0, resident: false, draining: false }
+        Entry { id: id.into(), mb, priority, last_used, in_flight: 0, interactive_in_flight: 0, resident: false, warm: false, draining: false }
     }
 
     #[test]
@@ -187,6 +192,41 @@ mod tests {
         for class in [crate::keys::Class::Interactive, crate::keys::Class::Normal, crate::keys::Class::Low] {
             assert_eq!(l.plan_for("new", 2000, 0, class), Admission::NoCapacity);
         }
+    }
+
+    #[test]
+    fn idle_warm_models_yield_to_any_newcomer_but_low() {
+        use crate::keys::Class;
+        let mut l = Ledger::new(6000);
+        let mut warm = e("humanizer", 3000, 0, 1);
+        warm.warm = true;
+        l.add(warm);
+        l.add(e("chat", 3000, 0, 2));
+        // priority 5 is far less important than the warm model, yet an idle warm model is a victim for it
+        assert_eq!(l.plan_for("game", 3000, 5, Class::Normal), Admission::Evict(vec!["humanizer".into()]));
+        assert_eq!(l.plan_for("game", 3000, 5, Class::Interactive), Admission::Evict(vec!["humanizer".into()]));
+        assert_eq!(l.plan_for("game", 3000, 5, Class::Low), Admission::NoCapacity);
+    }
+
+    #[test]
+    fn non_warm_victims_go_before_warm_ones() {
+        let mut l = Ledger::new(6000);
+        let mut warm = e("warm", 3000, 9, 0);
+        warm.warm = true;
+        l.add(warm);
+        l.add(e("plain", 3000, 1, 9));
+        assert_eq!(l.plan("x", 3000, 1), Admission::Evict(vec!["plain".into()]));
+        assert_eq!(l.plan("x", 6000, 1), Admission::Evict(vec!["plain".into(), "warm".into()]));
+    }
+
+    #[test]
+    fn busy_warm_models_are_not_victims_for_normal_work() {
+        let mut l = Ledger::new(3000);
+        let mut warm = e("warm", 3000, 9, 0);
+        warm.warm = true;
+        warm.in_flight = 1;
+        l.add(warm);
+        assert_eq!(l.plan("x", 2000, 1), Admission::NoCapacity);
     }
 
     #[test]

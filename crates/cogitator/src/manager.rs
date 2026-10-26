@@ -943,9 +943,11 @@ impl Manager {
             }
             ledger.remove(id);
         }
-        tracing::info!(model = %id, "unloaded by the owner");
         if hold {
+            tracing::info!(model = %id, "unloaded by the owner");
             self.hold_warm(id);
+        } else {
+            tracing::info!(model = %id, "unloaded by the load gate");
         }
         self.kill(id).await;
         Unload::Done

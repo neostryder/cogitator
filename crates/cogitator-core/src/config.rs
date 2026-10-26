@@ -558,6 +558,10 @@ pub struct LedgerConfig {
     /// The budget is the smaller of this cap and `total_mb - floor_mb`; unset, only the floor applies.
     #[serde(default)]
     pub cap_percent: Option<u8>,
+    /// `[ledger].warm` names the models kept loaded while nothing needs the memory, including ones registered after an
+    /// install, which have no `[[engines]]` entry to carry `warm = true`.
+    #[serde(default)]
+    pub warm: Vec<String>,
 }
 
 fn default_preempt_drain() -> u64 {
@@ -566,7 +570,7 @@ fn default_preempt_drain() -> u64 {
 
 impl Default for LedgerConfig {
     fn default() -> Self {
-        Self { total_mb: 8192, floor_mb: 1024, preempt_drain_secs: default_preempt_drain(), cap_percent: None }
+        Self { total_mb: 8192, floor_mb: 1024, preempt_drain_secs: default_preempt_drain(), cap_percent: None, warm: Vec::new() }
     }
 }
 
@@ -806,6 +810,20 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_ledger_section_reads_warm_names_and_a_cap() {
+        let l: LedgerConfig = toml::from_str("total_mb = 16303
+floor_mb = 1536
+cap_percent = 90
+warm = [\"humanizer\", \"gemma-4-12b\"]
+").unwrap();
+        assert_eq!(l.warm, vec!["humanizer".to_string(), "gemma-4-12b".to_string()]);
+        assert_eq!(l.cap_percent, Some(90));
+        assert!(toml::from_str::<LedgerConfig>("total_mb = 1
+floor_mb = 0
+").unwrap().warm.is_empty());
+    }
+
     #[test]
     fn the_cap_percent_lowers_the_budget_but_never_raises_it() {
         let mut l = LedgerConfig { total_mb: 16_303, floor_mb: 1_536, ..Default::default() };

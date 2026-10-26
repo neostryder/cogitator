@@ -84,6 +84,8 @@ pub struct Manager {
     /// Warm engines the owner took down by hand, with when the keeper may bring each back; a manual yield means the
     /// memory is wanted for something Cogitator does not know about yet.
     warm_hold: Mutex<HashMap<String, Instant>>,
+    /// Ids named in `[ledger].warm`, applied to engines registered later as well.
+    warm_names: HashSet<String>,
 }
 
 /// How long a manual unload or yield keeps the warm keeper from loading a warm engine again.
@@ -105,9 +107,12 @@ impl Drop for LoadHold {
 }
 
 /// An elastic engine is always on too.
-fn always_on(mut cfg: EngineConfig) -> EngineConfig {
+fn always_on(mut cfg: EngineConfig, warm: &HashSet<String>) -> EngineConfig {
     if cfg.elastic {
         cfg.resident = true;
+    }
+    if warm.contains(&cfg.id) {
+        cfg.warm = true;
     }
     cfg
 }
@@ -202,11 +207,12 @@ impl Manager {
 
     /// Like `new`, with the gate given (a test supplies one with its own sensors).
     pub fn with_gate(cfg: &Config, gate: Option<Arc<Gate>>) -> Arc<Self> {
+        let warm: HashSet<String> = cfg.ledger.warm.iter().cloned().collect();
         let engines = cfg
             .engines
             .iter()
             .map(|e| {
-                (e.id.clone(), Arc::new(Engine { cfg: always_on(e.clone()), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None), run: Mutex::new(Arc::new(tokio::sync::watch::channel(false).0)) }))
+                (e.id.clone(), Arc::new(Engine { cfg: always_on(e.clone(), &warm), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None), run: Mutex::new(Arc::new(tokio::sync::watch::channel(false).0)) }))
             })
             .collect();
         Arc::new(Self {
@@ -225,6 +231,7 @@ impl Manager {
             member_load: Mutex::new(HashMap::new()),
             gate,
             warm_hold: Mutex::new(HashMap::new()),
+            warm_names: warm,
             http: reqwest::Client::builder().no_proxy().build().expect("http client"),
             preempt_drain_secs: cfg.ledger.preempt_drain_secs,
         })
@@ -529,7 +536,7 @@ impl Manager {
         if old.cfg.port != cfg.port || old.cfg.memory_mb != cfg.memory_mb || old.child.lock().unwrap().is_some() {
             return false;
         }
-        engines.insert(cfg.id.clone(), Arc::new(Engine { cfg: always_on(cfg), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None), run: Mutex::new(Arc::new(tokio::sync::watch::channel(false).0)) }));
+        engines.insert(cfg.id.clone(), Arc::new(Engine { cfg: always_on(cfg, &self.warm_names), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None), run: Mutex::new(Arc::new(tokio::sync::watch::channel(false).0)) }));
         true
     }
 
@@ -539,7 +546,7 @@ impl Manager {
         if engines.contains_key(&cfg.id) || engines.values().any(|e| e.cfg.port == cfg.port) {
             return false;
         }
-        engines.insert(cfg.id.clone(), Arc::new(Engine { cfg: always_on(cfg), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None), run: Mutex::new(Arc::new(tokio::sync::watch::channel(false).0)) }));
+        engines.insert(cfg.id.clone(), Arc::new(Engine { cfg: always_on(cfg, &self.warm_names), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None), run: Mutex::new(Arc::new(tokio::sync::watch::channel(false).0)) }));
         true
     }
 

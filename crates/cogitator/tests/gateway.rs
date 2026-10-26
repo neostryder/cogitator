@@ -141,7 +141,7 @@ async fn start_node_gated(
         name: Some(name.into()),
         peers,
         data_dir: dir.clone(),
-        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000, preempt_drain_secs: 1, cap_percent: None },
+        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000, preempt_drain_secs: 1, cap_percent: None, warm: Vec::new() },
         engines,
         roles,
         register,

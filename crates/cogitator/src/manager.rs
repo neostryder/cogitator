@@ -367,7 +367,22 @@ impl Manager {
             let ledger = self.ledger.lock().unwrap();
             ledger.entries().iter().filter(|e| e.id != cfg.id && !e.resident && !e.draining && e.in_flight == 0 && (e.warm || e.priority >= cfg.priority)).map(|e| e.mb).sum()
         };
-        gate.check_reclaiming(class, cfg.memory_mb, loaded, reclaimable).err()
+        // A warm engine loads while the person is at the machine (that is the point of keeping it ready); a game, a pause
+        // and a lack of free video memory still hold it off, so it never competes with the desktop.
+        let gate_class = if cfg.warm && class == Class::Low { Class::Normal } else { class };
+        gate.check_reclaiming(gate_class, cfg.memory_mb, loaded, reclaimable).err()
+    }
+
+    /// How much video memory must come back before this engine can load, going by what the card really has free rather than
+    /// what the ledger believes: the desktop, a browser or another program may hold memory the ledger cannot see. Only a
+    /// gated engine on a machine with a gate and a readable sensor is measured; everything else counts as zero.
+    fn measured_shortfall(&self, cfg: &EngineConfig) -> u64 {
+        let Some(gate) = self.gate.as_ref() else { return 0 };
+        if !cfg.gated || cfg.resident || cfg.elastic {
+            return 0;
+        }
+        let Some(free) = gate.sample().vram_free_mb else { return 0 };
+        (cfg.memory_mb + gate.config().vram_headroom_mb).saturating_sub(free)
     }
 
     /// The gated engines that are loaded now: id, MB, requests in flight, and seconds until an idle one unloads.
@@ -380,7 +395,7 @@ impl Manager {
             .filter_map(|e| {
                 let cfg = self.engine(&e.id)?.cfg.clone();
                 (cfg.gated && !cfg.resident).then(|| {
-                    let left = (e.in_flight == 0).then(|| (cfg.idle_ttl_secs * 1000).saturating_sub(now.saturating_sub(e.last_used)).div_ceil(1000));
+                    let left = (e.in_flight == 0 && !cfg.warm).then(|| (cfg.idle_ttl_secs * 1000).saturating_sub(now.saturating_sub(e.last_used)).div_ceil(1000));
                     (e.id.clone(), e.mb, e.in_flight, left)
                 })
             })
@@ -407,7 +422,7 @@ impl Manager {
     pub async fn unload_gated_idle(self: &Arc<Self>) -> Vec<String> {
         let mut freed = Vec::new();
         for (id, _, in_flight, _) in self.gated_loaded() {
-            if in_flight == 0 && self.unload(&id).await == Unload::Done {
+            if in_flight == 0 && self.unload_with(&id, false).await == Unload::Done {
                 freed.push(id);
             }
         }
@@ -624,7 +639,7 @@ impl Manager {
                         warm: cfg.warm,
                         elastic: cfg.elastic,
                         yielded: self.yield_reasons(id),
-                        unloads_in_secs: (e.in_flight == 0 && !cfg.resident)
+                        unloads_in_secs: (e.in_flight == 0 && !cfg.resident && !cfg.warm)
                             .then(|| (cfg.idle_ttl_secs * 1000).saturating_sub(now.saturating_sub(e.last_used)).div_ceil(1000)),
                         idle_secs: (e.in_flight == 0).then(|| now.saturating_sub(e.last_used) / 1000),
                     },
@@ -737,7 +752,8 @@ impl Manager {
         let victims = {
             let mut ledger = self.ledger.lock().unwrap();
             let planning_class = if class == Class::Low { Class::Normal } else { class };
-            let victims = match ledger.plan_for(id, engine.cfg.ledger_mb(), engine.cfg.priority, planning_class) {
+            let reclaim = self.measured_shortfall(&engine.cfg);
+            let victims = match ledger.plan_reclaiming(id, engine.cfg.ledger_mb(), engine.cfg.priority, planning_class, reclaim) {
                 Admission::Fits => Vec::new(),
                 Admission::Evict(_) if class == Class::Low => return Err(LoadError::Deferred),
                 Admission::Evict(v) => v,
@@ -908,6 +924,12 @@ impl Manager {
 
     /// Unloads one model now; a model with requests in flight is refused.
     pub async fn unload(self: &Arc<Self>, id: &str) -> Unload {
+        self.unload_with(id, true).await
+    }
+
+    /// `hold` keeps the warm keeper from loading a warm engine again for a while: right after a person's unload, but not
+    /// after the load gate's own (which lifts by itself).
+    async fn unload_with(self: &Arc<Self>, id: &str, hold: bool) -> Unload {
         if self.is_resident(id) {
             return Unload::Resident;
         }
@@ -922,7 +944,9 @@ impl Manager {
             ledger.remove(id);
         }
         tracing::info!(model = %id, "unloaded by the owner");
-        self.hold_warm(id);
+        if hold {
+            self.hold_warm(id);
+        }
         self.kill(id).await;
         Unload::Done
     }

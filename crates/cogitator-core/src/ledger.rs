@@ -60,6 +60,13 @@ impl Ledger {
     }
 
     pub fn plan_for(&self, id: &str, mb: u64, priority: u8, class: crate::keys::Class) -> Admission {
+        self.plan_reclaiming(id, mb, priority, class, 0)
+    }
+
+    /// Like `plan_for`, and when the card holds less than the ledger believes (a desktop, a game, another program), also
+    /// frees at least `reclaim_mb` more by evicting idle models in the usual order. That part is best effort: when the
+    /// victims cannot cover it the plan still stands, since the ledger's own accounting says the load fits.
+    pub fn plan_reclaiming(&self, id: &str, mb: u64, priority: u8, class: crate::keys::Class, reclaim_mb: u64) -> Admission {
         use crate::keys::Class;
         if self.entries.iter().any(|e| e.id == id) {
             return Admission::Fits;
@@ -68,7 +75,8 @@ impl Ledger {
             return Admission::NoCapacity;
         }
         let mut free = self.free_mb();
-        if free >= mb {
+        let mut freed = 0;
+        if free >= mb && (reclaim_mb == 0 || class == Class::Low) {
             return Admission::Fits;
         }
         if class == Class::Low {
@@ -84,13 +92,18 @@ impl Ledger {
         });
         let mut evict = Vec::new();
         for c in candidates {
+            if free >= mb && freed >= reclaim_mb {
+                break;
+            }
             evict.push(c.id.clone());
             free += c.mb;
-            if free >= mb {
-                return Admission::Evict(evict);
-            }
+            freed += c.mb;
         }
-        Admission::NoCapacity
+        match (free >= mb, evict.is_empty()) {
+            (true, true) => Admission::Fits,
+            (true, false) => Admission::Evict(evict),
+            (false, _) => Admission::NoCapacity,
+        }
     }
 
     pub fn add(&mut self, entry: Entry) {
@@ -192,6 +205,24 @@ mod tests {
         for class in [crate::keys::Class::Interactive, crate::keys::Class::Normal, crate::keys::Class::Low] {
             assert_eq!(l.plan_for("new", 2000, 0, class), Admission::NoCapacity);
         }
+    }
+
+    #[test]
+    fn a_card_smaller_than_the_ledger_believes_makes_idle_models_go_too() {
+        use crate::keys::Class;
+        let mut l = Ledger::new(14000);
+        let mut warm = e("gemma", 7000, 0, 1);
+        warm.warm = true;
+        l.add(warm);
+        // The ledger sees room (7000 free), but the desktop holds memory the ledger cannot see: 2200 more must come back.
+        assert_eq!(l.plan_reclaiming("humanizer", 3500, 0, Class::Normal, 0), Admission::Fits);
+        assert_eq!(l.plan_reclaiming("humanizer", 3500, 0, Class::Normal, 2200), Admission::Evict(vec!["gemma".into()]));
+        assert_eq!(l.plan_reclaiming("humanizer", 3500, 0, Class::Low, 2200), Admission::Fits, "background callers never evict");
+        let mut busy = e("busy", 7000, 0, 1);
+        busy.in_flight = 1;
+        let mut l = Ledger::new(14000);
+        l.add(busy);
+        assert_eq!(l.plan_reclaiming("humanizer", 3500, 0, Class::Normal, 2200), Admission::Fits, "when no victim can cover it, the load still goes ahead");
     }
 
     #[test]

@@ -1635,3 +1635,40 @@ async fn a_call_reloads_an_evicted_warm_engine_and_a_manual_unload_holds_the_kee
     assert_eq!(Harness::state_of(&h.ledger().await, "humanizer"), "ready");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn a_warm_gated_engine_loads_while_a_person_is_present_but_a_game_unloads_it_and_holds_it_off() {
+    let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 5, ..Default::default() }));
+    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: vec!["Game.exe".into()], notify: false };
+    let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial.clone()))));
+    let mut humanizer = warm("humanizer", 2000);
+    humanizer.gated = true;
+    let h = start_node_gated("gate-warm", "test", vec![humanizer], Vec::new(), Default::default(), Vec::new(), Some(gate)).await;
+    assert!(wait_for_state(&h, "humanizer", "ready", 12).await, "someone is at the keyboard and the warm engine still loads");
+    dial.lock().unwrap().games = vec!["Game.exe".into()];
+    assert!(wait_for_state(&h, "humanizer", "installed", 8).await, "a game takes the memory");
+    tokio::time::sleep(std::time::Duration::from_millis(6500)).await;
+    assert_eq!(Harness::state_of(&h.ledger().await, "humanizer"), "installed", "the keeper stays off while the game runs");
+    dial.lock().unwrap().games = Vec::new();
+    assert!(wait_for_state(&h, "humanizer", "ready", 15).await, "it comes back when the game ends");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_load_that_the_card_cannot_hold_evicts_an_idle_warm_engine_even_when_the_ledger_has_room() {
+    let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 900, vram_free_mb: Some(9000), ..Default::default() }));
+    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 1000, games: Vec::new(), notify: false };
+    let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial.clone()))));
+    let mut keeper = warm("keeper", 4000);
+    keeper.gated = true;
+    let mut newcomer = engine("newcomer", 3000, 1, 600);
+    newcomer.gated = true;
+    let h = start_node_gated("gate-measured", "test", vec![keeper, newcomer], Vec::new(), Default::default(), Vec::new(), Some(gate)).await;
+    assert!(wait_for_state(&h, "keeper", "ready", 12).await);
+    // The ledger has 3000 MB free after the keeper (budget 7000), but the card reports only 500 MB free, so 3500 must come back.
+    dial.lock().unwrap().vram_free_mb = Some(500);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(h.chat("newcomer", json!({})).await.status(), 200);
+    assert_eq!(Harness::state_of(&h.ledger().await, "keeper"), "installed", "the warm engine made room the ledger did not know it needed");
+    h.finish().await;
+}

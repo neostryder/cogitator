@@ -315,6 +315,17 @@ impl Manager {
         self.engine(id).map(|e| e.cfg.body_defaults.clone()).unwrap_or_default()
     }
 
+    /// The first request body field this engine cannot serve that `body` carries, if any. Only a JSON object is checked.
+    pub fn rejected_field(&self, id: &str, body: &[u8]) -> Option<String> {
+        let rejects = self.engine(id).map(|e| e.cfg.rejects.clone()).unwrap_or_default();
+        if rejects.is_empty() {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+        let object = v.as_object()?;
+        rejects.into_iter().find(|field| object.get(field).is_some_and(|x| !x.is_null()))
+    }
+
     pub fn is_elastic(&self, id: &str) -> bool {
         self.engine(id).is_some_and(|e| e.cfg.elastic)
     }

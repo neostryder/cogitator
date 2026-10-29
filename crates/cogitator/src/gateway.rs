@@ -655,6 +655,59 @@ struct Note {
     woke: bool,
     /// Set when the handler answered without a relayed engine response (the warm-up endpoint).
     served: Option<(String, String)>,
+    /// Chain members passed over or failed on the way to the answer, with the reason for each.
+    tried: Vec<String>,
+    /// What an engine said when it failed, in its own words.
+    detail: Option<String>,
+    bytes: u64,
+    stream: bool,
+    structured: bool,
+    activity: String,
+    source: Option<String>,
+    forwarded_by: Option<String>,
+    via_augur: bool,
+}
+
+/// Cuts text to `max` characters for the record, on a character boundary.
+fn clip(text: &str, max: usize) -> String {
+    let text = text.trim();
+    match text.char_indices().nth(max) {
+        Some((i, _)) => format!("{}...", &text[..i]),
+        None => text.to_string(),
+    }
+}
+
+/// What a path under /v1 is for, in plain words.
+fn activity_of(kind: &str) -> String {
+    match kind {
+        "chat/completions" | "completions" | "responses" | "messages" => "chat",
+        "embeddings" => "embedding",
+        "audio/transcriptions" | "audio/translations" => "transcription",
+        "audio/speech" => "speech",
+        k if k.starts_with("images/") => "image",
+        k => return k.to_string(),
+    }
+    .to_string()
+}
+
+impl Note {
+    /// Who sent the request and what for, from its headers: an `x-cogitator-source` or user agent, an optional
+    /// `x-cogitator-activity` the sender can set, and whether Augur routed it.
+    fn from_request(headers: &axum::http::HeaderMap, caller: &str, kind: &str) -> Note {
+        let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(|v| clip(v, 80)).filter(|v| !v.is_empty());
+        let source = text("x-cogitator-source").or_else(|| text("user-agent"));
+        let via_augur = caller.to_lowercase().contains("augur")
+            || source.as_deref().is_some_and(|s| s.to_lowercase().contains("augur"))
+            || headers.contains_key("x-augur-route")
+            || headers.contains_key("x-augur-activity");
+        Note {
+            activity: text("x-cogitator-activity").unwrap_or_else(|| activity_of(kind)),
+            source,
+            forwarded_by: text(fleet::VIA_HEADER),
+            via_augur,
+            ..Note::default()
+        }
+    }
 }
 
 impl AppState {
@@ -666,6 +719,13 @@ impl AppState {
             (_, _, Some((h, m))) => (Some(h), Some(m)),
             _ => (None, None),
         };
+        let (position, of) = match text("x-cogitator-chain-position").as_deref().and_then(|p| p.split_once('/')) {
+            Some((a, b)) => (a.parse().ok(), b.parse().ok()),
+            None => (None, None),
+        };
+        let status = resp.status().as_u16();
+        let error = text("x-cogitator-error");
+        let degraded = resp.headers().contains_key("x-cogitator-degraded");
         self.activity.record(activity::Event {
             at_ms: activity::now_ms().saturating_sub(began.elapsed().as_millis() as u64),
             caller: caller.to_string(),
@@ -674,11 +734,29 @@ impl AppState {
             asked: note.asked,
             host,
             model,
-            status: resp.status().as_u16(),
-            error: text("x-cogitator-error"),
+            status,
+            outcome: activity::outcome_of(status, error.as_deref(), degraded).to_string(),
+            error,
             ms: began.elapsed().as_millis() as u64,
             woke: note.woke,
-            degraded: resp.headers().contains_key("x-cogitator-degraded"),
+            degraded,
+            class: match class {
+                Class::Interactive => "interactive",
+                Class::Normal => "normal",
+                Class::Low => "low",
+            }
+            .to_string(),
+            via_augur: note.via_augur,
+            activity: if note.activity.is_empty() { activity_of(kind) } else { note.activity },
+            source: note.source,
+            forwarded_by: note.forwarded_by,
+            position,
+            of,
+            tried: note.tried,
+            detail: note.detail,
+            bytes: note.bytes,
+            stream: note.stream,
+            structured: note.structured,
         });
     }
 }
@@ -995,7 +1073,7 @@ async fn app_proxy_run(state: &AppState, class: Class, id: String, rest: String,
 async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>, Extension(Caller(caller)): Extension<Caller>, req: Request) -> Response {
     let began = Instant::now();
     let kind = req.uri().path().strip_prefix("/v1/").unwrap_or("").to_string();
-    let mut note = Note::default();
+    let mut note = Note::from_request(req.headers(), &caller, &kind);
     let resp = proxy_run(&state, class, &caller, req, &mut note).await;
     state.log(&caller, class, &kind, note, &resp, began);
     resp
@@ -1015,6 +1093,13 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
     // One line per request, so what keeps an engine loaded can be traced to the key that asked for it.
     tracing::info!(%caller, %model, path = %parts.uri.path(), low = (class == Class::Low), "request");
     note.asked = model.clone();
+    note.bytes = bytes.len() as u64;
+    if !upload {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            note.stream = v["stream"].as_bool().unwrap_or(false);
+            note.structured = v.get("response_format").is_some_and(|x| !x.is_null());
+        }
+    }
 
     let chain = if model.contains('@') { vec![model.clone()] } else { state.manager.candidates(&model) };
     if model.contains('@') && split_member(&model).1.is_none_or(|peer| state.fleet.peer(peer).is_none()) {
@@ -1027,6 +1112,15 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
 
     let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     let mut failed: Vec<String> = Vec::new();
+    for member in &chain {
+        if let Some(field) = state.manager.rejected_field(member, &bytes) {
+            note.tried.push(format!("{}/{member}: skipped, it cannot serve `{field}`", state.fleet.name()));
+            failed.push(member.clone());
+        }
+    }
+    if !chain.is_empty() && failed.len() == chain.len() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "unsupported_request", &format!("no model in the chain for {model} can serve this request ({})", note.tried.join("; ")));
+    }
     let mut cut = None;
     let loaded = state.manager.loaded_ids();
     let (lease, served_by, resp) = loop {
@@ -1041,6 +1135,15 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
             Err(e) => return cut.map_or_else(|| load_error(e, &model), preempted),
         };
         match send_local(state, &parts, &bytes, path, &lease).await {
+            // A server error from one engine goes to the next member while there is one; the last is relayed as it is.
+            Ok(resp) if resp.status().is_server_error() && failed.len() + 1 < chain.len() => {
+                let status = resp.status().as_u16();
+                let said = clip(&resp.text().await.unwrap_or_default(), 300);
+                note.tried.push(format!("{}/{served_by}: answered {status}{}", state.fleet.name(), if said.is_empty() { String::new() } else { format!(" ({said})") }));
+                note.detail = Some(said);
+                drop(lease);
+                failed.push(served_by);
+            }
             Ok(resp) => break (lease, served_by, resp),
             Err(e) => {
                 tracing::error!(%model, served_by = %served_by, error = %e, "engine request failed");
@@ -1169,7 +1272,6 @@ async fn proxy_chain(
     if state.manager.is_spread(asked) {
         state.manager.order_by_load(&mut chain);
     }
-    let mut tried: Vec<String> = Vec::new();
     let mut cut = None;
     let loaded = state.manager.loaded_ids();
 
@@ -1177,12 +1279,16 @@ async fn proxy_chain(
         let (name, peer) = split_member(member);
         let degraded = name != primary;
         if degraded && refuse {
-            tried.push(format!("{name}: refused, the role does not allow a different model"));
+            note.tried.push(format!("{name}: refused, the role does not allow a different model"));
             break;
         }
         let served = |host: &str, model: &str| Served { host: host.to_string(), model: model.to_string(), position: i + 1, of, degraded };
         match peer {
             None => {
+                if let Some(field) = state.manager.rejected_field(name, &bytes) {
+                    note.tried.push(format!("{}/{name}: skipped, it cannot serve `{field}`", fleet.name()));
+                    continue;
+                }
                 let local_hold = state.manager.hold(name);
                 let lease = match state.manager.ensure_loaded(name, class).await {
                     Ok(l) => l,
@@ -1190,7 +1296,7 @@ async fn proxy_chain(
                         if let LoadError::Preempted(secs) = &e {
                             cut = Some(*secs);
                         }
-                        tried.push(format!("{}/{name}: {e}", fleet.name()));
+                        note.tried.push(format!("{}/{name}: {e}", fleet.name()));
                         continue;
                     }
                 };
@@ -1198,7 +1304,29 @@ async fn proxy_chain(
                     // An elastic engine that has stepped aside answers 503: try the next member, and leave the engine running.
                     Ok(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE && state.manager.is_elastic(name) => {
                         drop(lease);
-                        tried.push(format!("{}/{name}: stepped aside", fleet.name()));
+                        note.tried.push(format!("{}/{name}: stepped aside", fleet.name()));
+                    }
+                    // An engine that fails with a server error has not answered the request: the next member gets it. The
+                    // last member's failure is relayed as it is, with the engine's own words kept for the record.
+                    Ok(resp) if resp.status().is_server_error() => {
+                        let status = resp.status();
+                        let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
+                        let text = resp.bytes().await.unwrap_or_default();
+                        let said = clip(&String::from_utf8_lossy(&text), 300);
+                        note.tried.push(format!("{}/{name}: answered {}{}", fleet.name(), status.as_u16(), if said.is_empty() { String::new() } else { format!(" ({said})") }));
+                        note.detail = Some(said);
+                        drop(lease);
+                        if i + 1 < chain.len() {
+                            continue;
+                        }
+                        let mut out = Response::builder().status(status);
+                        if let Some(ct) = content_type {
+                            out = out.header(header::CONTENT_TYPE, ct);
+                        }
+                        let s = served(fleet.name(), name);
+                        out = out.header("x-cogitator-model", s.model.as_str()).header("x-cogitator-host", s.host.as_str());
+                        out = out.header("x-cogitator-chain-position", format!("{}/{}", s.position, s.of));
+                        return out.body(Body::from(text)).unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "engine_error", "bad engine response"));
                     }
                     Ok(resp) => {
                         note.woke = !loaded.iter().any(|l| l == name);
@@ -1208,23 +1336,24 @@ async fn proxy_chain(
                         tracing::error!(model = %name, error = %e, "engine request failed");
                         if lease.is_preempted() {
                             cut = Some(lease.retry_after());
-                            tried.push(format!("{}/{name}: preempted", fleet.name()));
+                            note.tried.push(format!("{}/{name}: preempted", fleet.name()));
                             continue;
                         }
                         drop(lease);
                         state.manager.report_dead(name).await;
-                        tried.push(format!("{}/{name}: engine did not answer", fleet.name()));
+                        note.detail = Some(clip(&e.to_string(), 300));
+                        note.tried.push(format!("{}/{name}: engine did not answer", fleet.name()));
                     }
                 }
             }
             Some(peer_name) => {
                 if forwarded {
-                    tried.push(format!("{peer_name}/{name}: skipped, this request was already forwarded once"));
+                    note.tried.push(format!("{peer_name}/{name}: skipped, this request was already forwarded once"));
                     continue;
                 }
                 let Some(peer) = fleet.peer(peer_name) else { continue };
                 if !peer.is_up() {
-                    tried.push(format!("{peer_name}/{name}: peer is down"));
+                    note.tried.push(format!("{peer_name}/{name}: peer is down"));
                     continue;
                 }
                 let body = if keep_name.as_deref() == Some(name) {
@@ -1250,16 +1379,16 @@ async fn proxy_chain(
                         if status == 401 || status == 403 {
                             fleet.mark_down(peer, "the peer rejected this host's key");
                         }
-                        tried.push(format!("{peer_name}/{name}: answered {status}"));
+                        note.tried.push(format!("{peer_name}/{name}: answered {status}"));
                     }
                     Err(fleet::ForwardError::PeerDown) => {
                         tracing::warn!(peer = %peer_name, "peer went down while the request waited on it");
-                        tried.push(format!("{peer_name}/{name}: peer went down mid-request"));
+                        note.tried.push(format!("{peer_name}/{name}: peer went down mid-request"));
                     }
                     Err(e) => {
                         tracing::warn!(peer = %peer_name, error = %e, "peer did not answer");
                         fleet.mark_down(peer, "cannot connect");
-                        tried.push(format!("{peer_name}/{name}: no answer"));
+                        note.tried.push(format!("{peer_name}/{name}: no answer"));
                     }
                 }
             }
@@ -1268,5 +1397,5 @@ async fn proxy_chain(
     if let Some(secs) = cut {
         return preempted(secs);
     }
-    error(StatusCode::SERVICE_UNAVAILABLE, "chain_exhausted", &format!("no machine in the chain could serve {asked} ({})", tried.join("; ")))
+    error(StatusCode::SERVICE_UNAVAILABLE, "chain_exhausted", &format!("no machine in the chain could serve {asked} ({})", note.tried.join("; ")))
 }

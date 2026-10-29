@@ -44,6 +44,7 @@ fn engine(id: &str, mb: u64, priority: u8, idle: u64) -> EngineConfig {
         elastic: false,
         status_path: None,
         body_defaults: Default::default(),
+        rejects: Vec::new(),
         gated: false,
     }
 }
@@ -1670,5 +1671,58 @@ async fn a_load_that_the_card_cannot_hold_evicts_an_idle_warm_engine_even_when_t
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     assert_eq!(h.chat("newcomer", json!({})).await.status(), 200);
     assert_eq!(Harness::state_of(&h.ledger().await, "keeper"), "installed", "the warm engine made room the ledger did not know it needed");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn an_engine_that_rejects_a_field_is_skipped_for_requests_that_carry_it() {
+    let mut picky = engine("picky", 1000, 1, 600);
+    picky.rejects = vec!["response_format".into()];
+    let h = start_with("rejects", vec![picky, engine("plain", 1000, 1, 600)], vec![role("summarize", &["picky", "plain"])]).await;
+
+    let schema = json!({"response_format": {"type": "json_schema", "json_schema": {"name": "x", "strict": true, "schema": {"type": "object"}}}});
+    let structured = h.chat("summarize", schema).await;
+    assert_eq!(structured.status(), 200);
+    assert_eq!(structured.headers()["x-cogitator-model"], "plain", "the engine that cannot do structured output was passed over");
+
+    let ordinary = h.chat("summarize", json!({})).await;
+    assert_eq!(ordinary.headers()["x-cogitator-model"], "picky", "a request without the field still goes to the first member");
+
+    let doc: Value = h.client.get(format!("{}/api/v1/activity", h.base)).bearer_auth(&h.manage).send().await.unwrap().json().await.unwrap();
+    let newest = &doc["recent"].as_array().unwrap().iter().find(|e| e["structured"] == true).unwrap().clone();
+    assert_eq!(newest["outcome"], "degraded");
+    assert_eq!(newest["activity"], "chat");
+    assert!(newest["tried"][0].as_str().unwrap().contains("response_format"), "the log says why the first member was passed over: {newest}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_server_error_from_one_engine_moves_the_chain_on_and_is_recorded() {
+    let mut broken = engine("broken", 1000, 1, 600);
+    broken.args.push("--error-on-chat".into());
+    let h = start_with("fiveoh", vec![broken, engine("sound", 1000, 1, 600)], vec![role("judge", &["broken", "sound"])]).await;
+    let r = h.chat("judge", json!({})).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-cogitator-model"], "sound");
+    assert_eq!(r.headers()["x-cogitator-degraded"], "true");
+
+    let doc: Value = h.client.get(format!("{}/api/v1/activity", h.base)).bearer_auth(&h.manage).send().await.unwrap().json().await.unwrap();
+    let e = &doc["recent"][0];
+    assert_eq!(e["outcome"], "degraded");
+    assert_eq!(e["position"], 2);
+    assert_eq!(e["of"], 2);
+    assert!(e["tried"][0].as_str().unwrap().contains("answered 500"), "{e}");
+    assert!(e["tried"][0].as_str().unwrap().contains("cannot serve"), "the engine's own words are kept: {e}");
+    h.finish().await;
+
+    // With nothing after it, the engine's failure is relayed as it is, and the log names it.
+    let mut alone = engine("alone", 1000, 1, 600);
+    alone.args.push("--error-on-chat".into());
+    let h = start_with("fiveoh-last", vec![alone], vec![]).await;
+    let r = h.chat("alone", json!({})).await;
+    assert_eq!(r.status(), 500);
+    let doc: Value = h.client.get(format!("{}/api/v1/activity", h.base)).bearer_auth(&h.manage).send().await.unwrap().json().await.unwrap();
+    assert_eq!(doc["recent"][0]["outcome"], "failed");
+    assert_eq!(doc["failures"][0]["count"], 1);
     h.finish().await;
 }

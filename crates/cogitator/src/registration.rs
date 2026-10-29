@@ -63,6 +63,7 @@ pub fn engine_for(
         elastic: false,
         status_path: None,
         body_defaults: Default::default(),
+        rejects: Vec::new(),
         gated: template.gated,
     })
 }

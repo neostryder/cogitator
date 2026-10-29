@@ -291,6 +291,7 @@ impl MediaConfig {
             elastic: false,
             status_path: None,
             body_defaults: Default::default(),
+            rejects: Vec::new(),
             gated: false,
         }
     }
@@ -414,6 +415,7 @@ impl SdModel {
             elastic: false,
             status_path: None,
             body_defaults: Default::default(),
+            rejects: Vec::new(),
             gated: self.gated,
         }
     }
@@ -644,6 +646,11 @@ pub struct EngineConfig {
     /// so `body_defaults = { stream = false }` gives it the OpenAI default of a single JSON answer.
     #[serde(default)]
     pub body_defaults: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Request body fields this engine cannot serve. A chain skips the engine for a request that carries one, so the
+    /// request goes to a member that can answer it. Apple's `fm serve` cannot do `response_format`, for example, and
+    /// `rejects = ["response_format"]` keeps a structured-output request off it.
+    #[serde(default)]
+    pub rejects: Vec<String>,
     /// Subject to the `[gate]`: loads only while the person is away, no game runs, and video memory is free.
     #[serde(default)]
     pub gated: bool,

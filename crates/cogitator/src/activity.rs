@@ -13,7 +13,8 @@ const KEEP: usize = 5000;
 /// The width of the sparklines: one bucket per minute for an hour.
 const BUCKETS: usize = 60;
 const MINUTE_MS: u64 = 60_000;
-const RECENT: usize = 40;
+const RECENT: usize = 100;
+const FAILURE_GROUPS: usize = 12;
 const WAKES: usize = 15;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -42,6 +43,49 @@ pub struct Event {
     pub woke: bool,
     /// A later link of the role chain answered.
     pub degraded: bool,
+    /// The caller's class: `interactive`, `normal` or `low`.
+    pub class: String,
+    /// The request came through Augur: its caller name, its user agent or an `x-cogitator-source` header says so.
+    pub via_augur: bool,
+    /// What the request was for, in plain words: `chat`, `embedding`, `transcription`, `image`, and so on. A sender
+    /// can say it itself with an `x-cogitator-activity` header; otherwise it is read from the path.
+    pub activity: String,
+    /// The program that sent it, from `x-cogitator-source` or the user agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The machine that forwarded this request here, when another Cogitator did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarded_by: Option<String>,
+    /// Which link of the role chain answered, and how many there were.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub of: Option<u8>,
+    /// Members of the chain that were passed over or failed before the answer, with the reason for each.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tried: Vec<String>,
+    /// What went wrong, in the engine's own words when it said anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Size of the request body in bytes.
+    pub bytes: u64,
+    /// The client asked for a streamed answer.
+    pub stream: bool,
+    /// The request asked for structured output (`response_format`).
+    pub structured: bool,
+    /// `ok`, `degraded` (a later link answered), `refused` (the gateway turned it away: gate, class, preemption) or `failed`.
+    pub outcome: String,
+}
+
+/// The outcome word for an answer: what a person scanning the log wants to know first.
+pub fn outcome_of(status: u16, error: Option<&str>, degraded: bool) -> &'static str {
+    if status < 400 {
+        if degraded { "degraded" } else { "ok" }
+    } else if matches!(error, Some("gate_closed" | "deferred" | "no_capacity" | "yielding" | "preempted" | "busy")) || status == 429 {
+        "refused"
+    } else {
+        "failed"
+    }
 }
 
 pub fn now_ms() -> u64 {
@@ -104,6 +148,36 @@ impl Activity {
                 serde_json::json!({"name": name, "total": t.total, "hour": t.hour, "low": t.low, "errors": t.errors, "woke": t.woke, "last_ms": t.last_ms, "spark": t.spark.as_slice()})
             })
             .collect();
+        // What keeps failing: failures grouped by what went wrong, so thousands of identical lines read as one row.
+        struct Group<'a> {
+            count: u64,
+            first_ms: u64,
+            last_ms: u64,
+            callers: Vec<&'a str>,
+            sample: &'a Event,
+        }
+        let mut groups: HashMap<String, Group> = HashMap::new();
+        for e in events.iter().filter(|e| e.outcome == "failed") {
+            let why = e.error.as_deref().or(e.detail.as_deref()).or(e.tried.first().map(String::as_str)).unwrap_or("no reason recorded");
+            let key = format!("{} {} {}", e.status, e.asked, why);
+            let g = groups.entry(key).or_insert(Group { count: 0, first_ms: e.at_ms, last_ms: e.at_ms, callers: Vec::new(), sample: e });
+            g.count += 1;
+            g.first_ms = g.first_ms.min(e.at_ms);
+            if e.at_ms >= g.last_ms {
+                g.last_ms = e.at_ms;
+                g.sample = e;
+            }
+            if !g.callers.contains(&e.caller.as_str()) && g.callers.len() < 6 {
+                g.callers.push(e.caller.as_str());
+            }
+        }
+        let mut groups: Vec<Group> = groups.into_values().collect();
+        groups.sort_by(|a, b| b.count.cmp(&a.count).then(b.last_ms.cmp(&a.last_ms)));
+        let failures: Vec<serde_json::Value> = groups
+            .into_iter()
+            .take(FAILURE_GROUPS)
+            .map(|g| serde_json::json!({"count": g.count, "first_ms": g.first_ms, "last_ms": g.last_ms, "callers": g.callers, "sample": g.sample}))
+            .collect();
         let recent: Vec<&Event> = events.iter().rev().take(RECENT).collect();
         let wakes: Vec<&Event> = events.iter().rev().filter(|e| e.woke).take(WAKES).collect();
         serde_json::json!({
@@ -113,6 +187,7 @@ impl Activity {
             "since_ms": events.front().map(|e| e.at_ms),
             "spark": all.as_slice(),
             "callers": callers,
+            "failures": failures,
             "recent": recent,
             "wakes": wakes,
         })
@@ -124,7 +199,7 @@ mod tests {
     use super::*;
 
     fn event(at_ms: u64, caller: &str, status: u16, woke: bool) -> Event {
-        Event { at_ms, caller: caller.into(), low: false, kind: "chat/completions".into(), asked: "gemma".into(), host: Some("eru".into()), model: Some("gemma-12b".into()), status, error: None, ms: 40, woke, degraded: false }
+        Event { at_ms, caller: caller.into(), low: false, kind: "chat/completions".into(), asked: "gemma".into(), host: Some("eru".into()), model: Some("gemma-12b".into()), status, error: None, ms: 40, woke, degraded: false, class: "normal".into(), via_augur: false, activity: "chat".into(), source: None, forwarded_by: None, position: None, of: None, tried: Vec::new(), detail: None, bytes: 0, stream: false, structured: false, outcome: "ok".into() }
     }
 
     #[test]

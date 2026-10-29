@@ -47,6 +47,7 @@ fn fake(id: &str, port: u16, memory_mb: u64, health: &str, idle_ttl_secs: u64) -
         elastic: false,
         status_path: None,
         body_defaults: Default::default(),
+        rejects: Vec::new(),
         gated: false,
     }
 }

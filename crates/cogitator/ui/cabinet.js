@@ -304,11 +304,20 @@ class CabApp extends HTMLElement {
 
   /** Asks the gateway who Cloudflare Access says is here; only a visitor it cannot vouch for sees the key box. */
   async open() {
-    try {
-      const me = await (await fetch('/api/v1/whoami')).json();
-      if (me.signed_in && me.manage) access = { email: me.email };
-      else if (me.signed_in && !key) { this.showGate('Signed in as ' + me.email + ', which may not manage this machine. Enter a manage key instead.'); return; }
-    } catch (e) { /* no answer: fall back to the key box */ }
+    let me = null;
+    let why = '';
+    // A single failed or slow answer must not send a signed-in manager to the key box, so it is asked up to three times.
+    for (let attempt = 0; attempt < 3 && !me; attempt++) {
+      if (attempt) await new Promise((r) => setTimeout(r, 400 * attempt));
+      try {
+        const res = await fetch('/api/v1/whoami', { cache: 'no-store' });
+        if (res.ok) me = await res.json();
+        else why = 'the gateway answered ' + res.status;
+      } catch (e) { why = 'the gateway did not answer'; }
+    }
+    if (me && me.signed_in && me.manage) access = { email: me.email };
+    else if (me && me.signed_in && !key) { this.showGate('Signed in as ' + me.email + ', which may not manage this machine. Enter a manage key instead.'); return; }
+    else if (!me && !key) { this.showGate('Could not ask who is signed in (' + why + '). Reload to try again, or enter a manage key.'); return; }
     if (signedIn()) this.showApp(); else this.showGate();
   }
 

@@ -1,5 +1,6 @@
-// Cogitator service worker. The shell loads from cache and refreshes behind the scenes; the fleet views fall back to the last
-// answer when the gateway cannot be reached. Inference traffic (/v1/) is never touched.
+// Cogitator service worker. The shell loads from the gateway when it answers and from cache when it cannot (a stale-first shell
+// showed an out-of-date sign-in box for a visit after each update); the fleet views fall back to the last answer when the
+// gateway cannot be reached. Inference traffic (/v1/) is never touched.
 const BUILD = '__BUILD__';
 const SHELL = 'cogitator-shell-c7e-' + BUILD;
 const DATA = 'cogitator-data';
@@ -23,18 +24,17 @@ self.addEventListener('message', (event) => {
   if (event.data === 'forget') event.waitUntil(caches.delete(DATA));
 });
 
-async function staleWhileRevalidate(request) {
+async function freshShell(request) {
   const cache = await caches.open(SHELL);
-  const hit = await cache.match(request, { ignoreSearch: true });
-  const fresh = fetch(request).then((res) => {
+  try {
+    const res = await fetch(request);
     if (res.ok) cache.put(request, res.clone());
     return res;
-  });
-  if (hit) {
-    fresh.catch(() => {});
+  } catch (err) {
+    const hit = await cache.match(request, { ignoreSearch: true });
+    if (!hit) throw err;
     return hit;
   }
-  return fresh;
 }
 
 async function networkThenSaved(request) {
@@ -60,6 +60,6 @@ self.addEventListener('fetch', (event) => {
   if (READABLE.includes(url.pathname)) {
     event.respondWith(networkThenSaved(request));
   } else if ((url.pathname === '/' || url.pathname.startsWith('/ui/')) && !url.pathname.endsWith('/sw.js') && !url.pathname.startsWith('/ui/icon.svg')) {
-    event.respondWith(staleWhileRevalidate(request));
+    event.respondWith(freshShell(request));
   }
 });

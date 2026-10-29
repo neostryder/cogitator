@@ -416,15 +416,30 @@ function spark(values, label) {
 }
 
 const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const stamp = (ms) => new Date(ms).toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + clock(ms);
 function ago(ms) {
   const s = Math.max(0, Math.round((Date.now() - store.skew - ms) / 1000));
   return s < 5 ? 'just now' : dur(s) + ' ago';
 }
 const ms = (n) => (n < 1000 ? n + ' ms' : (n / 1000).toFixed(1) + ' s');
 
+/** The result of a request in one chip: ok, a fallback answered, the gateway turned it away, or it failed. */
 function outcome(e) {
-  if (e.status < 400) return null;
-  return h('span', { class: 'chip ' + (e.status === 503 ? 'warn' : 'bad'), title: 'HTTP ' + e.status }, e.error || e.status);
+  const kind = { ok: 'ok', degraded: 'warn', refused: 'warn', failed: 'bad' }[e.outcome] || (e.status < 400 ? 'ok' : 'bad');
+  const word = e.outcome === 'degraded' ? 'fallback answered' : e.outcome || (e.status < 400 ? 'ok' : 'failed');
+  return h('span', { class: 'chip ' + kind, title: 'HTTP ' + e.status }, word, e.status >= 400 ? ' ' + (e.error || e.status) : null);
+}
+
+/** Everything the log knows about one request, for the expandable line under it. */
+function requestFacts(e) {
+  const fact = (label, value) => (value === null || value === undefined || value === '' ? null : h('div', { class: 'item' }, h('span', { class: 'label' }, label), h('span', { class: 'v' }, String(value))));
+  const answered = e.host && e.model ? `${e.model} on ${e.host}` + (e.position ? `, link ${e.position} of ${e.of}` : '') : 'nothing answered';
+  return h('div', { class: 'legend' },
+    fact('Time', stamp(e.at_ms)), fact('Who', e.caller + ' (' + e.class + ' class)'), fact('Through Augur', e.via_augur ? 'yes' : 'no'),
+    fact('Sent by', e.source), fact('Forwarded by', e.forwarded_by), fact('Activity', e.activity + (e.stream ? ', streamed' : '') + (e.structured ? ', structured output' : '')),
+    fact('Path', '/v1/' + e.kind), fact('Asked for', e.asked), fact('Answered by', answered), fact('Request size', bytes(e.bytes)),
+    fact('HTTP status', e.status), fact('Gateway reason', e.error), fact('Engine said', e.detail), fact('Time to first byte', ms(e.ms)),
+    ...(e.tried || []).map((t, i) => fact(i ? '' : 'Passed over', t)));
 }
 
 /** Who asked for what, which request started each engine, and how busy each key has been. */
@@ -453,10 +468,21 @@ class CabActivity extends View {
       h('td', { class: 'mono' }, clock(w.at_ms)), h('td', null, w.caller), h('td', null, w.model, w.asked !== w.model ? h('span', { class: 'faint' }, ' (asked for ' + w.asked + ')') : null),
       h('td', { class: 'num' }, ms(w.ms))));
     const recent = a.recent.map((e) => h('tr', null,
-      h('td', { class: 'mono' }, clock(e.at_ms)), h('td', null, e.caller, e.low ? h('span', { class: 'chip quiet', style: 'margin-left:8px' }, 'low') : null),
-      h('td', { class: 'hide-sm' }, e.kind), h('td', null, e.asked || '-', e.model && e.model !== e.asked ? h('span', { class: 'faint' }, ' -> ' + e.model) : null),
-      h('td', null, outcome(e), e.woke ? h('span', { class: 'chip quiet' }, 'woke it') : null, e.degraded ? h('span', { class: 'chip quiet' }, 'fallback') : null),
+      h('td', { class: 'mono' }, clock(e.at_ms)),
+      h('td', null, e.caller, e.low ? h('span', { class: 'chip quiet', style: 'margin-left:8px' }, 'low') : null,
+        e.via_augur ? h('span', { class: 'chip quiet', style: 'margin-left:8px' }, 'Augur') : null,
+        e.source && !e.via_augur ? h('div', { class: 'faint' }, e.source) : null),
+      h('td', { class: 'hide-sm' }, e.activity || e.kind, e.structured ? h('span', { class: 'chip quiet', style: 'margin-left:8px' }, 'schema') : null),
+      h('td', null, e.asked || '-', e.model ? h('span', { class: 'faint' }, ' -> ' + e.model + (e.host ? ' on ' + e.host : '')) : null),
+      h('td', null, outcome(e), e.woke ? h('span', { class: 'chip quiet' }, 'woke it') : null,
+        h('details', null, h('summary', { class: 'faint' }, 'details'), requestFacts(e))),
       h('td', { class: 'num' }, ms(e.ms))));
+    const failures = (a.failures || []).map((f) => h('tr', null,
+      h('td', { class: 'num' }, h('span', { class: 'chip bad' }, f.count)),
+      h('td', null, f.sample.asked || '-', h('span', { class: 'faint' }, ' ' + f.sample.status + (f.sample.error ? ' ' + f.sample.error : ''))),
+      h('td', null, (f.sample.tried && f.sample.tried[0]) || f.sample.detail || 'no reason recorded'),
+      h('td', { class: 'hide-sm' }, f.callers.join(', ')),
+      h('td', { class: 'num hide-sm' }, ago(f.last_ms))));
     const table = (head, rows, empty) => rows.length
       ? h('div', { class: 'scroll' }, h('table', null, h('thead', null, h('tr', null, head)), h('tbody', null, rows)))
       : h('p', { class: 'muted' }, empty);
@@ -472,11 +498,14 @@ class CabActivity extends View {
         h('div', { class: 'plate-head' }, h('h2', null, 'Keys'), h('span', { class: 'label' }, 'busiest in the last hour first')),
         table([th('Key'), th('Last hour', 'hide-sm'), th('Hour', 'num'), th('Total', 'num'), th('Woke', 'num'), th('Failed', 'num'), th('Last', 'num hide-sm')], callers, 'No keys have made a request yet.')),
       h('section', { class: 'plate' },
+        h('div', { class: 'plate-head' }, h('h2', null, 'What keeps failing'), h('span', { class: 'label' }, 'failures grouped by cause, most first')),
+        table([th('Count', 'num'), th('Asked for'), th('Why'), th('Keys', 'hide-sm'), th('Last', 'num hide-sm')], failures, 'Nothing has failed since the record began.')),
+      h('section', { class: 'plate' },
         h('div', { class: 'plate-head' }, h('h2', null, 'Wake-ups'), h('span', { class: 'label' }, 'requests that started an engine')),
         table([th('When'), th('Key'), th('Engine'), th('Took', 'num')], wakes, 'No request has had to start an engine since the record began.')),
       h('section', { class: 'plate' },
-        h('div', { class: 'plate-head' }, h('h2', null, 'Recent requests'), h('span', { class: 'label' }, 'newest first')),
-        table([th('When'), th('Key'), th('Call', 'hide-sm'), th('Asked for'), th('Result'), th('Took', 'num')], recent, 'Nothing has been asked yet.'))));
+        h('div', { class: 'plate-head' }, h('h2', null, 'Recent requests'), h('span', { class: 'label' }, 'newest 100 first, open details for the rest')),
+        table([th('When'), th('Who'), th('Activity', 'hide-sm'), th('Asked for'), th('Outcome'), th('To first byte', 'num')], recent, 'Nothing has been asked yet.'))));
   }
 }
 customElements.define('cab-activity', CabActivity);

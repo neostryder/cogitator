@@ -28,6 +28,9 @@ struct Args {
     /// Report busy on /load and answer 503 to chat, like a GPU service that has stepped aside.
     #[arg(long)]
     busy: bool,
+    /// Answer every chat request with a 500, like an engine that cannot serve what it was sent.
+    #[arg(long)]
+    error_on_chat: bool,
 }
 
 #[derive(Clone)]
@@ -35,6 +38,7 @@ struct Fake {
     name: String,
     crash: bool,
     busy: bool,
+    error: bool,
 }
 
 #[tokio::main]
@@ -52,7 +56,7 @@ async fn main() {
         .route("/whoami", get(whoami))
         .route("/load", get(load))
         .route("/classify", post(classify))
-        .with_state(Fake { name: args.name, crash: args.crash_on_chat, busy: args.busy })
+        .with_state(Fake { name: args.name, crash: args.crash_on_chat, busy: args.busy, error: args.error_on_chat })
         .merge(comfy_routes(argv))
         .merge(sd_routes());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await.expect("bind");
@@ -69,7 +73,7 @@ fn known_flags(argv: &[String]) -> Vec<String> {
                 kept.extend([argv[i].clone(), argv[i + 1].clone()]);
                 i += 1;
             }
-            "--crash-on-chat" | "--busy" => kept.push(argv[i].clone()),
+            "--crash-on-chat" | "--busy" | "--error-on-chat" => kept.push(argv[i].clone()),
             _ => {}
         }
         i += 1;
@@ -77,9 +81,12 @@ fn known_flags(argv: &[String]) -> Vec<String> {
     kept
 }
 
-async fn chat(State(Fake { name, crash, busy }): State<Fake>, Json(body): Json<Value>) -> Response {
+async fn chat(State(Fake { name, crash, busy, error }): State<Fake>, Json(body): Json<Value>) -> Response {
     if crash {
         std::process::exit(1);
+    }
+    if error {
+        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "the engine cannot serve this"}))).into_response();
     }
     if busy {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "busy"}))).into_response();

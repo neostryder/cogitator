@@ -1,0 +1,57 @@
+# Fleet
+
+A fleet is a set of Cogitators that know each other as peers. Each keeps its own config, ledger, and engines, and any of them can be down while the others carry on.
+
+## The machines
+
+The main Windows computer (`eru`) has an RTX 5080 with 16 GB of VRAM, a ledger total of 16303 MB, and it is the only CUDA node in the first inventory. It serves the 12B and E4B Gemma text models, embeddings, and speech, and its gate keeps 3000 MB of VRAM free and closes for a running game.
+
+A Linux box running Bazzite (`bazzite`) has an RTX 3080 and 32 GB of system RAM. It is a compute node that gives its GPU up entirely when a game runs.
+
+The Mac mini with an M4 (`bilbo`) has 16 GB of unified memory. Laya is resident on it at about 7.8 GB, which leaves a ledger budget of 4384 MB for the Apple on-device model, embeddings, speech, and the Laya failover.
+
+The Mac that shares 16 GB across many services (`gamemaster`) has a ledger budget of 5884 MB, so its resident load stays small. It is the last link in several chains, and it measured about 21 tokens per second on Gemma E2B where the Mac mini measured 57. The fifth machine (`aragorn`) is a full member with equal access.
+
+These figures come from an inventory taken on one day. The cabinet shows what is free, what is loaded, and which peers are up right now.
+
+## Peers
+
+A peer is another Cogitator that this one calls through its gateway with an `infer` key. Point `key_file` at the key so the secret stays out of the config, and add `manage` scope if the cabinet should show the peer's ledger. Any machine that others must reach needs `listen = "0.0.0.0:8470"`.
+
+A peer that answers 401 or 403 is marked down, and so is one that cannot be reached. It stays out of the way until it answers again, and a peer whose gate is closed leaves the roster for as long as the gate holds. A request that another Cogitator already forwarded is served from local models only, so two machines never pass one request back and forth.
+
+## Roles and chains
+
+A role is a name and a chain in the config:
+
+```toml
+[[roles]]
+name = "summarize"
+chain = ["summarize@bazzite", "apple-foundation", "gemma-4-e2b-it-qat"]
+degrade = "ok"
+spread = false
+```
+
+The first member that can serve the request wins. A local member loads through the ledger, evicting if it has to, and a `model@peer` member is forwarded to the peer, which answers using its own name for the model. With `degrade = "ok"` a later member may answer, and the response carries `x-cogitator-degraded: true`. With `degrade = "refuse"` only the first model may answer, on any host that has it, and the request fails otherwise.
+
+## When a link fails
+
+The chain moves on when a member cannot load (no capacity, a failed start, a closed gate, or a deferral of low-class work), when an interactive load preempts it, when its peer is down or answers 401, 403, 404, 502, 503, or 504, when an elastic engine has stepped aside, and when a local engine crashes or answers with a 5xx while a later member remains. If the last member answers 5xx, that answer goes to the client unchanged. If the chain runs out, the client gets `503 chain_exhausted`, and the message lists every member tried and why it was passed over.
+
+An engine can also name request fields it cannot serve:
+
+```toml
+[[engines]]
+id = "apple-foundation"
+rejects = ["response_format"]
+```
+
+A request carrying one of those fields skips that engine and goes to the next member, and when no member can serve it the answer is `503 unsupported_request`. The Apple on-device model cannot do JSON-schema output, so this keeps structured-output requests off it.
+
+## Reading an answer
+
+Every answer says who served it. `x-cogitator-host` and `x-cogitator-model` name the machine and model, `x-cogitator-chain-position` gives the member's place in the chain such as `2/3`, `x-cogitator-degraded` appears when a later member answered, and `x-cogitator-error` carries the gateway's own reason when it refused.
+
+## Activity
+
+The cabinet's Activity page and `/api/v1/activity` cover the last 5000 requests. For each one they show the key that sent it and its class, whether Augur routed it (judged from the key name, the user agent, or an `x-cogitator-source` header), what it was for (an `x-cogitator-activity` header, or read from the path), the model asked for and the one that answered, and the chain position. They also show the members passed over and why, the engine's own error text, the request size, whether it streamed or asked for structured output, the time to first byte, and an outcome of ok, degraded, refused, or failed. Failures are grouped by cause, so a problem that repeats a thousand times reads as one row.

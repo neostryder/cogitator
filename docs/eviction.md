@@ -1,0 +1,27 @@
+# Eviction
+
+When a model has to load and the ledger has no room, Cogitator unloads something else. This page covers what it picks, who is allowed to make it do that, and when a load is turned away instead.
+
+Only idle engines are candidates. A busy engine stays loaded, with one exception: an interactive request can cut automated work that is mid-request (see Preemption). Resident engines and engines that are already draining are never touched, and elastic engines free nothing because they count zero on the ledger.
+
+Among the idle ones, engines that are not warm go first. Inside each group the less important engine goes first, which means the higher priority number, and a tie goes to whichever was used longest ago. Cogitator stops unloading the moment the new model fits.
+
+Who may evict depends on the caller class. A low-class caller never evicts, so when its model does not fit, the request is deferred and the chain tries the next member. A normal caller can unload idle engines but never a busy one. An interactive caller can unload idle engines and then displace busy automated ones.
+
+## Preemption
+
+An interactive load that needs memory held by automated work gives that work `preempt_drain_secs` to finish. The default is 20 seconds, and 0 cuts at once. A request that is still running afterward is answered with `503 preempted` and an `x-cogitator-retry: elsewhere` header, so the client or the rest of the chain can retry on another machine. The evicted model reloads when someone asks for it again, or when the warm keeper brings it back.
+
+## Idle unload
+
+Each engine has an `idle_ttl_secs`, and it unloads when that long passes without a request. The reference config gives text and vision models 60 seconds, embeddings 600, and speech 300.
+
+## The gate
+
+A gated engine on a desktop loads only when the machine can spare it. A load is refused while a game is running (an executable listed in `[gate].games`, or any Steam launch), while an owner pause holds (set for a chosen time from the tray or the API), and for background callers until the keyboard and mouse have been idle for `idle_secs`, which is 300 in the reference config. It is also refused when the load would leave less than `vram_headroom_mb` of VRAM free, 3000 in the reference config. That check counts what the card really has free plus the idle Cogitator engines the ledger could release.
+
+A refused request moves to the next chain member. While a game runs or a pause holds, a watcher also unloads idle gated engines, and with `notify` on it shows a notice if the person comes back while one is still loaded. A machine set up with `cogitator init --gated` gates every engine, so a game empties its GPU and the machine leaves the fleet roster until the game exits.
+
+## Warm engines
+
+A warm engine is the last to be unloaded and the first to come back. Any caller that is not background work can evict an idle warm engine, and the warm keeper loads it again as soon as memory is free. After a manual unload the keeper leaves that engine alone for 15 minutes.

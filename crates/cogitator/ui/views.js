@@ -221,12 +221,13 @@ class CabHost extends View {
         h('td', { class: 'num' }, m.memory_mb ? mb(m.memory_mb) : 'CPU'),
         h('td', { class: 'num hide-sm' }, m.priority),
         h('td', { class: 'num hide-sm' }, m.unloads_in_secs != null ? 'unloads in ' + dur(m.unloads_in_secs) : ''),
+        h('td', { class: 'num hide-sm', title: m.last_served ? new Date(m.last_served * 1000).toLocaleString() : 'No request seen since tracking began' }, m.last_served ? servedAgo(m.last_served) : 'never seen'),
         h('td', { class: 'num' }, act));
     });
     return h('section', { class: 'plate' },
       h('div', { class: 'plate-head' }, h('h2', null, 'Engines'), h('span', { class: 'label' }, 'priority 0 is evicted last')),
       h('div', { class: 'scroll' }, h('table', null,
-        h('thead', null, h('tr', null, h('th', null, 'Model'), h('th', null, 'State'), h('th', { class: 'num' }, 'Memory'), h('th', { class: 'num hide-sm' }, 'Priority'), h('th', { class: 'num hide-sm' }, 'Idle clock'), h('th'))),
+        h('thead', null, h('tr', null, h('th', null, 'Model'), h('th', null, 'State'), h('th', { class: 'num' }, 'Memory'), h('th', { class: 'num hide-sm' }, 'Priority'), h('th', { class: 'num hide-sm' }, 'Idle clock'), h('th', { class: 'num hide-sm' }, 'Last served'), h('th'))),
         h('tbody', null, rows))));
   }
   ask(l) {
@@ -420,6 +421,14 @@ const stamp = (ms) => new Date(ms).toLocaleDateString([], { month: 'short', day:
 function ago(ms) {
   const s = Math.max(0, Math.round((Date.now() - store.skew - ms) / 1000));
   return s < 5 ? 'just now' : dur(s) + ' ago';
+}
+/** How long ago a Unix time in seconds was, in the largest whole unit; models sit unused for days, not minutes. */
+function servedAgo(secs) {
+  const d = Math.max(0, Date.now() / 1000 - store.skew / 1000 - secs);
+  if (d < 90) return 'just now';
+  if (d < 5400) return Math.round(d / 60) + 'm ago';
+  if (d < 172800) return Math.round(d / 3600) + 'h ago';
+  return Math.round(d / 86400) + 'd ago';
 }
 const ms = (n) => (n < 1000 ? n + ' ms' : (n / 1000).toFixed(1) + ' s');
 

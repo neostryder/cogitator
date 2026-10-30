@@ -319,6 +319,31 @@ async fn the_catalog_lists_each_engine_with_what_it_is_for_and_each_role_with_it
 }
 
 #[tokio::test]
+async fn a_served_model_shows_when_it_last_served_and_retention_needs_a_manage_key() {
+    let h = start("retention", vec![engine("a", 2000, 1, 600), engine("b", 2000, 1, 600)]).await;
+    let before = h.ledger().await;
+    let model = |ledger: &Value, id: &str| ledger["models"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap().clone();
+    assert!(model(&before, "a")["last_served"].is_null(), "nothing has been served yet");
+
+    assert_eq!(h.chat("a", json!({})).await.status(), 200);
+    let after = h.ledger().await;
+    assert!(model(&after, "a")["last_served"].as_u64().unwrap() > 1_700_000_000, "a request stamps the time");
+    assert!(model(&after, "b")["last_served"].is_null(), "an untouched model stays unstamped");
+
+    let url = format!("{}/api/v1/retention", h.base);
+    assert_eq!(h.client.get(&url).send().await.unwrap().status(), 401);
+    assert_eq!(h.client.get(&url).bearer_auth(&h.infer).send().await.unwrap().status(), 403);
+    let ok = h.client.get(&url).bearer_auth(&h.manage).send().await.unwrap();
+    assert_eq!(ok.status(), 200);
+    let doc: Value = ok.json().await.unwrap();
+    assert_eq!((doc["days"].as_u64(), doc["examined"].as_u64()), (Some(30), Some(0)), "no downloads recorded, so nothing to ask about");
+    assert_eq!(doc["candidates"], json!([]));
+    let bad = h.client.get(format!("{url}?days=0")).bearer_auth(&h.manage).send().await.unwrap();
+    assert_eq!(bad.status(), 400);
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn loads_on_demand_and_streams() {
     let h = start("load", vec![engine("a", 2000, 1, 600)]).await;
     assert_eq!(Harness::state_of(&h.ledger().await, "a"), "installed");

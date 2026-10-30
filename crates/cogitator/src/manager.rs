@@ -86,6 +86,8 @@ pub struct Manager {
     warm_hold: Mutex<HashMap<String, Instant>>,
     /// Ids named in `[ledger].warm`, applied to engines registered later as well.
     warm_names: HashSet<String>,
+    /// When each model last served a request, kept across restarts.
+    usage: crate::usage::UsageLog,
 }
 
 /// How long a manual unload or yield keeps the warm keeper from loading a warm engine again.
@@ -188,6 +190,9 @@ pub struct ModelState {
     /// How long a loaded model with nothing in flight has been idle; absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_secs: Option<u64>,
+    /// When this model last took a request, in seconds since the Unix epoch; absent when none has been seen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_served: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -232,6 +237,7 @@ impl Manager {
             gate,
             warm_hold: Mutex::new(HashMap::new()),
             warm_names: warm,
+            usage: crate::usage::UsageLog::open(&cfg.data_dir),
             http: reqwest::Client::builder().no_proxy().build().expect("http client"),
             preempt_drain_secs: cfg.ledger.preempt_drain_secs,
         })
@@ -243,6 +249,10 @@ impl Manager {
 
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
+    }
+
+    pub fn usage(&self) -> &crate::usage::UsageLog {
+        &self.usage
     }
 
     /// The `[media]` settings, when this host generates media.
@@ -653,6 +663,7 @@ impl Manager {
                         unloads_in_secs: (e.in_flight == 0 && !cfg.resident && !cfg.warm)
                             .then(|| (cfg.idle_ttl_secs * 1000).saturating_sub(now.saturating_sub(e.last_used)).div_ceil(1000)),
                         idle_secs: (e.in_flight == 0).then(|| now.saturating_sub(e.last_used) / 1000),
+                        last_served: self.usage.last_served(id),
                     },
                     None => ModelState {
                         id: id.clone(),
@@ -668,6 +679,7 @@ impl Manager {
                         yielded: self.yield_reasons(id),
                         unloads_in_secs: None,
                         idle_secs: None,
+                        last_served: self.usage.last_served(id),
                     },
                 }
             })
@@ -691,6 +703,7 @@ impl Manager {
         e.in_flight += 1;
         e.interactive_in_flight += u32::from(class == Class::Interactive);
         e.last_used = now;
+        self.usage.touch(id);
         Ok(Some(Lease { manager: self.clone(), id: id.to_string(), port: engine.cfg.port, class, run: engine.run.lock().unwrap().clone() }))
     }
 
@@ -807,7 +820,10 @@ impl Manager {
             });
         }
         match self.spawn_and_wait(&engine).await {
-            Ok(()) => Ok(Lease { manager: self.clone(), id: id.to_string(), port: engine.cfg.port, class, run }),
+            Ok(()) => {
+                self.usage.touch(id);
+                Ok(Lease { manager: self.clone(), id: id.to_string(), port: engine.cfg.port, class, run })
+            }
             Err(e) => {
                 self.ledger.lock().unwrap().remove(id);
                 self.kill(id).await;
@@ -1007,6 +1023,7 @@ pub fn spawn_idle_sweeper(manager: Arc<Manager>) {
         loop {
             tick.tick().await;
             manager.sweep_idle().await;
+            manager.usage().flush_if_due(Duration::from_secs(60));
         }
     });
 }

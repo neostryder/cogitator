@@ -159,6 +159,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/ledger", get(ledger))
         .route("/api/v1/hosts", get(hosts))
         .route("/api/v1/catalog", get(engine_catalog))
+        .route("/api/v1/retention", get(retention_report))
         .route("/api/v1/stream", get(stream))
         .route("/api/v1/gate", get(gate_view))
         .route("/api/v1/vram", get(vram_view))
@@ -552,6 +553,59 @@ async fn engine_catalog(State(state): State<AppState>) -> Json<serde_json::Value
     }).collect();
     let catalog = cogitator_core::catalog::Catalog::for_data(state.manager.data_dir());
     Json(crate::capabilities::engine_catalog(state.fleet.name(), &engines, &roles, &catalog))
+}
+
+/// Downloaded models that have sat unused for `days` (default 30) or were never wired to an engine, each with its role
+/// and what already covers it. It only reports: deleting anything is the owner's call.
+async fn retention_report(State(state): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let days = match q.get("days") {
+        None => 30,
+        Some(d) => match d.parse::<u64>() {
+            Ok(n) if (1..=3650).contains(&n) => n,
+            _ => return error(StatusCode::BAD_REQUEST, "bad_days", "days must be a whole number from 1 to 3650"),
+        },
+    };
+    let data_dir = state.manager.data_dir().to_path_buf();
+    let lock = installer::ModelLock::load(&data_dir).unwrap_or_default();
+    let catalog = cogitator_core::catalog::Catalog::for_data(&data_dir);
+    let secs = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs());
+    let files: Vec<crate::retention::FileFact> = lock
+        .models
+        .iter()
+        .map(|m| crate::retention::FileFact {
+            name: m.name.clone(),
+            path: m.path.to_string_lossy().to_string(),
+            size: m.size,
+            modified: std::fs::metadata(&m.path).and_then(|f| f.modified()).ok().and_then(secs),
+            catalog: m.catalog.clone(),
+            catalog_kind: m.catalog.as_ref().and_then(|id| catalog.models.iter().find(|c| &c.id == id)).map(|c| c.kind.clone()),
+        })
+        .collect();
+    let engines: Vec<crate::retention::EngineFact> = state
+        .manager
+        .model_ids()
+        .into_iter()
+        .filter_map(|id| {
+            let cfg = state.manager.engine_config(&id)?;
+            Some(crate::retention::EngineFact {
+                command: cfg.command.to_string_lossy().to_string(),
+                args: cfg.args.clone(),
+                pinned: cfg.resident || cfg.warm || cfg.elastic,
+                last_served: state.manager.usage().last_served(&id),
+                id,
+            })
+        })
+        .collect();
+    let roles = state.manager.role_names();
+    let report = crate::retention::report(&crate::retention::Input {
+        now: crate::usage::now_secs(),
+        days,
+        tracking_since: state.manager.usage().since(),
+        files: &files,
+        engines: &engines,
+        roles: &roles,
+    });
+    Json(serde_json::to_value(report).unwrap_or_else(|_| json!({}))).into_response()
 }
 
 /// The resource governor answer for a batch worker between units of accelerated work (`class` is embed, derive or

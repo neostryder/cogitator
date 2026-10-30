@@ -64,6 +64,14 @@ A use is a plain lowercase word such as `summarize`, `describe`, `embed`, `trans
 
 A key with `manage` scope reads `GET /api/v1/catalog`. It returns this machine's engines, each with its kind, state, memory cost, context size, `uses`, `uses_declared`, `strengths`, and `limits`, followed by every role with its chain and whether it refuses degraded answers. A chain member written `model@peer` is described by that peer's own catalog.
 
+## Finding models that are not being used
+
+Every time a model takes a request, Cogitator notes the time in `models/last-served.json` in the data folder, so the record survives a restart. The cabinet's Engines table shows it under "Last served", and `GET /api/v1/ledger` returns the same moment as `last_served` (seconds since the Unix epoch).
+
+To see what has gone quiet, call `GET /api/v1/retention` with a `manage` key. The default window is 30 days; `?days=` takes anything from 1 to 3650. The answer lists two kinds of file. One is a model an engine uses that has served nothing for the whole window. The other is a download more than three days old that no engine points at. A model that has never served a request is counted idle from the day tracking started or the day it was downloaded, whichever came later, which means a fresh install cannot be flagged before the window has had time to pass. Anything run by an always-on, warm, or shared-device engine is left out.
+
+Each candidate names its engines and the roles they sit in. It also lists the other members of each role's chain and any engines of the same kind, and it ends with a `summary` sentence that says what the model is for and what already covers that job. That sentence is the question to put to the owner. The endpoint only reports, and a file is never removed because it appears there.
+
 ## Reading an answer
 
 Every answer says who served it. `x-cogitator-host` and `x-cogitator-model` name the machine and model, `x-cogitator-chain-position` gives the member's place in the chain such as `2/3`, `x-cogitator-degraded` appears when a later member answered, and `x-cogitator-error` carries the gateway's own reason when it refused.

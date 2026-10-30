@@ -292,6 +292,9 @@ impl MediaConfig {
             status_path: None,
             body_defaults: Default::default(),
             rejects: Vec::new(),
+            uses: Vec::new(),
+            strengths: None,
+            limits: None,
             gated: false,
         }
     }
@@ -416,6 +419,9 @@ impl SdModel {
             status_path: None,
             body_defaults: Default::default(),
             rejects: Vec::new(),
+            uses: Vec::new(),
+            strengths: None,
+            limits: None,
             gated: self.gated,
         }
     }
@@ -651,12 +657,47 @@ pub struct EngineConfig {
     /// `rejects = ["response_format"]` keeps a structured-output request off it.
     #[serde(default)]
     pub rejects: Vec<String>,
+    /// What this model is for, as plain lowercase names such as `summarize`, `describe`, `embed`, `transcribe`,
+    /// `classify`, `extract`, `chat`, or `code`. Another tool reads them from `/api/v1/catalog` to decide which model fits
+    /// a task. Left empty, the catalog gives the defaults for the engine's kind.
+    #[serde(default)]
+    pub uses: Vec<String>,
+    /// One line on what this model does well.
+    #[serde(default)]
+    pub strengths: Option<String>,
+    /// One line on what it does badly or cannot do.
+    #[serde(default)]
+    pub limits: Option<String>,
     /// Subject to the `[gate]`: loads only while the person is away, no game runs, and video memory is free.
     #[serde(default)]
     pub gated: bool,
 }
 
+/// The longest a `strengths` or `limits` line may be.
+const DESCRIPTION_MAX: usize = 200;
+
 impl EngineConfig {
+    /// Checks the `uses`, `strengths`, and `limits` an engine declares.
+    pub fn validate_description(&self) -> Result<(), ConfigError> {
+        if self.uses.len() > 16 {
+            return Err(ConfigError::Invalid(format!("engine {} lists more than 16 uses", self.id)));
+        }
+        for u in &self.uses {
+            let ok = !u.is_empty() && u.len() <= 32 && u.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+            if !ok {
+                return Err(ConfigError::Invalid(format!("engine {} has the use {u:?}; a use is 1 to 32 lowercase letters, digits, - or _", self.id)));
+            }
+        }
+        for (name, line) in [("strengths", &self.strengths), ("limits", &self.limits)] {
+            if let Some(text) = line
+                && (text.chars().count() > DESCRIPTION_MAX || text.contains(['\n', '\r']))
+            {
+                return Err(ConfigError::Invalid(format!("engine {} has {name} longer than {DESCRIPTION_MAX} characters or over more than one line", self.id)));
+            }
+        }
+        Ok(())
+    }
+
     /// What this engine counts for on the memory ledger: an elastic one counts for nothing.
     pub fn ledger_mb(&self) -> u64 {
         if self.elastic { 0 } else { self.memory_mb }
@@ -757,6 +798,7 @@ impl Config {
             if !ports.insert(e.port) {
                 return Err(ConfigError::Invalid(format!("duplicate engine port {}", e.port)));
             }
+            e.validate_description()?;
             if e.ledger_mb() > self.ledger.budget_mb() {
                 return Err(ConfigError::Invalid(format!(
                     "engine {} needs {} MB but the ledger budget is {} MB",
@@ -844,6 +886,37 @@ floor_mb = 0
     }
 
     use super::*;
+
+    fn engine_with(extra: &str) -> EngineConfig {
+        let text = format!("id = \"e\"
+command = \"x\"
+port = 9000
+memory_mb = 100
+{extra}");
+        toml::from_str(&text).expect("test engine parses")
+    }
+
+    #[test]
+    fn an_engine_may_declare_what_it_is_for() {
+        let e = engine_with("uses = [\"summarize\", \"extract\"]
+strengths = \"Fast on short documents.\"
+limits = \"Weak past 8k tokens.\"
+");
+        assert!(e.validate_description().is_ok());
+        assert_eq!(e.uses, vec!["summarize".to_string(), "extract".to_string()]);
+        assert!(engine_with("").validate_description().is_ok());
+    }
+
+    #[test]
+    fn bad_uses_strengths_and_limits_are_refused() {
+        assert!(engine_with("uses = [\"Summarize\"]").validate_description().is_err(), "uppercase");
+        assert!(engine_with("uses = [\"\"]").validate_description().is_err(), "empty");
+        assert!(engine_with("uses = [\"two words\"]").validate_description().is_err(), "space");
+        let many = (0..17).map(|i| format!("\"u{i}\"")).collect::<Vec<_>>().join(",");
+        assert!(engine_with(&format!("uses = [{many}]")).validate_description().is_err(), "more than 16");
+        assert!(engine_with(&format!("strengths = \"{}\"", "a".repeat(201))).validate_description().is_err(), "too long");
+        assert!(engine_with("limits = \"one\\ntwo\"").validate_description().is_err(), "two lines");
+    }
 
     fn config(role_members: &str, with_template: bool) -> Config {
         let template = if with_template { "[register.speech-diarize]\ncommand = \"asr\"\nargs = [\"--model\", \"${MODEL}\"]\n" } else { "" };

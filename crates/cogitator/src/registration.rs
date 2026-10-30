@@ -64,6 +64,9 @@ pub fn engine_for(
         status_path: None,
         body_defaults: Default::default(),
         rejects: Vec::new(),
+        uses: Vec::new(),
+        strengths: None,
+        limits: None,
         gated: template.gated,
     })
 }

@@ -48,6 +48,22 @@ rejects = ["response_format"]
 
 A request carrying one of those fields skips that engine and goes to the next member, and when no member can serve it the answer is `503 unsupported_request`. The Apple on-device model cannot do JSON-schema output, so this keeps structured-output requests off it.
 
+## Telling other tools what a model is for
+
+An engine can declare what it is for, so a tool that routes work can choose it without guessing:
+
+```toml
+[[engines]]
+id = "gemma-4-e4b-it-qat"
+uses = ["summarize", "extract", "classify"]
+strengths = "Fast on short documents."
+limits = "Loses the thread past about 8000 tokens."
+```
+
+A use is a plain lowercase word such as `summarize`, `describe`, `embed`, `transcribe`, `classify`, `extract`, `chat`, or `code`, with at most 16 per engine. Each of `strengths` and `limits` is one line of at most 200 characters. An engine that declares no uses gets the default for its kind: embedding models are for `embed`, speech models for `transcribe`, vision models for `describe` and `chat`, and text models for `chat`.
+
+A key with `manage` scope reads `GET /api/v1/catalog`. It returns this machine's engines, each with its kind, state, memory cost, context size, `uses`, `uses_declared`, `strengths`, and `limits`, followed by every role with its chain and whether it refuses degraded answers. A chain member written `model@peer` is described by that peer's own catalog.
+
 ## Reading an answer
 
 Every answer says who served it. `x-cogitator-host` and `x-cogitator-model` name the machine and model, `x-cogitator-chain-position` gives the member's place in the chain such as `2/3`, `x-cogitator-degraded` appears when a later member answered, and `x-cogitator-error` carries the gateway's own reason when it refused.

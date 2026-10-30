@@ -176,6 +176,64 @@ pub fn embedding_fingerprint(id: &str, entry: Option<&CatalogModel>) -> Value {
     })
 }
 
+/// What a kind of model is for when its engine declares no `uses`.
+pub fn default_uses(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "embedding" => &["embed"],
+        "speech" => &["transcribe"],
+        "vision" => &["describe", "chat"],
+        _ => &["chat"],
+    }
+}
+
+/// What one engine reports to `/api/v1/catalog`.
+pub struct CatalogEngine {
+    pub id: String,
+    pub state: String,
+    pub memory_mb: u64,
+    pub command: String,
+    pub args: Vec<String>,
+    pub uses: Vec<String>,
+    pub strengths: Option<String>,
+    pub limits: Option<String>,
+}
+
+/// The catalog document for a tool that picks a model for a task: every engine on this machine with what it is for (the
+/// engine's own `uses`, or the default for its kind), and every role with its chain and whether it refuses a later member.
+pub fn engine_catalog(node: &str, engines: &[CatalogEngine], roles: &[(String, Vec<String>, bool)], catalog: &Catalog) -> Value {
+    let engines: Vec<Value> = engines
+        .iter()
+        .map(|e| {
+            let entry = catalog.models.iter().find(|c| c.id == e.id);
+            let facts = EngineFacts { command: &e.command, args: &e.args };
+            let mut kind = kind_of(entry.map(|c| c.kind.as_str()), Some(&facts));
+            if kind == "text" && entry.is_some_and(|c| c.files.iter().any(|f| f.role == "mmproj")) {
+                kind = "vision";
+            }
+            let declared = !e.uses.is_empty();
+            let uses: Vec<String> = if declared { e.uses.clone() } else { default_uses(kind).iter().map(|u| u.to_string()).collect() };
+            json!({
+                "id": e.id,
+                "title": entry.map(|c| c.title.as_str()).unwrap_or(e.id.as_str()),
+                "kind": kind,
+                "state": e.state,
+                "memory_mb": e.memory_mb,
+                "context_tokens": context_tokens(&e.args),
+                "uses": uses,
+                "uses_declared": declared,
+                "strengths": e.strengths,
+                "limits": e.limits,
+            })
+        })
+        .collect();
+    json!({
+        "schema": SCHEMA,
+        "node": node,
+        "engines": engines,
+        "roles": roles.iter().map(|(name, chain, refuses)| json!({"id": name, "chain": chain, "refuses_degrade": refuses})).collect::<Vec<_>>(),
+    })
+}
+
 /// Builds the whole document.
 pub fn build(node: &str, served: &[Served], roles: &[(String, Vec<String>)], catalog: &Catalog) -> Value {
     let models: Vec<Value> = served

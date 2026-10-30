@@ -45,6 +45,9 @@ fn engine(id: &str, mb: u64, priority: u8, idle: u64) -> EngineConfig {
         status_path: None,
         body_defaults: Default::default(),
         rejects: Vec::new(),
+        uses: Vec::new(),
+        strengths: None,
+        limits: None,
         gated: false,
     }
 }
@@ -279,6 +282,39 @@ async fn auth_and_scopes() {
 
     let too_weak = h.client.get(format!("{}/api/v1/ledger", h.base)).bearer_auth(&h.infer).send().await.unwrap();
     assert_eq!(too_weak.status(), 403);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn the_catalog_lists_each_engine_with_what_it_is_for_and_each_role_with_its_chain() {
+    let mut a = engine("a", 2000, 1, 600);
+    a.uses = vec!["summarize".into(), "extract".into()];
+    a.strengths = Some("Fast on short documents.".into());
+    a.limits = Some("Weak past 8k tokens.".into());
+    let mut b = engine("b", 1000, 1, 600);
+    b.args.push("--embedding".into());
+    let h = start_with("catalog", vec![a, b, engine("c", 1000, 1, 600)], vec![role("summarize", &["a", "c"])]).await;
+
+    let no_key = h.client.get(format!("{}/api/v1/catalog", h.base)).send().await.unwrap();
+    assert_eq!(no_key.status(), 401);
+    let weak = h.client.get(format!("{}/api/v1/catalog", h.base)).bearer_auth(&h.infer).send().await.unwrap();
+    assert_eq!(weak.status(), 403, "the catalog needs a manage key");
+
+    let ok = h.client.get(format!("{}/api/v1/catalog", h.base)).bearer_auth(&h.manage).send().await.unwrap();
+    assert_eq!(ok.status(), 200);
+    let doc: Value = ok.json().await.unwrap();
+    let engines = doc["engines"].as_array().unwrap();
+    let get = |id: &str| engines.iter().find(|e| e["id"] == id).unwrap().clone();
+    assert_eq!(get("a")["uses"], serde_json::json!(["summarize", "extract"]));
+    assert_eq!(get("a")["uses_declared"], true);
+    assert_eq!(get("a")["strengths"], "Fast on short documents.");
+    assert_eq!(get("a")["limits"], "Weak past 8k tokens.");
+    assert_eq!(get("b")["uses"], serde_json::json!(["embed"]), "an embedding engine defaults to embed");
+    assert_eq!(get("b")["uses_declared"], false);
+    assert_eq!(get("c")["uses"], serde_json::json!(["chat"]));
+    assert!(get("c")["strengths"].is_null());
+    assert_eq!(doc["roles"][0]["id"], "summarize");
+    assert_eq!(doc["roles"][0]["chain"], serde_json::json!(["a", "c"]));
     h.finish().await;
 }
 

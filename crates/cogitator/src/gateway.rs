@@ -158,6 +158,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::samples::manage_routes(state.samples.clone()))
         .route("/api/v1/ledger", get(ledger))
         .route("/api/v1/hosts", get(hosts))
+        .route("/api/v1/catalog", get(engine_catalog))
         .route("/api/v1/stream", get(stream))
         .route("/api/v1/gate", get(gate_view))
         .route("/api/v1/vram", get(vram_view))
@@ -523,6 +524,34 @@ async fn capabilities(State(state): State<AppState>) -> Json<serde_json::Value> 
         .collect();
     let catalog = cogitator_core::catalog::Catalog::for_data(state.manager.data_dir());
     Json(crate::capabilities::build(state.fleet.name(), &served, &state.manager.role_names(), &catalog))
+}
+
+/// For a tool that picks a model for a task: each engine here with what it is for, and each role with its chain.
+async fn engine_catalog(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let view = state.manager.view();
+    let engines: Vec<_> = view
+        .models
+        .iter()
+        .filter_map(|m| {
+            let cfg = state.manager.engine_config(&m.id)?;
+            Some(crate::capabilities::CatalogEngine {
+                id: m.id.clone(),
+                state: m.state.to_string(),
+                memory_mb: m.memory_mb,
+                command: cfg.command.to_string_lossy().to_string(),
+                args: cfg.args,
+                uses: cfg.uses,
+                strengths: cfg.strengths,
+                limits: cfg.limits,
+            })
+        })
+        .collect();
+    let roles: Vec<_> = state.manager.role_names().into_iter().map(|(name, chain)| {
+        let refuses = state.fleet.refuses_degrade(&name);
+        (name, chain, refuses)
+    }).collect();
+    let catalog = cogitator_core::catalog::Catalog::for_data(state.manager.data_dir());
+    Json(crate::capabilities::engine_catalog(state.fleet.name(), &engines, &roles, &catalog))
 }
 
 /// The resource governor answer for a batch worker between units of accelerated work (`class` is embed, derive or

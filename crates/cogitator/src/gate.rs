@@ -408,6 +408,24 @@ mod system {
     }
 }
 
+/// (free, total) MB from the amdgpu driver's `mem_info_vram_total` and `mem_info_vram_used` files (bytes), for the card
+/// under `drm_root` with the most memory. Integrated GPUs that borrow system memory report a small carve-out, so
+/// they come out as small cards, which is what they are for a model.
+#[cfg(any(target_os = "linux", test))]
+fn amdgpu_vram(drm_root: &std::path::Path) -> Option<(u64, u64)> {
+    let read = |dir: &std::path::Path, name: &str| -> Option<u64> { std::fs::read_to_string(dir.join(name)).ok()?.trim().parse().ok() };
+    std::fs::read_dir(drm_root)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let dir = e.path().join("device");
+            let total = read(&dir, "mem_info_vram_total")?;
+            let used = read(&dir, "mem_info_vram_used")?;
+            (total > 0).then(|| (total.saturating_sub(used) / (1 << 20), total / (1 << 20)))
+        })
+        .max_by_key(|(_, total)| *total)
+}
+
 /// The part of a /proc/<pid>/stat line this gate needs: the parent pid and the command name. The name sits in
 /// parentheses and may itself hold spaces and parentheses, so the last `)` ends it.
 #[cfg(any(target_os = "linux", test))]
@@ -458,7 +476,13 @@ fn game_label(comm: &str, args: &[String], games: &[String]) -> Option<String> {
 mod system {
     use super::Sample;
 
-    pub use super::nvml::{gpu_name, vram};
+    pub use super::nvml::gpu_name;
+
+    /// Video memory as (free, total) MB: NVML for an NVIDIA card, else the amdgpu driver's counters in sysfs (an AMD card
+    /// is what a handheld or a Bazzite desktop usually has), picking the card with the most memory.
+    pub fn vram() -> Option<(u64, u64)> {
+        super::nvml::vram().or_else(|| super::amdgpu_vram(std::path::Path::new("/sys/class/drm")))
+    }
 
     fn pids() -> Vec<(u32, std::path::PathBuf)> {
         let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
@@ -522,12 +546,16 @@ mod system {
         None
     }
 
-    /// Only Windows and Linux machines are gated. Elsewhere the gate is always open.
+    /// Only Windows and Linux machines are gated for games and presence, so elsewhere the gate never holds work for a
+    /// person. A Mac still reports its memory: with unified memory the one free-memory figure is both the RAM and the
+    /// "video" memory a model's weights can use.
     pub struct Sensors;
 
     impl super::Sensors for Sensors {
         fn sample(&self, _games: &[String]) -> Sample {
-            Sample { idle_secs: u64::MAX, ..Sample::default() }
+            let free = crate::platform::available_ram_mb();
+            let total = Some(crate::platform::detect().ram_mb).filter(|t| *t > 0);
+            Sample { idle_secs: u64::MAX, games: Vec::new(), vram_free_mb: free, vram_total_mb: total.filter(|_| free.is_some()), ram_free_mb: free }
         }
     }
 }
@@ -536,6 +564,25 @@ mod system {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn an_amd_card_is_read_from_sysfs_and_the_biggest_one_wins() {
+        let root = std::env::temp_dir().join(format!("cogitator-drm-{}", std::process::id()));
+        let card = |name: &str, total_mb: u64, used_mb: u64| {
+            let dir = root.join(name).join("device");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("mem_info_vram_total"), format!("{}
+", total_mb << 20)).unwrap();
+            std::fs::write(dir.join("mem_info_vram_used"), format!("{}
+", used_mb << 20)).unwrap();
+        };
+        card("card0", 512, 100);
+        card("card1", 16384, 4096);
+        std::fs::create_dir_all(root.join("card1-DP-1")).unwrap();
+        assert_eq!(amdgpu_vram(&root), Some((12288, 16384)));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(amdgpu_vram(&root), None);
+    }
 
     struct Fixed(Arc<Mutex<Sample>>);
 

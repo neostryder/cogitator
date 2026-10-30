@@ -89,9 +89,25 @@ pub fn available_ram_mb() -> Option<u64> {
     text.lines().find_map(|l| l.strip_prefix("MemAvailable:")).and_then(|r| r.trim().trim_end_matches("kB").trim().parse::<u64>().ok()).map(|kb| kb / 1024)
 }
 
+/// Memory a Mac can hand to a program now, from `vm_stat`: the free, inactive, speculative and purgeable pages, which
+/// the system takes back on demand (Activity Monitor's "memory used" leaves the same pages out). Unified memory means
+/// this one number is also what a model's weights can use on the GPU.
 #[cfg(target_os = "macos")]
 pub fn available_ram_mb() -> Option<u64> {
-    None
+    parse_vm_stat(&command_text("vm_stat", &[])?)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_vm_stat(text: &str) -> Option<u64> {
+    let page: u64 = text.lines().next()?.split("page size of").nth(1)?.split_whitespace().next()?.parse().ok()?;
+    let pages = |label: &str| -> u64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(label))
+            .and_then(|r| r.trim().trim_end_matches('.').parse().ok())
+            .unwrap_or(0)
+    };
+    let total = pages("Pages free:") + pages("Pages inactive:") + pages("Pages speculative:") + pages("Pages purgeable:");
+    (total > 0).then(|| total * page / (1 << 20))
 }
 
 #[cfg(target_os = "macos")]
@@ -116,6 +132,24 @@ mod tests {
         assert!(p.ram_mb > 0, "system memory should be readable here");
         assert_eq!(p.unified, p.is_apple_silicon());
         assert_eq!(p, detect(), "the answer is read once");
+    }
+
+    #[test]
+    fn vm_stat_output_becomes_available_megabytes() {
+        let text = "Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               10000.
+Pages active:                            200000.
+Pages inactive:                           30000.
+Pages speculative:                         2000.
+Pages throttled:                              0.
+Pages wired down:                         90000.
+Pages purgeable:                           8000.
+";
+        // (10000 + 30000 + 2000 + 8000) pages of 16 KiB is 50000 * 16384 bytes, 781 MB.
+        assert_eq!(parse_vm_stat(text), Some(781));
+        assert_eq!(parse_vm_stat("not vm_stat output"), None);
+        assert_eq!(parse_vm_stat("Mach Virtual Memory Statistics: (page size of 4096 bytes)
+"), None);
     }
 
     #[test]

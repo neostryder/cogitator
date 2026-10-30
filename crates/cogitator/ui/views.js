@@ -220,6 +220,7 @@ class CabHost extends View {
         h('td', null, h('span', { class: 'mono' }, m.id)), h('td', null, chip),
         h('td', { class: 'num' }, m.memory_mb ? mb(m.memory_mb) : 'CPU'),
         h('td', { class: 'num hide-sm' }, m.priority),
+        h('td', { class: 'hide-sm' }, m.warm ? h('span', { class: 'chip ok', title: 'Cogitator loads this engine again whenever it is not loaded, so the first request after a gap is not slow.' }, 'kept warm') : ''),
         h('td', { class: 'num hide-sm' }, m.unloads_in_secs != null ? 'unloads in ' + dur(m.unloads_in_secs) : ''),
         h('td', { class: 'num hide-sm', title: m.last_served ? new Date(m.last_served * 1000).toLocaleString() : 'No request seen since tracking began' }, m.last_served ? servedAgo(m.last_served) : 'never seen'),
         h('td', { class: 'num' }, act));
@@ -227,7 +228,7 @@ class CabHost extends View {
     return h('section', { class: 'plate' },
       h('div', { class: 'plate-head' }, h('h2', null, 'Engines'), h('span', { class: 'label' }, 'priority 0 is evicted last')),
       h('div', { class: 'scroll' }, h('table', null,
-        h('thead', null, h('tr', null, h('th', null, 'Model'), h('th', null, 'State'), h('th', { class: 'num' }, 'Memory'), h('th', { class: 'num hide-sm' }, 'Priority'), h('th', { class: 'num hide-sm' }, 'Idle clock'), h('th', { class: 'num hide-sm' }, 'Last served'), h('th'))),
+        h('thead', null, h('tr', null, h('th', null, 'Model'), h('th', null, 'State'), h('th', { class: 'num' }, 'Memory'), h('th', { class: 'num hide-sm' }, 'Priority'), h('th', { class: 'hide-sm' }, 'Warm'), h('th', { class: 'num hide-sm' }, 'Idle clock'), h('th', { class: 'num hide-sm' }, 'Last served'), h('th'))),
         h('tbody', null, rows))));
   }
   ask(l) {

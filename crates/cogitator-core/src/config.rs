@@ -292,7 +292,7 @@ impl MediaConfig {
             status_path: None,
             body_defaults: Default::default(),
             rejects: Vec::new(),
-            uses: Vec::new(),
+            uses: vec!["image".into(), "video".into()],
             strengths: None,
             limits: None,
             gated: false,
@@ -996,6 +996,7 @@ port = 18190
         let engine = cfg.media.as_ref().unwrap().engine(&cfg.data_dir, MediaMode::Gentle);
         assert_eq!(engine.id, MEDIA_ENGINE_ID);
         assert_eq!(engine.port, 18190);
+        assert_eq!(engine.uses, vec!["image".to_string(), "video".to_string()], "the catalog must not list it as a chat model");
         assert_eq!(engine.cwd, Some(PathBuf::from("comfy")));
         assert_eq!(engine.health_path, "/system_stats");
         assert!(!engine.gated && !engine.resident, "the resource states decide how it shares the machine, not the gate");

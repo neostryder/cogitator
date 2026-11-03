@@ -1,0 +1,67 @@
+name = "typed-labels"
+type = "judgment"
+version = 1
+runner = "chat"
+description = "Sort twelve short GitHub issue titles into bug, feature, question, or docs; the kind of typed call Laya and Jev make, scored by exact label."
+metrics = ["exact"]
+prompt = "Sort this GitHub issue title into exactly one of these labels: bug, feature, question, docs. Answer with the label only, in lowercase, and nothing else."
+
+[[input]]
+id = "issue-01"
+text = "Crash when opening a save made on another machine"
+expected_text = "bug"
+
+[[input]]
+id = "issue-02"
+text = "Add a dark theme to the cabinet"
+expected_text = "feature"
+
+[[input]]
+id = "issue-03"
+text = "How do I point a second machine at the first one?"
+expected_text = "question"
+
+[[input]]
+id = "issue-04"
+text = "The eviction page says 300 seconds but the config uses 120"
+expected_text = "docs"
+
+[[input]]
+id = "issue-05"
+text = "Model download stops at 99 percent and never finishes"
+expected_text = "bug"
+
+[[input]]
+id = "issue-06"
+text = "Let the tray show which engine is loading"
+expected_text = "feature"
+
+[[input]]
+id = "issue-07"
+text = "Does Cogitator work with an AMD card?"
+expected_text = "question"
+
+[[input]]
+id = "issue-08"
+text = "Typo in the README: 'recieve' should be 'receive'"
+expected_text = "docs"
+
+[[input]]
+id = "issue-09"
+text = "Gateway returns 500 when the key file has a trailing newline"
+expected_text = "bug"
+
+[[input]]
+id = "issue-10"
+text = "Support sending a list of images in one chat request"
+expected_text = "feature"
+
+[[input]]
+id = "issue-11"
+text = "What is the difference between a low key and a normal key?"
+expected_text = "question"
+
+[[input]]
+id = "issue-12"
+text = "The install guide skips the step that creates a manage key"
+expected_text = "docs"

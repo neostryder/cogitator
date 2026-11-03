@@ -63,7 +63,7 @@ pub struct Suite {
     pub dir: PathBuf,
 }
 
-const METRICS: [&str; 4] = ["similarity", "wer", "table_f1", "rtf"];
+const METRICS: [&str; 5] = ["similarity", "wer", "table_f1", "rtf", "exact"];
 
 /// Whether a bigger value is better.
 pub fn higher_is_better(metric: &str) -> bool {
@@ -236,6 +236,15 @@ pub fn table_f1(output: &str, reference: &str) -> f64 {
     }
     let (p, r) = (hit as f64 / got.len() as f64, hit as f64 / want.len() as f64);
     2.0 * p * r / (p + r)
+}
+
+/// 1 when the first word of the answer matches the first word of the reference, ignoring case and punctuation, else 0; for suites whose
+/// answer is a label such as yes, no, or a category name.
+pub fn exact(output: &str, reference: &str) -> f64 {
+    match (words(output).first(), words(reference).first()) {
+        (Some(a), Some(b)) if a == b => 1.0,
+        _ => 0.0,
+    }
 }
 
 // ---- Runners ----
@@ -427,6 +436,7 @@ fn score_all(metrics: &[String], reference: Option<&str>, out: &Output) -> BTree
             ("similarity", Some(r)) => Some(similarity(&out.text, r)),
             ("wer", Some(r)) => Some(wer(&out.text, r)),
             ("table_f1", Some(r)) => Some(table_f1(&out.text, r)),
+            ("exact", Some(r)) => Some(exact(&out.text, r)),
             ("rtf", _) => out.audio_seconds.filter(|a| *a > 0.0).map(|a| out.gen_seconds / a),
             _ => None,
         };
@@ -638,6 +648,14 @@ mod tests {
         let f1 = table_f1(missing_row, reference);
         assert!(f1 > 0.7 && f1 < 1.0, "{f1}");
         assert_eq!(table_f1("no table here", reference), 0.0);
+    }
+
+    #[test]
+    fn exact_compares_the_first_word_of_a_label_answer() {
+        assert_eq!(exact("Bug.", "bug"), 1.0);
+        assert_eq!(exact("  YES, because it is", "yes"), 1.0);
+        assert_eq!(exact("feature request", "bug"), 0.0);
+        assert_eq!(exact("", "bug"), 0.0);
     }
 
     #[test]

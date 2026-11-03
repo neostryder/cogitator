@@ -20,6 +20,7 @@ pub mod gguf;
 pub mod icon;
 pub mod init;
 pub mod installer;
+pub mod inventory;
 pub mod installs;
 pub mod jobobject;
 pub mod manager;

@@ -472,6 +472,11 @@ pub struct GateConfig {
     /// Executable names (matched without regard to case) that close the gate to every caller and unload idle gated engines while they run.
     #[serde(default)]
     pub games: Vec<String>,
+    /// Seconds a game keeps the gate shut after the last sighting of it. A launcher can run several processes in turn
+    /// (Steam shows a game, loses it between launch steps, then shows it again), so a gap shorter than this is not an
+    /// exit, and the engine does not reload into a game that is still starting. 0 turns the hold-off off.
+    #[serde(default = "default_game_holdoff")]
+    pub game_holdoff_secs: u64,
     /// Show a desktop notice when the person returns while a gated engine is still loaded.
     #[serde(default = "default_true")]
     pub notify: bool,
@@ -479,6 +484,10 @@ pub struct GateConfig {
 
 fn default_gate_idle() -> u64 {
     300
+}
+
+fn default_game_holdoff() -> u64 {
+    120
 }
 
 fn default_gate_headroom() -> u64 {

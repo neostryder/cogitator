@@ -71,6 +71,8 @@ pub struct Gate {
     cfg: GateConfig,
     sensors: Box<dyn Sensors>,
     last: Mutex<Option<(Instant, Sample)>>,
+    /// The games seen at the latest reading that saw any, and when.
+    last_games: Mutex<Option<(Instant, Vec<String>)>>,
     paused_until: Mutex<Option<Instant>>,
 }
 
@@ -80,7 +82,7 @@ impl Gate {
     }
 
     pub fn with_sensors(cfg: GateConfig, sensors: Box<dyn Sensors>) -> Self {
-        Self { cfg, sensors, last: Mutex::new(None), paused_until: Mutex::new(None) }
+        Self { cfg, sensors, last: Mutex::new(None), last_games: Mutex::new(None), paused_until: Mutex::new(None) }
     }
 
     pub fn config(&self) -> &GateConfig {
@@ -113,9 +115,26 @@ impl Gate {
         {
             return s.clone();
         }
-        let s = self.sensors.sample(&self.cfg.games);
+        let mut s = self.sensors.sample(&self.cfg.games);
+        self.hold_games(&mut s);
         *last = Some((Instant::now(), s.clone()));
         s
+    }
+
+    /// Keeps a game on the sample for `game_holdoff_secs` after the sensors last saw it. A launcher's game processes come
+    /// and go while it starts, and a gap in them must not read as the game having exited: the warm engine would load
+    /// into the video memory the game is allocating, then be evicted again when the game reappears.
+    fn hold_games(&self, s: &mut Sample) {
+        let mut seen = self.last_games.lock().unwrap();
+        if !s.games.is_empty() {
+            *seen = Some((Instant::now(), s.games.clone()));
+        } else if let Some((at, games)) = seen.as_ref() {
+            if at.elapsed() < Duration::from_secs(self.cfg.game_holdoff_secs) {
+                s.games = games.clone();
+            } else {
+                *seen = None;
+            }
+        }
     }
 
     /// Whether a gated engine needing `need_mb` of video memory may serve a request of this class. `loaded` says the
@@ -571,10 +590,8 @@ mod tests {
         let card = |name: &str, total_mb: u64, used_mb: u64| {
             let dir = root.join(name).join("device");
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("mem_info_vram_total"), format!("{}
-", total_mb << 20)).unwrap();
-            std::fs::write(dir.join("mem_info_vram_used"), format!("{}
-", used_mb << 20)).unwrap();
+            std::fs::write(dir.join("mem_info_vram_total"), format!("{}\n", total_mb << 20)).unwrap();
+            std::fs::write(dir.join("mem_info_vram_used"), format!("{}\n", used_mb << 20)).unwrap();
         };
         card("card0", 512, 100);
         card("card1", 16384, 4096);
@@ -582,6 +599,42 @@ mod tests {
         assert_eq!(amdgpu_vram(&root), Some((12288, 16384)));
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(amdgpu_vram(&root), None);
+    }
+
+    #[test]
+    fn a_game_that_vanishes_for_a_moment_keeps_the_gate_shut_until_the_holdoff_passes() {
+        let cell = Arc::new(Mutex::new(Sample { idle_secs: 900, games: vec!["a Steam game (AppId 1)".into()], ..Sample::default() }));
+        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), game_holdoff_secs: 2, notify: false };
+        let g = Gate::with_sensors(cfg, Box::new(Fixed(cell.clone())));
+        assert!(g.check(Class::Normal, 0, false).is_err(), "the game is seen");
+
+        // The launcher's game process is gone between two launch steps.
+        cell.lock().unwrap().games.clear();
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(g.check(Class::Normal, 0, false).is_err(), "a gap shorter than the hold-off is not an exit");
+        assert!(g.forces_unload().is_some() && g.media_hold().is_some(), "every path that asks about a game agrees");
+
+        // It reappears, which restarts the hold-off from this sighting.
+        cell.lock().unwrap().games = vec!["a Steam game (AppId 1)".into()];
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(g.check(Class::Normal, 0, false).is_err());
+        cell.lock().unwrap().games.clear();
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(g.check(Class::Normal, 0, false).is_err(), "still inside the hold-off that the second sighting started");
+
+        std::thread::sleep(Duration::from_millis(2100));
+        assert!(g.check(Class::Normal, 0, false).is_ok(), "past the hold-off the gate opens again");
+        assert!(g.forces_unload().is_none());
+    }
+
+    #[test]
+    fn a_holdoff_of_zero_opens_the_gate_as_soon_as_the_game_is_gone() {
+        let (g, cell) = gate(quiet());
+        cell.lock().unwrap().games = vec!["Game.exe".into()];
+        assert!(g.check(Class::Normal, 0, false).is_err());
+        cell.lock().unwrap().games.clear();
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(g.check(Class::Normal, 0, false).is_ok());
     }
 
     struct Fixed(Arc<Mutex<Sample>>);
@@ -594,7 +647,7 @@ mod tests {
 
     fn gate(sample: Sample) -> (Gate, Arc<Mutex<Sample>>) {
         let cell = Arc::new(Mutex::new(sample));
-        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 3000, games: vec!["Game.exe".into()], notify: false };
+        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 3000, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false };
         (Gate::with_sensors(cfg, Box::new(Fixed(cell.clone()))), cell)
     }
 

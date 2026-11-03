@@ -582,7 +582,7 @@ impl ProfileService {
             ProfileConfig { profiles_per_hour: 0, ..ProfileConfig::default() }
         });
         let reader = Arc::new(LocalReader::new(manager.clone(), &config.reader_version));
-        let gate = manager.gate().cloned().unwrap_or_else(|| Arc::new(Gate::new(GateConfig { idle_secs: 300, vram_headroom_mb: 3000, games: Vec::new(), notify: false })));
+        let gate = manager.gate().cloned().unwrap_or_else(|| Arc::new(Gate::new(GateConfig { idle_secs: 300, vram_headroom_mb: 3000, games: Vec::new(), game_holdoff_secs: 0, notify: false })));
         Arc::new(Self { pipeline: Pipeline::new(&store, config, reader), gate, started: std::sync::atomic::AtomicBool::new(false) })
     }
 

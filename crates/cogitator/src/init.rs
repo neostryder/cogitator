@@ -135,7 +135,7 @@ pub fn build_config(opts: &InitOptions) -> Result<Config, String> {
         register,
         register_port_base: 18200,
         // A gated machine keeps nothing back for a desktop: when a person is on it, they are gaming, and then it steps out entirely.
-        gate: opts.gated.then(|| GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: opts.games.clone(), notify: false }),
+        gate: opts.gated.then(|| GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: opts.games.clone(), game_holdoff_secs: 120, notify: false }),
         media: None,
         sd: None,
         access: None,

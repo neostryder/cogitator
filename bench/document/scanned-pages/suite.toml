@@ -1,0 +1,22 @@
+name = "scanned-pages"
+type = "document"
+version = 1
+runner = "chat"
+description = "The same three table pages as table-pages after simulated damage: a light flatbed scan, a heavy photocopy, and a phone photo under uneven light."
+metrics = ["table_f1", "similarity"]
+prompt = "Read this page and write out everything on it as Markdown. Keep tables as Markdown tables with every row and column, and keep the page number."
+
+[[input]]
+id = "page-1"
+file = "inputs/page_1.jpg"
+expected = "expected/page_1.txt"
+
+[[input]]
+id = "page-2"
+file = "inputs/page_2.jpg"
+expected = "expected/page_2.txt"
+
+[[input]]
+id = "page-3"
+file = "inputs/page_3.jpg"
+expected = "expected/page_3.txt"

@@ -5,6 +5,13 @@ runner = "chat"
 description = "Sort twelve short GitHub issue titles into bug, feature, question, or docs; the kind of typed call Laya and Jev make, scored by exact label."
 metrics = ["exact"]
 prompt = "Sort this GitHub issue title into exactly one of these labels: bug, feature, question, docs. Answer with the label only, in lowercase, and nothing else."
+question = "Which label fits this GitHub issue title?"
+
+[labels]
+bug = "Something is broken or behaves wrongly"
+feature = "A request for new behavior"
+question = "Someone asking how something works or whether it is possible"
+docs = "The documentation is wrong, missing, or has a typo"
 
 [[input]]
 id = "issue-01"

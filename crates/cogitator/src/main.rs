@@ -63,6 +63,9 @@ enum BenchCmd {
         /// For a command suite: a shell command that prints the answer, with {input} where the file path goes.
         #[arg(long)]
         command: Option<String>,
+        /// Run a text suite with another runner: chat, or systemone for a decision model (the suite's [labels] are its options).
+        #[arg(long)]
+        runner: Option<String>,
         /// For a tts suite: the transcription model that listens to the speech.
         #[arg(long)]
         judge: Option<String>,
@@ -338,10 +341,10 @@ async fn main() -> Result<()> {
             let suite = cogitator::bench::find_suite(&dir, &suite)?;
             print!("{}", cogitator::bench::report(&suite, &cogitator::bench::load_records(&cfg.data_dir)?));
         }
-        Cmd::Bench(BenchCmd::Run { suite, model, dir, command, judge, quant, note }) => {
+        Cmd::Bench(BenchCmd::Run { suite, model, dir, command, runner, judge, quant, note }) => {
             let suite = cogitator::bench::find_suite(&dir, &suite)?;
             let gw = if command.is_some() { None } else { Some(cogitator::client::Gateway::from_env(&cfg.listen)?) };
-            let opts = cogitator::bench::RunOptions { model, command, judge, quant, note };
+            let opts = cogitator::bench::RunOptions { model, command, runner, judge, quant, note };
             let rec = cogitator::bench::run(&suite, &opts, gw.as_ref(), &cfg.data_dir).await?;
             for r in &rec.inputs {
                 match &r.error {

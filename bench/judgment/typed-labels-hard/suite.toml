@@ -1,0 +1,254 @@
+name = "typed-labels-hard"
+type = "judgment"
+version = 1
+runner = "chat"
+description = "Sort forty-eight GitHub issue titles into bug, feature, question, or docs, with titles that borrow another label's wording; scored by exact label."
+metrics = ["exact"]
+prompt = "Sort this GitHub issue title into exactly one of these labels: bug, feature, question, docs. Answer with the label only, in lowercase, and nothing else."
+question = "Which label fits this GitHub issue title?"
+
+[labels]
+bug = "Something is broken or behaves wrongly"
+feature = "A request for new behavior"
+question = "Someone asking how something works or whether it is possible"
+docs = "The documentation is wrong, missing, or has a typo"
+
+[[input]]
+id = "issue-01"
+text = "README links to a balancing page that has moved"
+expected_text = "docs"
+
+[[input]]
+id = "issue-02"
+text = "Do I need a separate key for each machine?"
+expected_text = "question"
+
+[[input]]
+id = "issue-03"
+text = "Allow a different idle timeout per caller class"
+expected_text = "feature"
+
+[[input]]
+id = "issue-04"
+text = "Add a button to copy a model's id from the cabinet"
+expected_text = "feature"
+
+[[input]]
+id = "issue-05"
+text = "Gate stays closed after a game exits until the service restarts"
+expected_text = "bug"
+
+[[input]]
+id = "issue-06"
+text = "Changelog entry for the hold-off setting has the wrong default"
+expected_text = "docs"
+
+[[input]]
+id = "issue-07"
+text = "Speech engine returns an empty transcript for 8 kHz audio"
+expected_text = "bug"
+
+[[input]]
+id = "issue-08"
+text = "Support GGUF files split across several parts"
+expected_text = "feature"
+
+[[input]]
+id = "issue-09"
+text = "Can I run Cogitator without the tray?"
+expected_text = "question"
+
+[[input]]
+id = "issue-10"
+text = "The fleet page says peers poll every 30 seconds but the code uses 15"
+expected_text = "docs"
+
+[[input]]
+id = "issue-11"
+text = "Example config in the fleet page has a misspelled key name"
+expected_text = "docs"
+
+[[input]]
+id = "issue-12"
+text = "Terms list defines Elastic engine twice"
+expected_text = "docs"
+
+[[input]]
+id = "issue-13"
+text = "Does the gate look at the mouse or only the keyboard?"
+expected_text = "question"
+
+[[input]]
+id = "issue-14"
+text = "Activity page counts one request twice when a chain falls back"
+expected_text = "bug"
+
+[[input]]
+id = "issue-15"
+text = "Cabinet shows 0 MB free while nvidia-smi reports 8 GB free"
+expected_text = "bug"
+
+[[input]]
+id = "issue-16"
+text = "Offer a quiet-hours schedule for the gate"
+expected_text = "feature"
+
+[[input]]
+id = "issue-17"
+text = "Warn before a pull when the disk has under 20 GB free"
+expected_text = "feature"
+
+[[input]]
+id = "issue-18"
+text = "Let a role pin a model to one machine"
+expected_text = "feature"
+
+[[input]]
+id = "issue-19"
+text = "Install steps for Linux skip the systemd command"
+expected_text = "docs"
+
+[[input]]
+id = "issue-20"
+text = "Is it safe to run two gateways against the same data folder?"
+expected_text = "question"
+
+[[input]]
+id = "issue-21"
+text = "Let peers share downloaded models over the LAN"
+expected_text = "feature"
+
+[[input]]
+id = "issue-22"
+text = "API page lacks an example for the transcription endpoint"
+expected_text = "docs"
+
+[[input]]
+id = "issue-23"
+text = "Which quant should I pick for a 12 GB card?"
+expected_text = "question"
+
+[[input]]
+id = "issue-24"
+text = "Eviction doc lists priority 2 as the lowest but the config accepts 3"
+expected_text = "docs"
+
+[[input]]
+id = "issue-25"
+text = "Export the request log as CSV"
+expected_text = "feature"
+
+[[input]]
+id = "issue-26"
+text = "Second request to an idle engine hangs until the first one times out"
+expected_text = "bug"
+
+[[input]]
+id = "issue-27"
+text = "Will an engine reload by itself after it crashes?"
+expected_text = "question"
+
+[[input]]
+id = "issue-28"
+text = "Let a key expire on a date"
+expected_text = "feature"
+
+[[input]]
+id = "issue-29"
+text = "How long does a warm engine stay loaded?"
+expected_text = "question"
+
+[[input]]
+id = "issue-30"
+text = "Install fails with a path error when the data folder has a space"
+expected_text = "bug"
+
+[[input]]
+id = "issue-31"
+text = "Known gaps lists a feature that already shipped"
+expected_text = "docs"
+
+[[input]]
+id = "issue-32"
+text = "Can a role chain mix a local model and a peer model?"
+expected_text = "question"
+
+[[input]]
+id = "issue-33"
+text = "What happens to queued installs when the service restarts?"
+expected_text = "question"
+
+[[input]]
+id = "issue-34"
+text = "Unloading a model leaves its engine process running"
+expected_text = "bug"
+
+[[input]]
+id = "issue-35"
+text = "Peer key rejected after the key file is rewritten with CRLF line endings"
+expected_text = "bug"
+
+[[input]]
+id = "issue-36"
+text = "Show the install queue's estimated finish time"
+expected_text = "feature"
+
+[[input]]
+id = "issue-37"
+text = "Is there a way to see which peer answered a request?"
+expected_text = "question"
+
+[[input]]
+id = "issue-38"
+text = "The keys help text says infer keys can manage engines"
+expected_text = "docs"
+
+[[input]]
+id = "issue-39"
+text = "Setup guide never mentions that cogitator init needs a data folder"
+expected_text = "docs"
+
+[[input]]
+id = "issue-40"
+text = "Show tokens per second on each engine card"
+expected_text = "feature"
+
+[[input]]
+id = "issue-41"
+text = "Role chain skips a healthy peer when the first link returns 429"
+expected_text = "bug"
+
+[[input]]
+id = "issue-42"
+text = "Where does Cogitator keep downloaded models on Linux?"
+expected_text = "question"
+
+[[input]]
+id = "issue-43"
+text = "Tray icon stays green when the gateway is down"
+expected_text = "bug"
+
+[[input]]
+id = "issue-44"
+text = "Download restarts from zero after a network drop"
+expected_text = "bug"
+
+[[input]]
+id = "issue-45"
+text = "Gate section does not explain the 300 second quiet period"
+expected_text = "docs"
+
+[[input]]
+id = "issue-46"
+text = "Why does the ledger count a CPU-only engine as zero?"
+expected_text = "question"
+
+[[input]]
+id = "issue-47"
+text = "Embeddings come back with 767 dimensions instead of 768"
+expected_text = "bug"
+
+[[input]]
+id = "issue-48"
+text = "Add a dry-run flag to the installer"
+expected_text = "feature"

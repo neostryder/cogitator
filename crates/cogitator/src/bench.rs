@@ -21,6 +21,20 @@ pub enum Runner {
     /// A shell command from `--command` that prints the answer; for models that are not behind the gateway yet. `--command` turns any
     /// suite with a file per input into a command run.
     Command,
+    /// `/v1/systemone` on a decision model: the input's text is the state and the suite's `labels` are the options of one choice question.
+    /// The answer is the option with the highest probability.
+    Systemone,
+}
+
+impl Runner {
+    /// The runner a `--runner` flag names. Only runners that need nothing beyond text inputs can replace a suite's own.
+    pub fn from_name(name: &str) -> Result<Runner> {
+        match name {
+            "chat" => Ok(Runner::Chat),
+            "systemone" => Ok(Runner::Systemone),
+            other => bail!("--runner takes chat or systemone, not {other}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,6 +66,12 @@ pub struct Suite {
     pub metrics: Vec<String>,
     #[serde(default)]
     pub prompt: Option<String>,
+    /// The question a decision model answers (systemone); the prompt is used when this is left out.
+    #[serde(default)]
+    pub question: Option<String>,
+    /// The options of the decision model's choice question, each with a description (systemone); the keys are the labels the references use.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub voice: Option<String>,
     /// The transcription model that judges a tts run; `--judge` overrides it.
@@ -112,6 +132,23 @@ impl Suite {
         }
         if self.runner == Runner::Chat && self.prompt.is_none() {
             bail!("a chat suite needs a prompt");
+        }
+        if self.runner == Runner::Systemone {
+            self.check_systemone()?;
+        }
+        Ok(())
+    }
+
+    /// A decision run needs the labels and a state (the input's text) for every input.
+    fn check_systemone(&self) -> Result<()> {
+        if self.labels.len() < 2 {
+            bail!("a systemone suite needs a [labels] table with at least two labels");
+        }
+        if self.question.is_none() && self.prompt.is_none() {
+            bail!("a systemone suite needs a question (or a prompt)");
+        }
+        if let Some(missing) = self.inputs.iter().find(|i| i.text.is_none()) {
+            bail!("input {} needs text, which is the state the decision model reads", missing.id);
         }
         Ok(())
     }
@@ -323,6 +360,21 @@ async fn run_chat(gw: &Gateway, suite: &Suite, input: &Input, model: &str) -> Re
     Ok(Output { text, gen_seconds, audio_seconds: None, tokens: resp["usage"]["completion_tokens"].as_u64(), served_by: resp["x_cogitator_model"].as_str().map(String::from) })
 }
 
+async fn run_systemone(gw: &Gateway, suite: &Suite, input: &Input, model: &str) -> Result<Output> {
+    let question = suite.question.as_ref().or(suite.prompt.as_ref()).context("no question")?;
+    let state = input.text.as_deref().unwrap_or_default();
+    let body = json!({
+        "model": model,
+        "state": state,
+        "questions": { "label": { "type": "choice", "instructions": question, "criteria": suite.labels } }
+    });
+    let started = Instant::now();
+    let resp = gw.post("/v1/systemone", &body).await?;
+    let gen_seconds = started.elapsed().as_secs_f64();
+    let text = resp["answers"]["label"]["choice"].as_str().context("the answer had no choice")?.to_string();
+    Ok(Output { text, gen_seconds, audio_seconds: None, tokens: None, served_by: None })
+}
+
 async fn run_asr(gw: &Gateway, suite: &Suite, input: &Input, model: &str) -> Result<Output> {
     let file = input.file.as_deref().unwrap_or_default();
     let path = suite.dir.join(file);
@@ -424,6 +476,8 @@ pub struct RunRecord {
 pub struct RunOptions {
     pub model: String,
     pub command: Option<String>,
+    /// Replaces the suite's runner; `chat` or `systemone`.
+    pub runner: Option<String>,
     pub judge: Option<String>,
     pub quant: Option<String>,
     pub note: Option<String>,
@@ -465,7 +519,14 @@ pub fn results_path(data_dir: &Path) -> PathBuf {
 
 /// Runs every input of a suite on one model. The gateway is needed for every runner except `command`.
 pub async fn run(suite: &Suite, opts: &RunOptions, gw: Option<&Gateway>, data_dir: &Path) -> Result<RunRecord> {
-    let runner = if opts.command.is_some() { Runner::Command } else { suite.runner };
+    let runner = match (&opts.command, &opts.runner) {
+        (Some(_), _) => Runner::Command,
+        (None, Some(name)) => Runner::from_name(name)?,
+        (None, None) => suite.runner,
+    };
+    if runner == Runner::Systemone {
+        suite.check_systemone()?;
+    }
     let judge = opts.judge.clone().or_else(|| suite.judge.clone());
     if runner == Runner::Tts && judge.is_none() {
         bail!("a tts suite needs a judge: pass --judge <transcription model>");
@@ -488,6 +549,7 @@ pub async fn run(suite: &Suite, opts: &RunOptions, gw: Option<&Gateway>, data_di
             Runner::Asr => run_asr(gateway()?, suite, input, &opts.model).await,
             Runner::Tts => run_tts(gateway()?, suite, input, &opts.model, judge.as_deref().unwrap_or_default(), &audio_dir).await,
             Runner::Command => run_command(opts.command.as_deref().unwrap_or_default(), suite, input, &opts.model).await,
+            Runner::Systemone => run_systemone(gateway()?, suite, input, &opts.model).await,
         };
         results.push(match outcome {
             Ok(out) => InputResult {
@@ -752,5 +814,18 @@ mod tests {
         let suite = Suite::load(&write_suite(dir.path(), "")).unwrap();
         let err = run(&suite, &RunOptions { model: "x".into(), ..Default::default() }, None, dir.path()).await.unwrap_err();
         assert!(err.to_string().contains("--command"));
+    }
+
+    #[tokio::test]
+    async fn a_systemone_run_needs_labels_and_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_suite(dir.path(), "prompt = \"Which label?\"");
+        let text = std::fs::read_to_string(&file).unwrap().replace("runner = \"command\"", "runner = \"chat\"");
+        std::fs::write(&file, text).unwrap();
+        let suite = Suite::load(&file).unwrap();
+        let err = run(&suite, &RunOptions { model: "x".into(), runner: Some("systemone".into()), ..Default::default() }, None, dir.path()).await.unwrap_err();
+        assert!(err.to_string().contains("[labels]"), "{err}");
+        let bad = run(&suite, &RunOptions { model: "x".into(), runner: Some("asr".into()), ..Default::default() }, None, dir.path()).await.unwrap_err();
+        assert!(bad.to_string().contains("--runner takes"), "{bad}");
     }
 }

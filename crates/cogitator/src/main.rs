@@ -39,6 +39,45 @@ enum Cmd {
     Installs(InstallsCmd),
     /// Serve the MCP tools over stdio for an AI agent (needs an infer key in COGITATOR_KEY or COGITATOR_KEY_FILE).
     Mcp,
+    /// Compare models on the same inputs: run a suite on a model, then read the comparison.
+    #[command(subcommand)]
+    Bench(BenchCmd),
+}
+
+#[derive(Subcommand)]
+enum BenchCmd {
+    /// List the suites and how many runs each has.
+    Ls {
+        /// The folder of suites: `<dir>/<type>/<suite>/suite.toml`.
+        #[arg(long, default_value = "bench")]
+        dir: PathBuf,
+    },
+    /// Send every input of a suite to one model and record the scores in the data folder's bench/results.jsonl.
+    Run {
+        suite: String,
+        /// The model id to ask (any runner but command), or a name for the run (command).
+        #[arg(long)]
+        model: String,
+        #[arg(long, default_value = "bench")]
+        dir: PathBuf,
+        /// For a command suite: a shell command that prints the answer, with {input} where the file path goes.
+        #[arg(long)]
+        command: Option<String>,
+        /// For a tts suite: the transcription model that listens to the speech.
+        #[arg(long)]
+        judge: Option<String>,
+        /// The quant or precision, recorded with the run.
+        #[arg(long)]
+        quant: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Print the comparison table for a suite.
+    Report {
+        suite: String,
+        #[arg(long, default_value = "bench")]
+        dir: PathBuf,
+    },
 }
 
 #[derive(clap::Args)]
@@ -287,6 +326,31 @@ async fn main() -> Result<()> {
         Cmd::Mcp => {
             let gw = cogitator::client::Gateway::from_env(&cfg.listen)?;
             cogitator::mcp::serve(gw).await?;
+        }
+        Cmd::Bench(BenchCmd::Ls { dir }) => {
+            let records = cogitator::bench::load_records(&cfg.data_dir)?;
+            for s in cogitator::bench::load_suites(&dir)? {
+                let runs = records.iter().filter(|r| r.suite == s.name && r.suite_version == s.version).count();
+                println!("{:<24} {:<10} v{:<3} {:>2} input(s)  {:>3} run(s)  {}", s.name, s.kind, s.version, s.inputs.len(), runs, s.description);
+            }
+        }
+        Cmd::Bench(BenchCmd::Report { suite, dir }) => {
+            let suite = cogitator::bench::find_suite(&dir, &suite)?;
+            print!("{}", cogitator::bench::report(&suite, &cogitator::bench::load_records(&cfg.data_dir)?));
+        }
+        Cmd::Bench(BenchCmd::Run { suite, model, dir, command, judge, quant, note }) => {
+            let suite = cogitator::bench::find_suite(&dir, &suite)?;
+            let gw = if command.is_some() { None } else { Some(cogitator::client::Gateway::from_env(&cfg.listen)?) };
+            let opts = cogitator::bench::RunOptions { model, command, judge, quant, note };
+            let rec = cogitator::bench::run(&suite, &opts, gw.as_ref(), &cfg.data_dir).await?;
+            for r in &rec.inputs {
+                match &r.error {
+                    Some(e) => println!("{:<20} failed: {e}", r.id),
+                    None => println!("{:<20} {}  {:.1}s", r.id, r.scores.iter().map(|(k, v)| format!("{k} {v:.3}")).collect::<Vec<_>>().join("  "), r.seconds),
+                }
+            }
+            println!("{}: {} in {:.1}s, {} failed", rec.model, rec.aggregate.iter().map(|(k, v)| format!("{k} {v:.3}")).collect::<Vec<_>>().join("  "), rec.seconds_total, rec.failed);
+            println!("recorded in {}", cogitator::bench::results_path(&cfg.data_dir).display());
         }
         Cmd::Installs(cmd) => {
             let gw = cogitator::client::Gateway::from_env(&cfg.listen)?;

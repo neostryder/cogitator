@@ -1,0 +1,30 @@
+name = "tts-roundtrip"
+type = "speech"
+version = 1
+runner = "tts"
+description = "Speak six sentences, then let a transcription model listen and score how many words came back right, plus how fast the voice runs against real time."
+metrics = ["wer", "rtf"]
+
+[[input]]
+id = "plain"
+text = "The caravan reached the river at dusk and made camp on the northern bank."
+
+[[input]]
+id = "numbers"
+text = "The rapier costs forty seven gold pieces and weighs eight pounds, while the lantern costs sixty two."
+
+[[input]]
+id = "names"
+text = "Captain Thorne asked Mirelle to carry the letter from Saltmarsh to the Vault of Ashgrove."
+
+[[input]]
+id = "question"
+text = "Why would anyone leave a healing draught unguarded in an open crypt?"
+
+[[input]]
+id = "long"
+text = "When the last torch guttered out, the party agreed that the safest plan was to wait for daylight, share the remaining rope, and cross the ruined bridge one at a time, starting with whoever carried the heaviest shield."
+
+[[input]]
+id = "short"
+text = "Roll for initiative."

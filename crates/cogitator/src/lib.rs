@@ -2,6 +2,7 @@ pub mod access;
 pub mod activity;
 pub mod asr;
 pub mod audio;
+pub mod bench;
 pub mod browse;
 pub mod capabilities;
 pub mod client;

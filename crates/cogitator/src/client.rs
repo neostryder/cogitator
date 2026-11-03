@@ -52,6 +52,18 @@ impl Gateway {
         self.finish(self.http.post(format!("{}{path}", self.base)).bearer_auth(&self.key).json(body)).await
     }
 
+    /// A POST whose answer is a file (generated speech), with its content type.
+    pub async fn post_bytes(&self, path: &str, body: &Value) -> Result<(Vec<u8>, String)> {
+        let resp = self.http.post(format!("{}{path}", self.base)).bearer_auth(&self.key).json(body).send().await.context("the Cogitator gateway did not answer")?;
+        let status = resp.status();
+        let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
+        let bytes = resp.bytes().await?;
+        if !status.is_success() {
+            bail!("{status}: {}", String::from_utf8_lossy(&bytes).chars().take(300).collect::<String>());
+        }
+        Ok((bytes.to_vec(), content_type))
+    }
+
     pub async fn post_form(&self, path: &str, form: reqwest::multipart::Form) -> Result<Value> {
         self.finish(self.http.post(format!("{}{path}", self.base)).bearer_auth(&self.key).multipart(form)).await
     }

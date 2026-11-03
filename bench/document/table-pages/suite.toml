@@ -1,0 +1,22 @@
+name = "table-pages"
+type = "document"
+version = 1
+runner = "chat"
+description = "Read three typeset pages of a 40-row equipment table that continues across pages, with a heading, a note, and a page number on each."
+metrics = ["table_f1", "similarity"]
+prompt = "Read this page and write out everything on it as Markdown. Keep tables as Markdown tables with every row and column, and keep the page number."
+
+[[input]]
+id = "page-1"
+file = "inputs/page_1.png"
+expected = "expected/page_1.txt"
+
+[[input]]
+id = "page-2"
+file = "inputs/page_2.png"
+expected = "expected/page_2.txt"
+
+[[input]]
+id = "page-3"
+file = "inputs/page_3.png"
+expected = "expected/page_3.txt"

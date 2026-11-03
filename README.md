@@ -33,6 +33,7 @@ Machines list each other as peers and call each other's gateways with a key. The
 - [Fleet](docs/fleet.md): the machines, peers, roles, and what happens when a link in a chain fails.
 - [Balancing](docs/balancing.md): how requests are spread and how callers are ranked.
 - [Eviction](docs/eviction.md): what gets unloaded, in what order, and the gate rules.
+- [Bench](docs/bench.md): comparing models of any type on the same inputs, and reading the results.
 
 ## Known gaps
 

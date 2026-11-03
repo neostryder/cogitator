@@ -218,7 +218,8 @@ class CabHost extends View {
         : null;
       return h('tr', null,
         h('td', null, h('span', { class: 'mono' }, m.id)), h('td', null, chip),
-        h('td', { class: 'num' }, m.memory_mb ? mb(m.memory_mb) : 'CPU'),
+        h('td', { class: 'num' }, m.memory_mb ? mb(m.memory_mb) : 'CPU',
+          m.memory_mb && l.budget_mb ? h('div', { class: 'faint', title: `This engine reserves ${mb(m.memory_mb)} of this machine's ${mb(l.budget_mb)} budget.` }, m.memory_mb > l.budget_mb ? 'over the budget' : Math.round(m.memory_mb * 100 / l.budget_mb) + '% of budget') : null),
         h('td', { class: 'num hide-sm' }, m.priority),
         h('td', { class: 'hide-sm' }, m.warm ? h('span', { class: 'chip ok', title: 'Cogitator loads this engine again whenever it is not loaded, so the first request after a gap is not slow.' }, 'kept warm') : ''),
         h('td', { class: 'num hide-sm' }, m.unloads_in_secs != null ? 'unloads in ' + dur(m.unloads_in_secs) : ''),
@@ -474,6 +475,12 @@ class CabActivity extends View {
       h('td', { class: 'hide-sm' }, spark(c.spark, `${c.name}: ${c.hour} requests in the last hour`)),
       h('td', { class: 'num' }, c.hour), h('td', { class: 'num' }, c.total), h('td', { class: 'num' }, c.woke || '-'),
       h('td', { class: 'num' }, c.errors ? h('span', { class: 'chip bad' }, c.errors) : '-'), h('td', { class: 'num hide-sm' }, ago(c.last_ms))));
+    const models = (a.models || []).map((m) => h('tr', null,
+      h('td', null, m.name),
+      h('td', { class: 'num' }, m.total), h('td', { class: 'num' }, m.share_pct + '%'),
+      h('td', { class: 'num' }, m.p50_ms == null ? '-' : ms(m.p50_ms)), h('td', { class: 'num hide-sm' }, m.p95_ms == null ? '-' : ms(m.p95_ms)),
+      h('td', { class: 'num hide-sm' }, m.woke ? `${m.woke}${m.wake_ms == null ? '' : ', ' + ms(m.wake_ms)}` : '-'),
+      h('td', { class: 'num' }, m.errors ? h('span', { class: 'chip bad' }, m.errors) : '-'), h('td', { class: 'num hide-sm' }, ago(m.last_ms))));
     const wakes = a.wakes.map((w) => h('tr', null,
       h('td', { class: 'mono' }, clock(w.at_ms)), h('td', null, w.caller), h('td', null, w.model, w.asked !== w.model ? h('span', { class: 'faint' }, ' (asked for ' + w.asked + ')') : null),
       h('td', { class: 'num' }, ms(w.ms))));
@@ -507,6 +514,9 @@ class CabActivity extends View {
       h('section', { class: 'plate' },
         h('div', { class: 'plate-head' }, h('h2', null, 'Keys'), h('span', { class: 'label' }, 'busiest in the last hour first')),
         table([th('Key'), th('Last hour', 'hide-sm'), th('Hour', 'num'), th('Total', 'num'), th('Woke', 'num'), th('Failed', 'num'), th('Last', 'num hide-sm')], callers, 'No keys have made a request yet.')),
+      h('section', { class: 'plate' },
+        h('div', { class: 'plate-head' }, h('h2', null, 'Models'), h('span', { class: 'label' }, 'who carries the work, most requests first')),
+        table([th('Model'), th('Requests', 'num'), th('Share', 'num'), th('Median', 'num'), th('Slowest 1 in 20', 'num hide-sm'), th('Woke, median', 'num hide-sm'), th('Failed', 'num'), th('Last', 'num hide-sm')], models, 'No request has been answered by a model yet.')),
       h('section', { class: 'plate' },
         h('div', { class: 'plate-head' }, h('h2', null, 'What keeps failing'), h('span', { class: 'label' }, 'failures grouped by cause, most first')),
         table([th('Count', 'num'), th('Asked for'), th('Why'), th('Keys', 'hide-sm'), th('Last', 'num hide-sm')], failures, 'Nothing has failed since the record began.')),

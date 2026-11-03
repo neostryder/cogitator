@@ -43,6 +43,8 @@ pub enum RequestError {
     UnknownModel(String),
     #[error("{0} is already installed")]
     AlreadyInstalled(String),
+    #[error("{title} needs about {need_mb} MB of memory to load and this machine's budget is {budget_mb} MB, so it could never run here; nothing was requested")]
+    DoesNotFit { title: String, need_mb: u64, budget_mb: u64 },
     #[error("no install request {0}")]
     NotFound(String),
     #[error("request {0} is not waiting for a decision")]
@@ -62,10 +64,14 @@ struct Inner {
     client: reqwest::Client,
     requests: Mutex<Vec<InstallRequest>>,
     registrar: Option<Registrar>,
+    budget: Option<Budget>,
 }
 
 /// Called after a download finishes; returns the engine ids it registered.
 pub type Registrar = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+/// Returns the memory budget in MB the machine can load a model into.
+pub type Budget = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 impl InstallQueue {
     pub fn open(data_dir: PathBuf, endpoint: String) -> Self {
@@ -84,7 +90,7 @@ impl InstallQueue {
             })
             .collect();
         let client = reqwest::Client::builder().no_proxy().build().expect("http client");
-        Self { inner: Arc::new(Inner { data_dir, endpoint, client, requests: Mutex::new(requests), registrar: None }) }
+        Self { inner: Arc::new(Inner { data_dir, endpoint, client, requests: Mutex::new(requests), registrar: None, budget: None }) }
     }
 
     /// Runs `registrar` after each finished download so the new model can be served without a restart.
@@ -96,6 +102,21 @@ impl InstallQueue {
             client: i.client.clone(),
             requests: Mutex::new(i.requests.lock().unwrap().clone()),
             registrar: Some(registrar),
+            budget: i.budget.clone(),
+        };
+        Self { inner: Arc::new(inner) }
+    }
+
+    /// Refuses a request for a model that is larger than `budget` before anything is downloaded.
+    pub fn with_budget(self, budget: Budget) -> Self {
+        let i = &self.inner;
+        let inner = Inner {
+            data_dir: i.data_dir.clone(),
+            endpoint: i.endpoint.clone(),
+            client: i.client.clone(),
+            requests: Mutex::new(i.requests.lock().unwrap().clone()),
+            registrar: i.registrar.clone(),
+            budget: Some(budget),
         };
         Self { inner: Arc::new(inner) }
     }
@@ -110,6 +131,12 @@ impl InstallQueue {
         let lock = installer::ModelLock::load(&self.inner.data_dir).map_err(|e| RequestError::Io(e.to_string()))?;
         if lock.models.iter().any(|m| m.catalog.as_deref() == Some(catalog_id)) {
             return Err(RequestError::AlreadyInstalled(catalog_id.to_string()));
+        }
+        if let Some(budget) = &self.inner.budget {
+            let (need_mb, budget_mb) = (entry.memory_mb, budget());
+            if need_mb > budget_mb {
+                return Err(RequestError::DoesNotFit { title: entry.title.clone(), need_mb, budget_mb });
+            }
         }
         let mut reqs = self.inner.requests.lock().unwrap();
         if let Some(open) = reqs.iter().find(|r| r.catalog_id == catalog_id && matches!(r.status, Status::Pending | Status::Approved)) {

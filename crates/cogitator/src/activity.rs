@@ -88,6 +88,15 @@ pub fn outcome_of(status: u16, error: Option<&str>, degraded: bool) -> &'static 
     }
 }
 
+/// The `pct`th percentile of `ms` by nearest rank, or `None` when there are no samples.
+fn percentile(ms: &mut [u64], pct: usize) -> Option<u64> {
+    if ms.is_empty() {
+        return None;
+    }
+    ms.sort_unstable();
+    Some(ms[(ms.len() * pct).div_ceil(100).saturating_sub(1).min(ms.len() - 1)])
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -178,6 +187,39 @@ impl Activity {
             .take(FAILURE_GROUPS)
             .map(|g| serde_json::json!({"count": g.count, "first_ms": g.first_ms, "last_ms": g.last_ms, "callers": g.callers, "sample": g.sample}))
             .collect();
+        // Which models carry the work: each answering model's share of the record and how long its answers take. Wake-ups
+        // include the load, so they are timed apart from the answers that found the engine already running.
+        struct Load {
+            total: u64,
+            errors: u64,
+            woke: u64,
+            last_ms: u64,
+            answered: Vec<u64>,
+            wakes: Vec<u64>,
+        }
+        let mut loads: HashMap<&str, Load> = HashMap::new();
+        for e in events.iter() {
+            let Some(model) = e.model.as_deref() else { continue };
+            let l = loads.entry(model).or_insert(Load { total: 0, errors: 0, woke: 0, last_ms: 0, answered: Vec::new(), wakes: Vec::new() });
+            l.total += 1;
+            l.errors += u64::from(e.status >= 400);
+            l.woke += u64::from(e.woke);
+            l.last_ms = l.last_ms.max(e.at_ms);
+            if e.status < 400 {
+                if e.woke { l.wakes.push(e.ms) } else { l.answered.push(e.ms) }
+            }
+        }
+        let served: u64 = loads.values().map(|l| l.total).sum();
+        let mut loads: Vec<(&str, Load)> = loads.into_iter().collect();
+        loads.sort_by(|a, b| b.1.total.cmp(&a.1.total).then(a.0.cmp(b.0)));
+        let models: Vec<serde_json::Value> = loads
+            .into_iter()
+            .map(|(name, mut l)| {
+                let share = (l.total * 100 + served / 2).checked_div(served).unwrap_or(0);
+                serde_json::json!({"name": name, "total": l.total, "share_pct": share, "errors": l.errors, "woke": l.woke, "last_ms": l.last_ms,
+                    "p50_ms": percentile(&mut l.answered, 50), "p95_ms": percentile(&mut l.answered, 95), "wake_ms": percentile(&mut l.wakes, 50)})
+            })
+            .collect();
         let recent: Vec<&Event> = events.iter().rev().take(RECENT).collect();
         let wakes: Vec<&Event> = events.iter().rev().filter(|e| e.woke).take(WAKES).collect();
         serde_json::json!({
@@ -187,6 +229,7 @@ impl Activity {
             "since_ms": events.front().map(|e| e.at_ms),
             "spark": all.as_slice(),
             "callers": callers,
+            "models": models,
             "failures": failures,
             "recent": recent,
             "wakes": wakes,
@@ -224,6 +267,36 @@ mod tests {
         assert_eq!(spark[BUCKETS - 3], 1);
         assert_eq!(v["wakes"].as_array().unwrap().len(), 1);
         assert_eq!(v["recent"][0]["caller"], "scout", "newest first");
+    }
+
+    #[test]
+    fn each_model_gets_its_share_of_the_work_and_its_own_latency() {
+        let a = Activity::default();
+        let now = 10 * 60 * MINUTE_MS;
+        let ev = |model: &str, ms: u64, status: u16, woke: bool| {
+            let mut e = event(now - 1_000, "augur", status, woke);
+            e.model = Some(model.into());
+            e.ms = ms;
+            a.record(e);
+        };
+        for ms in [10, 20, 30, 40, 100] {
+            ev("gemma-12b", ms, 200, false);
+        }
+        ev("gemma-12b", 4_000, 200, true);
+        ev("gemma-12b", 5, 503, false);
+        ev("qwen-8b", 50, 200, false);
+        a.record({
+            let mut e = event(now - 500, "augur", 404, false);
+            e.model = None;
+            e
+        });
+        let v = a.view(now);
+        let m = v["models"].as_array().unwrap();
+        assert_eq!(m.len(), 2, "a request nothing answered belongs to no model");
+        assert_eq!((m[0]["name"].as_str(), m[0]["total"].as_u64(), m[0]["share_pct"].as_u64()), (Some("gemma-12b"), Some(7), Some(88)));
+        assert_eq!((m[0]["p50_ms"].as_u64(), m[0]["p95_ms"].as_u64(), m[0]["wake_ms"].as_u64()), (Some(30), Some(100), Some(4_000)), "answers are timed apart from the wake-up");
+        assert_eq!((m[0]["errors"].as_u64(), m[0]["woke"].as_u64()), (Some(1), Some(1)));
+        assert_eq!((m[1]["name"].as_str(), m[1]["share_pct"].as_u64(), m[1]["wake_ms"].is_null()), (Some("qwen-8b"), Some(13), true));
     }
 
     #[test]

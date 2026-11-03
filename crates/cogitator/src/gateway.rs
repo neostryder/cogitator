@@ -114,12 +114,14 @@ impl KeyCache {
 
 pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, cogitator_core::keys::KeyError> {
     let registrar = manager.clone();
+    let budgeter = manager.clone();
     let media = MediaQueue::open(manager.clone());
     let sources = crate::sources::SourceClient::for_manager(&manager).ok().map(Arc::new);
     let profiles = crate::profiles::ProfileService::open(manager.clone());
     let samples = crate::samples::SampleService::open(&manager, media.clone());
     let installs = InstallQueue::open(manager.data_dir().to_path_buf(), installer::hf_endpoint())
-        .with_registrar(Arc::new(move || registrar.register_installed()));
+        .with_registrar(Arc::new(move || registrar.register_installed()))
+        .with_budget(Arc::new(move || budgeter.view().budget_mb));
     Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default(), media, sources, profiles, samples, access: None })
 }
 
@@ -646,6 +648,7 @@ fn request_error(e: RequestError) -> Response {
     let (status, code) = match &e {
         RequestError::UnknownModel(_) => (StatusCode::NOT_FOUND, "unknown_model"),
         RequestError::AlreadyInstalled(_) => (StatusCode::CONFLICT, "already_installed"),
+        RequestError::DoesNotFit { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "does_not_fit"),
         RequestError::NotFound(_) => (StatusCode::NOT_FOUND, "request_not_found"),
         RequestError::NotPending(_) => (StatusCode::CONFLICT, "not_pending"),
         RequestError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "install_error"),

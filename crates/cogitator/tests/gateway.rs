@@ -852,6 +852,23 @@ async fn installs_are_requested_by_agents_and_decided_by_the_owner() {
     h.finish().await;
 }
 
+#[tokio::test]
+async fn a_model_larger_than_the_memory_budget_is_refused_before_anything_downloads() {
+    let dir = std::env::temp_dir().join(format!("cogitator-fit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let small = cogitator::installs::InstallQueue::open(dir.clone(), "http://127.0.0.1:9".into()).with_budget(std::sync::Arc::new(|| 6000));
+    let err = small.request("gemma-4-12b-it-qat", "tester").unwrap_err();
+    assert!(matches!(err, cogitator::installs::RequestError::DoesNotFit { need_mb: 8200, budget_mb: 6000, .. }), "{err}");
+    assert!(err.to_string().contains("8200 MB") && err.to_string().contains("6000 MB"), "{err}");
+    assert!(small.list().is_empty(), "a refused request leaves no entry in the queue");
+    assert!(small.request("gemma-4-e2b-it-qat", "tester").is_ok(), "a 4000 MB model fits a 6000 MB budget");
+    let roomy = cogitator::installs::InstallQueue::open(dir.clone(), "http://127.0.0.1:9".into()).with_budget(std::sync::Arc::new(|| 10_000));
+    assert!(roomy.request("gemma-4-12b-it-qat", "tester").is_ok());
+    let cpu = cogitator::installs::InstallQueue::open(dir.clone(), "http://127.0.0.1:9".into()).with_budget(std::sync::Arc::new(|| 0));
+    assert!(cpu.request("nomic-embed-text-v1.5", "tester").is_ok(), "a CPU embedder reserves no memory and always fits");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 async fn rpc(gw: &cogitator::client::Gateway, method: &str, params: Value) -> Value {
     let msg = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
     cogitator::mcp::handle(gw, &msg).await.expect("a response")

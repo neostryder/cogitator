@@ -22,6 +22,8 @@ A gated engine on a desktop loads only when the machine can spare it. A load is 
 
 A refused request moves to the next chain member. While a game runs or a pause holds, a watcher also unloads idle gated engines, and with `notify` on it shows a notice if the person comes back while one is still loaded. A machine set up with `cogitator init --gated` gates every engine, so a game empties its GPU and the machine leaves the fleet roster until the game exits.
 
+An install request (`POST /v1/cogitator/installs`) for a catalog model whose memory (`memory_mb` in the catalog) exceeds this machine's ledger budget is refused at once with HTTP 422 and the code `does_not_fit`. The error names the memory the model needs and the budget, and nothing is queued or downloaded. A model that reserves no memory, such as a CPU embedder, always passes this check. Under each engine's memory figure, the cabinet's Engines table shows that engine's share of the budget, or "over the budget" for an engine that can never load on this machine.
+
 ## Warm engines
 
 A warm engine is the last to be unloaded and the first to come back. Any caller that is not background work can evict an idle warm engine, and the warm keeper loads it again as soon as memory is free. After a manual unload the keeper leaves that engine alone for 15 minutes.

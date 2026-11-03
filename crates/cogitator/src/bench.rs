@@ -153,6 +153,11 @@ impl Suite {
         Ok(())
     }
 
+    /// A suite whose only labels are `true` and `false` asks a yes-or-no question, which a decision model answers as a probability.
+    fn is_noul(&self) -> bool {
+        self.labels.len() == 2 && self.labels.contains_key("true") && self.labels.contains_key("false")
+    }
+
     fn reference(&self, input: &Input) -> Result<Option<String>> {
         if let Some(t) = &input.expected_text {
             return Ok(Some(t.clone()));
@@ -360,18 +365,32 @@ async fn run_chat(gw: &Gateway, suite: &Suite, input: &Input, model: &str) -> Re
     Ok(Output { text, gen_seconds, audio_seconds: None, tokens: resp["usage"]["completion_tokens"].as_u64(), served_by: resp["x_cogitator_model"].as_str().map(String::from) })
 }
 
+/// A yes-or-no answer as a label: the probability of true at or above one half reads as true.
+fn noul_label(p: f64) -> &'static str {
+    if p >= 0.5 { "true" } else { "false" }
+}
+
 async fn run_systemone(gw: &Gateway, suite: &Suite, input: &Input, model: &str) -> Result<Output> {
     let question = suite.question.as_ref().or(suite.prompt.as_ref()).context("no question")?;
-    let state = input.text.as_deref().unwrap_or_default();
+    let text_state = input.text.as_deref().unwrap_or_default();
+    // A pilot's state is a JSON object; send it as one, since the adapters were trained on that shape.
+    let state = serde_json::from_str::<Value>(text_state).ok().filter(|v| v.is_object() || v.is_array()).unwrap_or_else(|| json!(text_state));
+    let noul = suite.is_noul();
+    let kind = if noul { "noul" } else { "choice" };
     let body = json!({
         "model": model,
         "state": state,
-        "questions": { "label": { "type": "choice", "instructions": question, "criteria": suite.labels } }
+        "questions": { "label": { "type": kind, "instructions": question, "criteria": suite.labels } }
     });
     let started = Instant::now();
     let resp = gw.post("/v1/systemone", &body).await?;
     let gen_seconds = started.elapsed().as_secs_f64();
-    let text = resp["answers"]["label"]["choice"].as_str().context("the answer had no choice")?.to_string();
+    let text = if noul {
+        let p = resp["answers"]["label"]["noul"].as_f64().context("the answer had no probability")?;
+        noul_label(p).to_string()
+    } else {
+        resp["answers"]["label"]["choice"].as_str().context("the answer had no choice")?.to_string()
+    };
     Ok(Output { text, gen_seconds, audio_seconds: None, tokens: None, served_by: None })
 }
 
@@ -814,6 +833,12 @@ mod tests {
         let suite = Suite::load(&write_suite(dir.path(), "")).unwrap();
         let err = run(&suite, &RunOptions { model: "x".into(), ..Default::default() }, None, dir.path()).await.unwrap_err();
         assert!(err.to_string().contains("--command"));
+    }
+
+    #[test]
+    fn a_probability_of_true_reads_at_one_half() {
+        assert_eq!(noul_label(0.5), "true");
+        assert_eq!(noul_label(0.49), "false");
     }
 
     #[tokio::test]

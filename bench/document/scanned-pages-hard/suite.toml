@@ -1,0 +1,37 @@
+name = "scanned-pages-hard"
+type = "document"
+version = 1
+runner = "chat"
+description = "The three table pages of table-pages after six harsher kinds of damage: a steep phone photo in shadow, a washed-out 6.5 degree skew, a fold crease with glare, a small motion-blurred capture, a photo on a dark desk, and a bleed-through photocopy."
+metrics = ["table_f1", "similarity"]
+prompt = "Read this page and write out everything on it as Markdown. Keep tables as Markdown tables with every row and column, and keep the page number."
+
+[[input]]
+id = "steep-photo"
+file = "inputs/page_1.jpg"
+expected = "expected/page_1.txt"
+
+[[input]]
+id = "washed-skew"
+file = "inputs/page_2.jpg"
+expected = "expected/page_2.txt"
+
+[[input]]
+id = "crease-glare"
+file = "inputs/page_3.jpg"
+expected = "expected/page_3.txt"
+
+[[input]]
+id = "tiny-blur"
+file = "inputs/page_4.jpg"
+expected = "expected/page_4.txt"
+
+[[input]]
+id = "desk-photo"
+file = "inputs/page_5.jpg"
+expected = "expected/page_5.txt"
+
+[[input]]
+id = "bleed-copy"
+file = "inputs/page_6.jpg"
+expected = "expected/page_6.txt"

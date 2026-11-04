@@ -1,0 +1,18 @@
+Chapter 4: Equipment
+The table below continues across pages. Costs are in gold pieces.
+Item | Name | Cost | Weight   (continued)
+Item 15 | Crowbar | 25 gp | 1 lb
+Item 16 | Rapier | 62 gp | 8 lb
+Item 17 | Longbow | 99 gp | 15 lb
+Item 18 | Shield | 46 gp | 7 lb
+Item 19 | Torch | 83 gp | 14 lb
+Item 20 | Rope | 30 gp | 6 lb
+Item 21 | Healing draught | 67 gp | 13 lb
+Item 22 | Lantern | 14 gp | 5 lb
+Item 23 | Crowbar | 51 gp | 12 lb
+Item 24 | Rapier | 88 gp | 4 lb
+Item 25 | Longbow | 35 gp | 11 lb
+Item 26 | Shield | 72 gp | 3 lb
+Item 27 | Torch | 19 gp | 10 lb
+Item 28 | Rope | 56 gp | 2 lb
+Page 2

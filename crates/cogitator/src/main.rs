@@ -286,7 +286,7 @@ async fn main() -> Result<()> {
             let manifest = Manifest::bundled();
             let found = cogitator::inventory::scan(&cfg.data_dir, &manifest, &cfg.engines);
             let client = http_client()?;
-            let mut newest: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+            let mut newest: std::collections::HashMap<String, Result<String, String>> = std::collections::HashMap::new();
             if upstream {
                 for engine in found.iter().map(|i| i.engine.clone()).collect::<std::collections::BTreeSet<_>>() {
                     let tag = cogitator::inventory::latest_upstream(&client, &engine).await;
@@ -296,7 +296,7 @@ async fn main() -> Result<()> {
             println!("{:<15} {:<20} {:<12} {:<7} {:<22} {}", "engine", "version", "variant", "pinned", "used by", if upstream { "newest upstream" } else { "" });
             for i in &found {
                 let used = if i.used_by.is_empty() { "-".to_string() } else { i.used_by.join(",") };
-                let tag = newest.get(&i.engine).map(|t| t.clone().unwrap_or_else(|| "unknown".into())).unwrap_or_default();
+                let tag = newest.get(&i.engine).map(|t| t.clone().unwrap_or_else(|why| format!("unknown ({why})"))).unwrap_or_default();
                 println!("{:<15} {:<20} {:<12} {:<7} {:<22} {}", i.engine, i.version, i.variant, if i.pinned { "yes" } else { "no" }, used, tag);
             }
         }

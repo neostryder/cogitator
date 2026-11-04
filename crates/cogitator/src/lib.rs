@@ -21,6 +21,7 @@ pub mod icon;
 pub mod init;
 pub mod installer;
 pub mod inventory;
+pub mod updater;
 pub mod installs;
 pub mod jobobject;
 pub mod manager;

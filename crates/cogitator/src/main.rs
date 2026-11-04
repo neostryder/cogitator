@@ -152,6 +152,8 @@ enum EnginesCmd {
         #[arg(long)]
         upstream: bool,
     },
+    /// Show what the newest upstream release of each pinned engine would change: which builds have a matching, digest-verified asset. Installs nothing.
+    Updates,
 }
 
 #[derive(Subcommand)]
@@ -298,6 +300,32 @@ async fn main() -> Result<()> {
                 let used = if i.used_by.is_empty() { "-".to_string() } else { i.used_by.join(",") };
                 let tag = newest.get(&i.engine).map(|t| t.clone().unwrap_or_else(|why| format!("unknown ({why})"))).unwrap_or_default();
                 println!("{:<15} {:<20} {:<12} {:<7} {:<22} {}", i.engine, i.version, i.variant, if i.pinned { "yes" } else { "no" }, used, tag);
+            }
+        }
+        Cmd::Engines(EnginesCmd::Updates) => {
+            let manifest = Manifest::bundled();
+            let client = http_client()?;
+            let platform = cogitator_core::manifest::host_platform();
+            for spec in &manifest.engines {
+                match cogitator::inventory::newest_release(&client, &spec.id).await {
+                    Err(why) => println!("{:<15} {:<20} cannot check: {why}", spec.id, spec.version),
+                    Ok(release) => {
+                        let c = cogitator::updater::candidate(spec, &release);
+                        let kind = if c.prerelease { " (pre-release)" } else { "" };
+                        if c.to == c.from {
+                            println!("{:<15} {:<20} up to date", spec.id, spec.version);
+                            continue;
+                        }
+                        println!("{:<15} {:<20} -> {}{kind}", spec.id, spec.version, c.to);
+                        let mut seen = std::collections::BTreeSet::new();
+                        for (pinned, _) in &c.matches {
+                            if seen.insert((pinned.platform.clone(), pinned.variant.clone())) {
+                                let here = if pinned.platform == platform { " (this machine)" } else { "" };
+                                println!("    {:<18} {:<10} {}{here}", pinned.platform, pinned.variant, if c.build_ready(&pinned.platform, &pinned.variant) { "ready" } else { "no complete match" });
+                            }
+                        }
+                    }
+                }
             }
         }
         Cmd::Engines(EnginesCmd::Install { id, variant }) => {

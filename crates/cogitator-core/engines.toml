@@ -59,17 +59,18 @@ only = []
 
 [[engine]]
 id = "transcribe-cpp"
-version = "v0.3.1"
+version = "v0.4.1"
 binary = "transcribe.dll"
 
 [[engine.artifact]]
 platform = "windows-x86_64"
 variant = "cuda"
-name = "transcribe-native-0.3.1-windows-x86_64-cuda.tar.gz"
-url = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.3.1/transcribe-native-0.3.1-windows-x86_64-cuda.tar.gz"
-sha256 = "8212f8ee472cd87e027317b50c8705d947f7e8ef209061b5a6ccc2748556422a"
-size = 200583487
+name = "transcribe-native-0.4.1-windows-x86_64-cuda.tar.gz"
+url = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.4.1/transcribe-native-0.4.1-windows-x86_64-cuda.tar.gz"
+sha256 = "ba43fb21a3fe0ab2630e0614fbd742e039c389c68ad10fe23aca903f986adc5b"
+size = 202587464
 unpack = "targz"
+only = []
 
 # The CUDA backend imports the CUDA 12 runtime, which NVIDIA publishes as separate redistributable archives
 # (the hashes are the ones in NVIDIA's redistrib_12.9.2.json). Only the three DLLs the backend needs are kept.
@@ -96,85 +97,93 @@ only = ["cublas64_12.dll", "cublasLt64_12.dll"]
 [[engine.artifact]]
 platform = "windows-x86_64"
 variant = "vulkan"
-name = "transcribe-native-0.3.1-windows-x86_64-cpu-vulkan.tar.gz"
-url = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.3.1/transcribe-native-0.3.1-windows-x86_64-cpu-vulkan.tar.gz"
-sha256 = "d06229a1e854f0cbbf90cb547bb6c7dd14d9bab16ca53b808493ad8eaa55ffa6"
-size = 17449854
+name = "transcribe-native-0.4.1-windows-x86_64-cpu-vulkan.tar.gz"
+url = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.4.1/transcribe-native-0.4.1-windows-x86_64-cpu-vulkan.tar.gz"
+sha256 = "272eb97795048ccb557c85bb9dd44c9e530e1c928443114c39816a8a5f76269d"
+size = 18052295
 unpack = "targz"
+only = []
 
 # The Linux build with the Vulkan backend runs on NVIDIA, AMD and Intel without a CUDA runtime. The CUDA archive of the same
 # release needs xz-packed NVIDIA redistributables, which the installer does not unpack yet.
 [[engine.artifact]]
 platform = "linux-x86_64"
 variant = "vulkan"
-name = "transcribe-native-0.3.1-linux-x86_64-cpu-vulkan.tar.gz"
-url = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.3.1/transcribe-native-0.3.1-linux-x86_64-cpu-vulkan.tar.gz"
-sha256 = "7656cd88b563d79af4e483400aebd149c50aad2c3b20ced1f5a06ce1e50f435a"
-size = 21633824
+name = "transcribe-native-0.4.1-linux-x86_64-cpu-vulkan.tar.gz"
+url = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.4.1/transcribe-native-0.4.1-linux-x86_64-cpu-vulkan.tar.gz"
+sha256 = "4b58e80c63d7f2b531b4e844b94c0703593f48a5be6afd829389cdda14a13edf"
+size = 22561707
 unpack = "targz"
+only = []
 
 # The macOS build ships Metal and CPU backends; Apple Silicon only (an Intel Mac would need the x86_64 CPU build).
 [[engine.artifact]]
 platform = "macos-aarch64"
 variant = "metal"
-name = "transcribe-native-0.3.1-macos-arm64-metal.tar.gz"
-url = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.3.1/transcribe-native-0.3.1-macos-arm64-metal.tar.gz"
-sha256 = "904adfa090946c1f4902e7117c03cf245e45c041a370c2ea5547eccf8d00126f"
-size = 1811963
+name = "transcribe-native-0.4.1-macos-arm64-metal.tar.gz"
+url = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.4.1/transcribe-native-0.4.1-macos-arm64-metal.tar.gz"
+sha256 = "7369e36dc2a5fc5d52eee5766fa03ad22d3f533c8688bf1deccf3ffdc202ea24"
+size = 2491746
 unpack = "targz"
+only = []
 
 # stable-diffusion.cpp: one ggml runtime for image and video diffusion models (Qwen-Image 2.1, FLUX.3 Klein, MOSS-Image,
 # LTX-2.5, Wan2.2 and more). Cogitator runs its `sd-server` the way it runs llama-server and talks to the async job API under
-# /sdcpp/v1. Digests are the ones GitHub shows for the master-995-fd21ecf release assets, and the Linux Vulkan one was
+# /sdcpp/v1. Digests are the ones GitHub shows for the master-1047-984eb06 release assets, and the Linux Vulkan one was
 # confirmed against the downloaded file. The Windows CUDA build needs the separate CUDA runtime archive.
 [[engine]]
 id = "sd-cpp"
-version = "master-995-fd21ecf"
+version = "master-1047-984eb06"
 binary = "sd-server"
 
 [[engine.artifact]]
 platform = "windows-x86_64"
 variant = "cuda12"
-name = "sd-master-fd21ecf-bin-win-cuda12-x64.zip"
-url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-995-fd21ecf/sd-master-fd21ecf-bin-win-cuda12-x64.zip"
-sha256 = "959063b5bdd3b7780d4ae0023adc47a6e0f4cea2d36f9f6585336341259cdb18"
-size = 343780980
+name = "sd-master-984eb06-bin-win-cuda12-x64.zip"
+url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1047-984eb06/sd-master-984eb06-bin-win-cuda12-x64.zip"
+sha256 = "d21008534fd7ec8d4bb0bde78c728530a819a510654ba9c04bd279dab40ac8ab"
+size = 362084003
 unpack = "zip"
+only = []
 
 [[engine.artifact]]
 platform = "windows-x86_64"
 variant = "cuda12"
 name = "cudart-sd-bin-win-cu12-x64.zip"
-url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-995-fd21ecf/cudart-sd-bin-win-cu12-x64.zip"
+url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1047-984eb06/cudart-sd-bin-win-cu12-x64.zip"
 sha256 = "fe20366827d357c00797eebb58244dddab7fd9a348d70090c3871004c320f38d"
 size = 563452046
 unpack = "zip"
+only = []
 
 [[engine.artifact]]
 platform = "windows-x86_64"
 variant = "vulkan"
-name = "sd-master-fd21ecf-bin-win-vulkan-x64.zip"
-url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-995-fd21ecf/sd-master-fd21ecf-bin-win-vulkan-x64.zip"
-sha256 = "5cbc57846997511da8d2d18748eb83b85e58e2ed9879668cc81117da2c315544"
-size = 29516145
+name = "sd-master-984eb06-bin-win-vulkan-x64.zip"
+url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1047-984eb06/sd-master-984eb06-bin-win-vulkan-x64.zip"
+sha256 = "2c1bc233e580c430e51b65f4683abc6833434052aaaec90136a09ba1a46f9878"
+size = 29805929
 unpack = "zip"
+only = []
 
 # The Linux Vulkan build runs on NVIDIA, AMD and Intel without a CUDA runtime.
 [[engine.artifact]]
 platform = "linux-x86_64"
 variant = "vulkan"
-name = "sd-master-fd21ecf-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip"
-url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-995-fd21ecf/sd-master-fd21ecf-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip"
-sha256 = "e7c6732da6c5d35eae5c592805a9f888cfc1921c3d3f98239e9f36009af6b6a3"
-size = 36888600
+name = "sd-master-984eb06-bin-Linux-Ubuntu-26.04-x86_64-vulkan.zip"
+url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1047-984eb06/sd-master-984eb06-bin-Linux-Ubuntu-26.04-x86_64-vulkan.zip"
+sha256 = "75eb0cd7fd197f3cc0dcc326767e4eb961ceca21933909fc8affe97e91cc8b86"
+size = 41507667
 unpack = "zip"
+only = []
 
 # Apple Silicon; the zip name carries the macOS version it was built on.
 [[engine.artifact]]
 platform = "macos-aarch64"
 variant = "metal"
-name = "sd-master-fd21ecf-bin-Darwin-macOS-26.6.2-arm64.zip"
-url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-995-fd21ecf/sd-master-fd21ecf-bin-Darwin-macOS-26.6.2-arm64.zip"
-sha256 = "3ee05d3f230b124834d2e67df7915017ef9b7ded9d811f72b8d5124fa93a4dd3"
-size = 36882788
+name = "sd-master-984eb06-bin-Darwin-macOS-26.6.2-arm64.zip"
+url = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1047-984eb06/sd-master-984eb06-bin-Darwin-macOS-26.6.2-arm64.zip"
+sha256 = "857a2178db0a745ce841eb9526201605dc7c05a9fb6dd1b50fac6ccf6fbc93a6"
+size = 37651339
 unpack = "zip"
+only = []

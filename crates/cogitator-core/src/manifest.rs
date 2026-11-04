@@ -121,6 +121,12 @@ pub fn binary_file_name(binary: &str, os: &str) -> String {
     if os == "windows" && !binary.ends_with(".exe") { format!("{binary}.exe") } else { binary.to_string() }
 }
 
+/// The first variant `spec` lists for this machine's platform, if it has any.
+pub fn host_platform_first_variant(spec: &EngineSpec) -> Option<String> {
+    let platform = host_platform();
+    spec.artifacts.iter().find(|a| a.platform == platform).map(|a| a.variant.clone())
+}
+
 impl EngineSpec {
     /// The artifacts to install for a platform. With no variant given, the first variant listed for it wins.
     pub fn select(&self, platform: &str, variant: Option<&str>) -> Result<Vec<&Artifact>, ManifestError> {

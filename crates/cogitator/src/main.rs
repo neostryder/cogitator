@@ -152,6 +152,15 @@ enum EnginesCmd {
         #[arg(long)]
         upstream: bool,
     },
+    /// Download the newest release of one engine next to the build in use, check its hashes against the release feed, and smoke-test it. With --switch, also repoint this config at it (a backup is kept); restart the service afterwards.
+    Stage {
+        id: String,
+        /// The hardware variant to stage; default is the one this machine runs now.
+        #[arg(long)]
+        variant: Option<String>,
+        #[arg(long)]
+        switch: bool,
+    },
     /// Show what the newest upstream release of each pinned engine would change: which builds have a matching, digest-verified asset. Installs nothing.
     Updates {
         /// Print the catalog entry for this engine at the newest release (only the builds with a complete match), ready to paste into engines.toml.
@@ -304,6 +313,47 @@ async fn main() -> Result<()> {
                 let used = if i.used_by.is_empty() { "-".to_string() } else { i.used_by.join(",") };
                 let tag = newest.get(&i.engine).map(|t| t.clone().unwrap_or_else(|why| format!("unknown ({why})"))).unwrap_or_default();
                 println!("{:<15} {:<20} {:<12} {:<7} {:<22} {}", i.engine, i.version, i.variant, if i.pinned { "yes" } else { "no" }, used, tag);
+            }
+        }
+        Cmd::Engines(EnginesCmd::Stage { id, variant, switch }) => {
+            let manifest = Manifest::bundled();
+            let client = http_client()?;
+            let spec = manifest.engine(&id)?;
+            let release = cogitator::inventory::newest_release_cached(&client, &cfg.data_dir, &id).await.map_err(|why| anyhow::anyhow!(why))?;
+            let found = cogitator::inventory::scan(&cfg.data_dir, &manifest, &cfg.engines);
+            let in_use: Vec<&cogitator::inventory::Installed> = found.iter().filter(|i| i.engine == id && !i.used_by.is_empty()).collect();
+            let variant = match variant.or_else(|| in_use.first().map(|i| i.variant.clone())) {
+                Some(v) => v,
+                None => cogitator_core::manifest::host_platform_first_variant(spec).ok_or_else(|| anyhow::anyhow!("{id} has no build for this machine"))?,
+            };
+            let staged = cogitator::updater::stage(&client, &cfg.data_dir, spec, &release, &variant, &show_progress).await.map_err(|why| anyhow::anyhow!(why))?;
+            eprintln!();
+            println!("{} {} -> {} ({}): {}{}", staged.engine, staged.from, staged.to, staged.variant, staged.dir.display(), if staged.already { " (already on disk)" } else { "" });
+            match &staged.smoke {
+                Ok(line) => println!("smoke test passed: {line}"),
+                Err(why) => println!("smoke test FAILED: {why}"),
+            }
+            if switch {
+                if staged.smoke.is_err() {
+                    anyhow::bail!("not switching: the staged build failed its smoke test");
+                }
+                let text = std::fs::read_to_string(&cli.config)?;
+                let mut next = text.clone();
+                let mut changed = 0;
+                for old in in_use.iter().filter(|i| i.dir != staged.dir) {
+                    let (t, n) = cogitator::updater::repoint(&next, &old.dir.to_string_lossy(), &staged.dir.to_string_lossy());
+                    next = t;
+                    changed += n;
+                }
+                if changed == 0 {
+                    println!("nothing in {} points at an older build; nothing switched", cli.config.display());
+                } else {
+                    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+                    let backup = cli.config.with_extension(format!("toml.bak-{stamp}"));
+                    std::fs::write(&backup, &text)?;
+                    std::fs::write(&cli.config, next)?;
+                    println!("switched {changed} path(s); the old config is at {}. Restart the service to use the new build; to roll back, put that file back.", backup.display());
+                }
             }
         }
         Cmd::Engines(EnginesCmd::Updates { emit }) => {

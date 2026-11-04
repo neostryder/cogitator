@@ -153,6 +153,11 @@ enum EnginesCmd {
         upstream: bool,
     },
     /// Download the newest release of one engine next to the build in use, check its hashes against the release feed, and smoke-test it. With --switch, also repoint this config at it (a backup is kept); restart the service afterwards.
+    /// Stage and (with --switch) switch every engine this config uses; exit code 10 when a switch happened, so a wrapper can restart.
+    Auto {
+        #[arg(long)]
+        switch: bool,
+    },
     Stage {
         id: String,
         /// The hardware variant to stage; default is the one this machine runs now.
@@ -255,6 +260,52 @@ fn init_logging(cfg: &Config, to_file: bool) {
     tracing_subscriber::fmt::init();
 }
 
+/// Stages the newest build of one engine in the variant this machine runs, and with `switch` repoints the config at it.
+/// Returns how many config paths changed.
+async fn stage_engine(config: &std::path::Path, cfg: &cogitator_core::config::Config, client: &reqwest::Client, id: &str, variant: Option<String>, switch: bool) -> Result<usize> {
+    let manifest = Manifest::bundled();
+    let spec = manifest.engine(id)?;
+    let release = cogitator::inventory::newest_release_cached(client, &cfg.data_dir, id).await.map_err(|why| anyhow::anyhow!(why))?;
+    let found = cogitator::inventory::scan(&cfg.data_dir, &manifest, &cfg.engines);
+    let in_use: Vec<&cogitator::inventory::Installed> = found.iter().filter(|i| i.engine == id && !i.used_by.is_empty()).collect();
+    let variant = match variant.or_else(|| in_use.first().map(|i| i.variant.clone())) {
+        Some(v) => v,
+        None => cogitator_core::manifest::host_platform_first_variant(spec).ok_or_else(|| anyhow::anyhow!("{id} has no build for this machine"))?,
+    };
+    let staged = cogitator::updater::stage(client, &cfg.data_dir, spec, &release, &variant, &show_progress).await.map_err(|why| anyhow::anyhow!(why))?;
+    eprintln!();
+    println!("{} {} -> {} ({}): {}{}", staged.engine, staged.from, staged.to, staged.variant, staged.dir.display(), if staged.already { " (already on disk)" } else { "" });
+    match &staged.smoke {
+        Ok(line) => println!("smoke test passed: {line}"),
+        Err(why) => println!("smoke test FAILED: {why}"),
+    }
+    let mut changed_total = 0;
+    if switch {
+        if staged.smoke.is_err() {
+            anyhow::bail!("not switching: the staged build failed its smoke test");
+        }
+        let text = std::fs::read_to_string(config)?;
+        let mut next = text.clone();
+        let mut changed = 0;
+        for old in in_use.iter().filter(|i| i.dir != staged.dir) {
+            let (t, n) = cogitator::updater::repoint(&next, &old.dir.to_string_lossy(), &staged.dir.to_string_lossy());
+            next = t;
+            changed += n;
+        }
+        if changed == 0 {
+            println!("nothing in {} points at an older build; nothing switched", config.display());
+        } else {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+            let backup = config.with_extension(format!("toml.bak-{stamp}"));
+            std::fs::write(&backup, &text)?;
+            std::fs::write(config, next)?;
+            changed_total = changed;
+        println!("switched {changed} path(s); the old config is at {}. Restart the service to use the new build; to roll back, put that file back.", backup.display());
+        }
+    }
+    Ok(changed_total)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -316,44 +367,25 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Engines(EnginesCmd::Stage { id, variant, switch }) => {
+            let client = http_client()?;
+            stage_engine(&cli.config, &cfg, &client, &id, variant, switch).await?;
+        }
+        Cmd::Engines(EnginesCmd::Auto { switch }) => {
             let manifest = Manifest::bundled();
             let client = http_client()?;
-            let spec = manifest.engine(&id)?;
-            let release = cogitator::inventory::newest_release_cached(&client, &cfg.data_dir, &id).await.map_err(|why| anyhow::anyhow!(why))?;
             let found = cogitator::inventory::scan(&cfg.data_dir, &manifest, &cfg.engines);
-            let in_use: Vec<&cogitator::inventory::Installed> = found.iter().filter(|i| i.engine == id && !i.used_by.is_empty()).collect();
-            let variant = match variant.or_else(|| in_use.first().map(|i| i.variant.clone())) {
-                Some(v) => v,
-                None => cogitator_core::manifest::host_platform_first_variant(spec).ok_or_else(|| anyhow::anyhow!("{id} has no build for this machine"))?,
-            };
-            let staged = cogitator::updater::stage(&client, &cfg.data_dir, spec, &release, &variant, &show_progress).await.map_err(|why| anyhow::anyhow!(why))?;
-            eprintln!();
-            println!("{} {} -> {} ({}): {}{}", staged.engine, staged.from, staged.to, staged.variant, staged.dir.display(), if staged.already { " (already on disk)" } else { "" });
-            match &staged.smoke {
-                Ok(line) => println!("smoke test passed: {line}"),
-                Err(why) => println!("smoke test FAILED: {why}"),
+            let ids: std::collections::BTreeSet<String> = found.iter().filter(|i| !i.used_by.is_empty()).map(|i| i.engine.clone()).collect();
+            let mut switched = 0;
+            for id in ids {
+                println!("== {id}");
+                match stage_engine(&cli.config, &cfg, &client, &id, None, switch).await {
+                    Ok(n) => switched += n,
+                    Err(why) => println!("skipped: {why}"),
+                }
             }
-            if switch {
-                if staged.smoke.is_err() {
-                    anyhow::bail!("not switching: the staged build failed its smoke test");
-                }
-                let text = std::fs::read_to_string(&cli.config)?;
-                let mut next = text.clone();
-                let mut changed = 0;
-                for old in in_use.iter().filter(|i| i.dir != staged.dir) {
-                    let (t, n) = cogitator::updater::repoint(&next, &old.dir.to_string_lossy(), &staged.dir.to_string_lossy());
-                    next = t;
-                    changed += n;
-                }
-                if changed == 0 {
-                    println!("nothing in {} points at an older build; nothing switched", cli.config.display());
-                } else {
-                    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-                    let backup = cli.config.with_extension(format!("toml.bak-{stamp}"));
-                    std::fs::write(&backup, &text)?;
-                    std::fs::write(&cli.config, next)?;
-                    println!("switched {changed} path(s); the old config is at {}. Restart the service to use the new build; to roll back, put that file back.", backup.display());
-                }
+            if switched > 0 {
+                println!("{switched} path(s) switched in total; restart the service to use the new builds.");
+                std::process::exit(10);
             }
         }
         Cmd::Engines(EnginesCmd::Updates { emit }) => {

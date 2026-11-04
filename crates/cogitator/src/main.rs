@@ -153,7 +153,11 @@ enum EnginesCmd {
         upstream: bool,
     },
     /// Show what the newest upstream release of each pinned engine would change: which builds have a matching, digest-verified asset. Installs nothing.
-    Updates,
+    Updates {
+        /// Print the catalog entry for this engine at the newest release (only the builds with a complete match), ready to paste into engines.toml.
+        #[arg(long)]
+        emit: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -302,10 +306,21 @@ async fn main() -> Result<()> {
                 println!("{:<15} {:<20} {:<12} {:<7} {:<22} {}", i.engine, i.version, i.variant, if i.pinned { "yes" } else { "no" }, used, tag);
             }
         }
-        Cmd::Engines(EnginesCmd::Updates) => {
+        Cmd::Engines(EnginesCmd::Updates { emit }) => {
             let manifest = Manifest::bundled();
             let client = http_client()?;
             let platform = cogitator_core::manifest::host_platform();
+            if let Some(id) = emit {
+                let spec = manifest.engine(&id)?;
+                let release = cogitator::inventory::newest_release_cached(&client, &cfg.data_dir, &id).await.map_err(|why| anyhow::anyhow!(why))?;
+                let c = cogitator::updater::candidate(spec, &release);
+                let builds: std::collections::BTreeSet<(String, String)> = c.matches.iter().map(|(p, _)| (p.platform.clone(), p.variant.clone())).collect();
+                let mut moved = c.moved(spec);
+                moved.artifacts.retain(|a| c.build_ready(&a.platform, &a.variant));
+                eprintln!("{} builds pinned, {} moved to {}", builds.len(), moved.artifacts.len(), c.to);
+                println!("{}", toml::to_string(&Manifest { engines: vec![moved] })?);
+                return Ok(());
+            }
             for spec in &manifest.engines {
                 match cogitator::inventory::newest_release_cached(&client, &cfg.data_dir, &spec.id).await {
                     Err(why) => println!("{:<15} {:<20} cannot check: {why}", spec.id, spec.version),

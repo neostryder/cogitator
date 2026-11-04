@@ -4,55 +4,60 @@
 
 [[engine]]
 id = "llama-cpp"
-version = "b11642"
+version = "b12097"
 binary = "llama-server"
 
 [[engine.artifact]]
 platform = "windows-x86_64"
 variant = "cuda-13.4"
-name = "llama-b11642-bin-win-cuda-13.4-x64.zip"
-url = "https://github.com/ggml-org/llama.cpp/releases/download/b11642/llama-b11642-bin-win-cuda-13.4-x64.zip"
-sha256 = "1543092dd6a5939beaceef5ea339d5a15baf4c124a3dcfbb5171f866cc9225fd"
-size = 154565665
+name = "llama-b12097-bin-win-cuda-13.4-x64.zip"
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b12097/llama-b12097-bin-win-cuda-13.4-x64.zip"
+sha256 = "3c4ea25548c8d56ac6eaf1d05607061baabedb1b2ffa6fc515cd628c500114a7"
+size = 169173424
 unpack = "zip"
+only = []
 
 [[engine.artifact]]
 platform = "windows-x86_64"
 variant = "cuda-13.4"
 name = "cudart-llama-bin-win-cuda-13.4-x64.zip"
-url = "https://github.com/ggml-org/llama.cpp/releases/download/b11642/cudart-llama-bin-win-cuda-13.4-x64.zip"
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b12097/cudart-llama-bin-win-cuda-13.4-x64.zip"
 sha256 = "738f8c251ac22b70c3ae6f83a10cf222725df0395246a2cf58f32bdb85fbe668"
 size = 423535356
 unpack = "zip"
+only = []
 
 [[engine.artifact]]
 platform = "linux-x86_64"
 variant = "cuda-13.4"
-name = "llama-b11642-bin-ubuntu-cuda-13.4-x64.tar.gz"
-url = "https://github.com/ggml-org/llama.cpp/releases/download/b11642/llama-b11642-bin-ubuntu-cuda-13.4-x64.tar.gz"
-sha256 = "c8e2d09bde5a9065ffde033b1e8121ea630992061ce6fc3bf23b902184254aea"
-size = 153652701
+name = "llama-b12097-bin-ubuntu-cuda-13.4-x64.tar.gz"
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b12097/llama-b12097-bin-ubuntu-cuda-13.4-x64.tar.gz"
+sha256 = "ddb5bbb33722740533a8d2b4421af15b5a5d8fe46f1d7d8c7feaf9d2300c60b1"
+size = 168274089
 unpack = "targz"
+only = []
 
 # The CUDA runtime libraries ride in their own archive, as on Windows. The CUDA 13.4 build was confirmed to start on a
 # driver that reports CUDA 13.2 (an RTX 3080), so the card's driver need not match the build exactly.
 [[engine.artifact]]
 platform = "linux-x86_64"
 variant = "cuda-13.4"
-name = "cudart-llama-b11642-bin-ubuntu-cuda-13.4-x64.tar.gz"
-url = "https://github.com/ggml-org/llama.cpp/releases/download/b11642/cudart-llama-b11642-bin-ubuntu-cuda-13.4-x64.tar.gz"
-sha256 = "cb659279a2b372144c7bca6cbfa1ad90eea1b7803370cba7bc21f78246ffe0c7"
-size = 440236548
+name = "cudart-llama-b12097-bin-ubuntu-cuda-13.4-x64.tar.gz"
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b12097/cudart-llama-b12097-bin-ubuntu-cuda-13.4-x64.tar.gz"
+sha256 = "592d293869d0a5543d1c7fc4423a24aab4f94ffeec5a88d60057599606a81e15"
+size = 440232306
 unpack = "targz"
+only = []
 
 [[engine.artifact]]
 platform = "macos-aarch64"
 variant = "metal"
-name = "llama-b11642-bin-macos-arm64.tar.gz"
-url = "https://github.com/ggml-org/llama.cpp/releases/download/b11642/llama-b11642-bin-macos-arm64.tar.gz"
-sha256 = "9b08d85971cafd4fc41f3a07727e7a7ebf05c25c423ad556be300bcb7cf0df1d"
-size = 12175015
+name = "llama-b12097-bin-macos-arm64.tar.gz"
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b12097/llama-b12097-bin-macos-arm64.tar.gz"
+sha256 = "019876f237dce854d4f8bc7759fe580582ac6448ac7ceb502d9f58e195bbdd89"
+size = 16649128
 unpack = "targz"
+only = []
 
 # transcribe.cpp: one ggml runtime for many speech-to-text model families (Qwen3-ASR, Parakeet, Cohere Transcribe,
 # Granite Speech, MOSS and more). The release ships the shared library only; Cogitator's own `cogitator-asr`

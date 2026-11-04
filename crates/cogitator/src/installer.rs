@@ -91,6 +91,7 @@ pub async fn install_engine(
     if !binary.exists() {
         return Err(InstallError::Other(format!("{} is missing after unpacking", binary.display())));
     }
+    crate::fetch::make_executable(&binary).map_err(|e| InstallError::Other(e.to_string()))?;
     let record = InstalledMarker { engine: spec.id.clone(), version: spec.version.clone(), variant, files };
     std::fs::write(&marker, serde_json::to_vec_pretty(&record).map_err(|e| InstallError::Other(e.to_string()))?)?;
     // The downloaded archives are kept in the cache so a reinstall needs no network; `cache clear` removes them.

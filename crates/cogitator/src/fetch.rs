@@ -144,9 +144,28 @@ pub fn unzip(archive: &Path, into: &Path) -> Result<usize, FetchError> {
         }
         let mut out = std::fs::File::create(&target)?;
         std::io::copy(&mut entry, &mut out)?;
+        drop(out);
+        if let Some(mode) = entry.unix_mode() {
+            set_mode(&target, mode)?;
+        }
         count += 1;
     }
     Ok(count)
+}
+
+/// Marks a file executable. Zip files written on Windows carry no permission bits, so an engine that ships as a zip
+/// for Linux or macOS would otherwise unpack as a file that cannot be started.
+#[cfg(unix)]
+pub fn make_executable(path: &Path) -> Result<(), FetchError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)?.permissions().mode();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o755))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn make_executable(_path: &Path) -> Result<(), FetchError> {
+    Ok(())
 }
 
 /// Unpacks only the zip entries whose file name is in `names` (compared without regard to case), flat into `into`.

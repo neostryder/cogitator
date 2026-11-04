@@ -24,6 +24,9 @@ pub enum Runner {
     /// `/v1/systemone` on a decision model: the input's text is the state and the suite's `labels` are the options of one choice question.
     /// The answer is the option with the highest probability.
     Systemone,
+    /// `/v1/cogitator/read` on each input's image, the model being the effort level (`fast`, `balanced`, or `thorough`): the layered
+    /// reader that merges several models. The answer is the merged text.
+    Read,
 }
 
 impl Runner {
@@ -32,7 +35,8 @@ impl Runner {
         match name {
             "chat" => Ok(Runner::Chat),
             "systemone" => Ok(Runner::Systemone),
-            other => bail!("--runner takes chat or systemone, not {other}"),
+            "read" => Ok(Runner::Read),
+            other => bail!("--runner takes chat, systemone, or read, not {other}"),
         }
     }
 }
@@ -127,6 +131,7 @@ impl Suite {
                 Runner::Asr if i.file.is_none() => bail!("input {} needs an audio file", i.id),
                 Runner::Tts if i.text.is_none() => bail!("input {} needs the text to speak", i.id),
                 Runner::Command if i.file.is_none() => bail!("input {} needs a file for the command", i.id),
+                Runner::Read if i.file.is_none() => bail!("input {} needs an image to read", i.id),
                 _ => {}
             }
         }
@@ -365,6 +370,22 @@ async fn run_chat(gw: &Gateway, suite: &Suite, input: &Input, model: &str) -> Re
     Ok(Output { text, gen_seconds, audio_seconds: None, tokens: resp["usage"]["completion_tokens"].as_u64(), served_by: resp["x_cogitator_model"].as_str().map(String::from) })
 }
 
+async fn run_read(gw: &Gateway, suite: &Suite, input: &Input, effort: &str) -> Result<Output> {
+    use base64::Engine as _;
+    let file = input.file.as_deref().context("no image to read")?;
+    let path = suite.dir.join(file);
+    let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let url = format!("data:{};base64,{}", mime_of(&path), base64::engine::general_purpose::STANDARD.encode(bytes));
+    let body = json!({ "effort": effort, "regions": [{ "id": input.id, "kind": "page", "image": url }] });
+    let started = Instant::now();
+    let resp = gw.post("/v1/cogitator/read", &body).await?;
+    let gen_seconds = started.elapsed().as_secs_f64();
+    let region = &resp["regions"][0];
+    let text = region["text"].as_str().context("the reading had no text")?.to_string();
+    let readers: Vec<&str> = region["readers"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    Ok(Output { text, gen_seconds, audio_seconds: None, tokens: None, served_by: Some(readers.join("+")) })
+}
+
 /// A yes-or-no answer as a label: the probability of true at or above one half reads as true.
 fn noul_label(p: f64) -> &'static str {
     if p >= 0.5 { "true" } else { "false" }
@@ -569,6 +590,7 @@ pub async fn run(suite: &Suite, opts: &RunOptions, gw: Option<&Gateway>, data_di
             Runner::Tts => run_tts(gateway()?, suite, input, &opts.model, judge.as_deref().unwrap_or_default(), &audio_dir).await,
             Runner::Command => run_command(opts.command.as_deref().unwrap_or_default(), suite, input, &opts.model).await,
             Runner::Systemone => run_systemone(gateway()?, suite, input, &opts.model).await,
+            Runner::Read => run_read(gateway()?, suite, input, &opts.model).await,
         };
         results.push(match outcome {
             Ok(out) => InputResult {

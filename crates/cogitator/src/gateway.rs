@@ -150,6 +150,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/media/search", get(crate::trending::search_route))
         .route("/api/v1/media/sizes", get(crate::trending::sizes_route))
         .route("/api/v1/media/similar", post(media_similar))
+        .route("/v1/cogitator/read", post(read_document))
         .route("/api/v1/media/picks", get(crate::trending::picks_route))
         .route("/api/v1/media/profile", get(crate::profile_feed::get_profile))
         .route("/api/v1/media/profile/refresh", post(crate::profiles::refresh_profile))
@@ -269,6 +270,123 @@ async fn media_similar(State(state): State<AppState>, Extension(Caller(caller)):
         scores.insert(item.id.clone(), json!(cosine.clamp(0.0, 1.0)));
     }
     Json(json!({"available": true, "scores": scores})).into_response()
+}
+
+/// The roles a read uses. The small vision model reads first, the careful reader (the `ocr` role) covers its failures, an optional
+/// third reader votes in thorough mode, and figures are described by the `describe` role.
+const READ_FAST: &str = "read-fast";
+const READ_CAREFUL: &str = "ocr";
+const READ_EXTRA: &str = "read-extra";
+const READ_FIGURE: &str = "describe";
+const MAX_REGIONS: usize = 40;
+
+const READ_PROMPT: &str = "Read this image and write out everything on it as Markdown. Keep tables as Markdown tables with every row and column, and keep any page number.";
+const READ_TABLE_PROMPT: &str = "Read this table and write it out as a Markdown table with every row and column and the header row. Copy every number exactly.";
+const FIGURE_PROMPT: &str = "Describe this figure for someone who cannot see it: what kind of figure it is, what it shows, the labels and any numbers it carries, and what a reader should take from it. Be factual and concise.";
+
+/// One model reply for an image, through the same chain, gate and fleet logic as any chat request.
+async fn read_with(state: &AppState, class: Class, caller: &str, role: &str, prompt: &str, image: &str) -> Result<String, String> {
+    let content = json!([{ "type": "text", "text": prompt }, { "type": "image_url", "image_url": { "url": image } }]);
+    let body = serde_json::to_vec(&json!({ "model": role, "temperature": 0, "messages": [{ "role": "user", "content": content }] })).map_err(|e| e.to_string())?;
+    let request = Request::builder().method("POST").uri("/v1/chat/completions").header(header::CONTENT_TYPE, "application/json").body(Body::from(body)).map_err(|e| e.to_string())?;
+    let mut note = Note::default();
+    let response = proxy_run(state, class, caller, request, &mut note).await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY).await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        let said = serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|v| v["error"]["code"].as_str().map(String::from)).unwrap_or_else(|| status.as_u16().to_string());
+        return Err(said);
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    value["choices"][0]["message"]["content"].as_str().map(|t| t.trim().to_string()).ok_or_else(|| "the answer had no content".to_string())
+}
+
+/// A reader's reply in the shape the merge compares (HTML tables become Markdown tables).
+async fn read_tidy(state: &AppState, class: Class, caller: &str, role: &str, prompt: &str, image: &str) -> Result<String, String> {
+    read_with(state, class, caller, role, prompt, image).await.map(|t| crate::read::tidy(&t))
+}
+
+async fn read_document(State(state): State<AppState>, Extension(Caller(caller)): Extension<Caller>, Extension(class): Extension<Class>, body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    use crate::read::{self, Effort, Kind, Reading};
+    let began = Instant::now();
+    let Ok(Json(value)) = body else { return error(StatusCode::BAD_REQUEST, "bad_request", "Send a JSON body with an effort and a list of regions.") };
+    let Some(effort) = Effort::parse(value["effort"].as_str().unwrap_or("")) else {
+        return error(StatusCode::BAD_REQUEST, "bad_request", "effort must be fast, balanced, or thorough.");
+    };
+    let Some(regions) = value["regions"].as_array().filter(|r| (1..=MAX_REGIONS).contains(&r.len())) else {
+        return error(StatusCode::BAD_REQUEST, "bad_request", &format!("Send 1 to {MAX_REGIONS} regions."));
+    };
+    let has = |role: &str| state.manager.has_model(role);
+    if !has(READ_FAST) && !has(READ_CAREFUL) {
+        return error(StatusCode::NOT_FOUND, "model_not_found", "this host has no reader role (read-fast or ocr).");
+    }
+    let mut out = Vec::with_capacity(regions.len());
+    let mut unanswered = 0;
+    for region in regions {
+        let id = region["id"].as_str().unwrap_or("").to_string();
+        let image = region["image"].as_str().unwrap_or("");
+        let Some(kind) = Kind::parse(region["kind"].as_str().unwrap_or("")) else {
+            return error(StatusCode::BAD_REQUEST, "bad_request", &format!("region {id}: kind must be page, text, table, or figure."));
+        };
+        if id.is_empty() || !image.starts_with("data:image/") {
+            return error(StatusCode::BAD_REQUEST, "bad_request", "each region needs an id and an image as a data:image/... URL.");
+        }
+        let prompt = if kind == Kind::Table { READ_TABLE_PROMPT } else { READ_PROMPT };
+        let mut notes: Vec<String> = Vec::new();
+        let mut readings: Vec<Reading> = Vec::new();
+        let mut fast_bad = true;
+        if has(READ_FAST) {
+            match read_tidy(&state, class, &caller, READ_FAST, prompt, image).await {
+                Ok(text) => {
+                    fast_bad = !read::plausible(kind, &text);
+                    if fast_bad {
+                        notes.push(format!("{READ_FAST} gave a reply that failed the check"));
+                    }
+                    readings.push(Reading { reader: READ_FAST.to_string(), text });
+                }
+                Err(e) => notes.push(format!("{READ_FAST} did not answer ({e})")),
+            }
+        }
+        let careful = match effort {
+            Effort::Fast => false,
+            Effort::Balanced => fast_bad,
+            Effort::Thorough => true,
+        };
+        if careful && has(READ_CAREFUL) {
+            match read_tidy(&state, class, &caller, READ_CAREFUL, prompt, image).await {
+                Ok(text) => readings.insert(0, Reading { reader: READ_CAREFUL.to_string(), text }),
+                Err(e) => notes.push(format!("{READ_CAREFUL} did not answer ({e})")),
+            }
+        }
+        if effort == Effort::Thorough && has(READ_EXTRA) {
+            match read_tidy(&state, class, &caller, READ_EXTRA, prompt, image).await {
+                Ok(text) => readings.push(Reading { reader: READ_EXTRA.to_string(), text }),
+                Err(e) => notes.push(format!("{READ_EXTRA} did not answer ({e})")),
+            }
+        }
+        let merged = read::merge(&readings);
+        if merged.readers.is_empty() {
+            unanswered += 1;
+        }
+        let mut description = None;
+        if kind == Kind::Figure && has(READ_FIGURE) {
+            let context = region["context"].as_str().unwrap_or("").trim();
+            let figure_prompt = if context.is_empty() { FIGURE_PROMPT.to_string() } else { format!("{FIGURE_PROMPT}\n\nThe page says this about the figure:\n{context}") };
+            match read_with(&state, class, &caller, READ_FIGURE, &figure_prompt, image).await {
+                Ok(text) => description = Some(text),
+                Err(e) => notes.push(format!("{READ_FIGURE} did not answer ({e})")),
+            }
+        }
+        out.push(read::region_json(&id, kind, &merged, description.as_deref(), &notes));
+    }
+    let note = Note { asked: "read".into(), activity: "read".into(), ..Note::default() };
+    let resp = if unanswered == regions.len() {
+        error(StatusCode::SERVICE_UNAVAILABLE, "gate_closed", "no reader could answer right now; try again shortly.")
+    } else {
+        Json(json!({ "effort": effort, "regions": out })).into_response()
+    };
+    state.log(&caller, class, "read", note, &resp, began);
+    resp
 }
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {

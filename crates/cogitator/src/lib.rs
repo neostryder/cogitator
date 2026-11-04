@@ -33,6 +33,7 @@ pub mod notify;
 pub mod platform;
 pub mod profile_feed;
 pub mod profiles;
+pub mod read;
 pub mod recipes;
 pub mod registration;
 pub mod resolver;

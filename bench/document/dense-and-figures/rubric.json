@@ -1,0 +1,62 @@
+{
+  "bar-chart.png": {
+    "context": "Figure 1: Quarterly sales in thousands of gold pieces.",
+    "any_of": [
+      [
+        "bar"
+      ],
+      [
+        "quarter",
+        "q1"
+      ],
+      [
+        "sales"
+      ],
+      [
+        "71",
+        "third",
+        "q3",
+        "peak"
+      ]
+    ]
+  },
+  "line-chart.png": {
+    "context": "Figure 2: Guild and rival membership, 2022 to 2026.",
+    "any_of": [
+      [
+        "line"
+      ],
+      [
+        "guild"
+      ],
+      [
+        "rival"
+      ],
+      [
+        "2026",
+        "2022",
+        "2025"
+      ]
+    ]
+  },
+  "pie-chart.png": {
+    "context": "Figure 3: Share of guild income by trade.",
+    "any_of": [
+      [
+        "pie",
+        "slice",
+        "share",
+        "proportion"
+      ],
+      [
+        "trade"
+      ],
+      [
+        "craft"
+      ],
+      [
+        "40"
+      ]
+    ]
+  }
+}

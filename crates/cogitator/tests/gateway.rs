@@ -1883,3 +1883,96 @@ async fn a_server_error_from_one_engine_moves_the_chain_on_and_is_recorded() {
     assert_eq!(doc["failures"][0]["count"], 1);
     h.finish().await;
 }
+
+/// A fake engine that answers every chat request with `reply`.
+fn reader(id: &str, reply: &str) -> EngineConfig {
+    let mut e = engine(id, 500, 1, 600);
+    e.args.extend(["--reply".to_string(), reply.to_string()]);
+    e
+}
+
+const PIXEL: &str = "data:image/png;base64,iVBORw0KGgo=";
+
+#[tokio::test]
+async fn read_merges_the_readers_by_agreement_and_reports_the_disagreements() {
+    let h = start_with(
+        "read-merge",
+        vec![reader("small", "Total 4,160\\nPage 3"), reader("careful", "Total 4,150\\nPage 3")],
+        vec![role("read-fast", &["small"]), role("ocr", &["careful"])],
+    )
+    .await;
+    let url = format!("{}/v1/cogitator/read", h.base);
+    let body = json!({"effort": "thorough", "regions": [{"id": "p1", "kind": "page", "image": PIXEL}]});
+    assert_eq!(h.client.post(&url).json(&body).send().await.unwrap().status(), 401);
+    let reply: Value = h.client.post(&url).bearer_auth(&h.infer).json(&body).send().await.unwrap().json().await.unwrap();
+    let region = &reply["regions"][0];
+    assert_eq!(reply["effort"], "thorough");
+    assert_eq!(region["id"], "p1");
+    // The careful reader leads; the small model's reading of the total is kept as an alternative.
+    assert_eq!(region["text"], "Total 4,150\nPage 3");
+    assert_eq!(region["readers"], json!(["ocr", "read-fast"]));
+    assert_eq!(region["disagreements"][0]["line"], 1);
+    assert_eq!(region["disagreements"][0]["alternatives"][0]["text"], "Total 4,160");
+    assert_eq!(region["confidence"], 0.75);
+}
+
+#[tokio::test]
+async fn read_balanced_calls_the_careful_reader_only_when_the_small_reply_fails_the_check() {
+    let h = start_with(
+        "read-balanced",
+        vec![reader("small", "| a | b |\\n|---|---|\\n| 1 | 2 |"), reader("careful", "careful reading")],
+        vec![role("read-fast", &["small"]), role("ocr", &["careful"])],
+    )
+    .await;
+    let url = format!("{}/v1/cogitator/read", h.base);
+    let table = json!({"effort": "balanced", "regions": [{"id": "t", "kind": "table", "image": PIXEL}]});
+    let reply: Value = h.client.post(&url).bearer_auth(&h.infer).json(&table).send().await.unwrap().json().await.unwrap();
+    assert_eq!(reply["regions"][0]["readers"], json!(["read-fast"]));
+    assert_eq!(reply["regions"][0]["confidence"], 0.6);
+    // The same small reply is not a table for a plain page of text, so a page is fine; make it fail with an empty table.
+    let h = start_with(
+        "read-balanced-fail",
+        vec![reader("small", "not a table"), reader("careful", "| a | b |\\n|---|---|\\n| 1 | 2 |")],
+        vec![role("read-fast", &["small"]), role("ocr", &["careful"])],
+    )
+    .await;
+    let url = format!("{}/v1/cogitator/read", h.base);
+    let reply: Value = h.client.post(&url).bearer_auth(&h.infer).json(&table).send().await.unwrap().json().await.unwrap();
+    let region = &reply["regions"][0];
+    assert_eq!(region["readers"], json!(["ocr", "read-fast"]));
+    assert!(region["notes"][0].as_str().unwrap().contains("failed the check"));
+    let fast = json!({"effort": "fast", "regions": [{"id": "t", "kind": "table", "image": PIXEL}]});
+    let reply: Value = h.client.post(&url).bearer_auth(&h.infer).json(&fast).send().await.unwrap().json().await.unwrap();
+    assert_eq!(reply["regions"][0]["readers"], json!(["read-fast"]));
+}
+
+#[tokio::test]
+async fn read_describes_a_figure_with_the_describe_role_and_the_caller_context() {
+    let h = start_with(
+        "read-figure",
+        vec![reader("small", "Figure 2: Sales"), reader("viewer", "A bar chart of quarterly sales.")],
+        vec![role("read-fast", &["small"]), role("describe", &["viewer"])],
+    )
+    .await;
+    let url = format!("{}/v1/cogitator/read", h.base);
+    let body = json!({"regions": [{"id": "f", "kind": "figure", "image": PIXEL, "context": "Figure 2 shows quarterly sales."}]});
+    let reply: Value = h.client.post(&url).bearer_auth(&h.infer).json(&body).send().await.unwrap().json().await.unwrap();
+    assert_eq!(reply["effort"], "balanced");
+    assert_eq!(reply["regions"][0]["description"], "A bar chart of quarterly sales.");
+    assert_eq!(reply["regions"][0]["text"], "Figure 2: Sales");
+}
+
+#[tokio::test]
+async fn read_rejects_bad_requests_and_a_host_with_no_reader() {
+    let h = start_with("read-bad", vec![reader("small", "x y z")], vec![role("read-fast", &["small"])]).await;
+    let url = format!("{}/v1/cogitator/read", h.base);
+    let post = |body: Value| h.client.post(&url).bearer_auth(&h.infer).json(&body).send();
+    assert_eq!(post(json!({"effort": "max", "regions": [{"id": "a", "image": PIXEL}]})).await.unwrap().status(), 400);
+    assert_eq!(post(json!({"regions": []})).await.unwrap().status(), 400);
+    assert_eq!(post(json!({"regions": [{"id": "a", "image": "https://example.com/a.png"}]})).await.unwrap().status(), 400);
+    assert_eq!(post(json!({"regions": [{"id": "a", "kind": "map", "image": PIXEL}]})).await.unwrap().status(), 400);
+    assert_eq!(post(json!({"regions": [{"image": PIXEL}]})).await.unwrap().status(), 400);
+    let none = start_with("read-none", vec![reader("small", "x y z")], vec![role("describe", &["small"])]).await;
+    let response = none.client.post(format!("{}/v1/cogitator/read", none.base)).bearer_auth(&none.infer).json(&json!({"regions": [{"id": "a", "image": PIXEL}]})).send().await.unwrap();
+    assert_eq!(response.status(), 404);
+}

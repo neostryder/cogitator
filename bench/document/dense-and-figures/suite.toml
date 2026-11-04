@@ -1,0 +1,27 @@
+name = "dense-and-figures"
+type = "document"
+version = 1
+runner = "chat"
+description = "Four typeset pages: a 36-row small-print parts table, a 28-row by 9-column price grid in very small print, a text page with a labeled bar chart, and a page that is mostly figures (a line chart with a legend and a pie chart with labeled slices)."
+metrics = ["table_f1", "similarity"]
+prompt = "Read this page and write out everything on it as Markdown. Keep tables as Markdown tables with every row and column, and keep the page number. For a chart, write out its title, axis labels, tick labels, value labels, legend, and caption."
+
+[[input]]
+id = "parts-table"
+file = "inputs/page_1.png"
+expected = "expected/page_1.txt"
+
+[[input]]
+id = "rate-grid"
+file = "inputs/page_2.png"
+expected = "expected/page_2.txt"
+
+[[input]]
+id = "bar-chart-page"
+file = "inputs/page_3.png"
+expected = "expected/page_3.txt"
+
+[[input]]
+id = "figures-page"
+file = "inputs/page_4.png"
+expected = "expected/page_4.txt"

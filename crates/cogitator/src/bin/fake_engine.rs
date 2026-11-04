@@ -31,6 +31,9 @@ struct Args {
     /// Answer every chat request with a 500, like an engine that cannot serve what it was sent.
     #[arg(long)]
     error_on_chat: bool,
+    /// Answer every chat request with this text (backslash-n is a newline) instead of "hello".
+    #[arg(long)]
+    reply: Option<String>,
 }
 
 #[derive(Clone)]
@@ -39,6 +42,7 @@ struct Fake {
     crash: bool,
     busy: bool,
     error: bool,
+    reply: Option<String>,
 }
 
 #[tokio::main]
@@ -56,7 +60,7 @@ async fn main() {
         .route("/whoami", get(whoami))
         .route("/load", get(load))
         .route("/classify", post(classify))
-        .with_state(Fake { name: args.name, crash: args.crash_on_chat, busy: args.busy, error: args.error_on_chat })
+        .with_state(Fake { name: args.name, crash: args.crash_on_chat, busy: args.busy, error: args.error_on_chat, reply: args.reply.map(|r| r.replace("\\n", "\n")) })
         .merge(comfy_routes(argv))
         .merge(sd_routes());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await.expect("bind");
@@ -69,7 +73,7 @@ fn known_flags(argv: &[String]) -> Vec<String> {
     let mut i = 0;
     while i < argv.len() {
         match argv[i].as_str() {
-            "--port" | "--startup-delay-ms" | "--name" if i + 1 < argv.len() => {
+            "--port" | "--startup-delay-ms" | "--name" | "--reply" if i + 1 < argv.len() => {
                 kept.extend([argv[i].clone(), argv[i + 1].clone()]);
                 i += 1;
             }
@@ -81,7 +85,7 @@ fn known_flags(argv: &[String]) -> Vec<String> {
     kept
 }
 
-async fn chat(State(Fake { name, crash, busy, error }): State<Fake>, Json(body): Json<Value>) -> Response {
+async fn chat(State(Fake { name, crash, busy, error, reply }): State<Fake>, Json(body): Json<Value>) -> Response {
     if crash {
         std::process::exit(1);
     }
@@ -109,7 +113,7 @@ async fn chat(State(Fake { name, crash, busy, error }): State<Fake>, Json(body):
         });
         return Sse::new(slow).into_response();
     }
-    Json(json!({"model": model, "served_by": name, "choices": [{"message": {"role": "assistant", "content": "hello"}}]}))
+    Json(json!({"model": model, "served_by": name, "choices": [{"message": {"role": "assistant", "content": reply.as_deref().unwrap_or("hello")}}]}))
         .into_response()
 }
 

@@ -1,0 +1,40 @@
+Appendix B: Spare parts register
+Quantities are on hand at the main depot. Prices are in US dollars.
+Lot | Part | Qty | Unit | Price | Notes
+LT-4100 | Spindle | 428 | pair | 231.42 | reorder
+LT-4107 | Spindle | 353 | pair | 349.22 | stocked
+LT-4114 | Bracket | 303 | each | 128.18 | stocked
+LT-4121 | Coupling | 135 | pair | 371.65 | special order
+LT-4128 | Spindle | 382 | box | 336.37 | backorder
+LT-4135 | Bracket | 16 | pair | 84.72 | special order
+LT-4142 | Coupling | 287 | each | 239.44 | stocked
+LT-4149 | Bracket | 32 | pair | 317.30 | special order
+LT-4156 | Gasket | 13 | kit | 305.19 | backorder
+LT-4163 | Gasket | 86 | each | 279.20 | reorder
+LT-4170 | Gasket | 219 | pair | 109.99 | stocked
+LT-4177 | Sprocket | 103 | each | 255.04 | special order
+LT-4184 | Sprocket | 286 | pair | 103.70 | stocked
+LT-4191 | Bracket | 81 | box | 32.28 | special order
+LT-4198 | Sprocket | 19 | kit | 16.60 | special order
+LT-4205 | Gasket | 104 | pair | 266.42 | stocked
+LT-4212 | Bracket | 62 | pair | 148.48 | discontinued
+LT-4219 | Bearing | 155 | pair | 182.88 | stocked
+LT-4226 | Gasket | 15 | pair | 152.99 | stocked
+LT-4233 | Bracket | 352 | box | 217.93 | stocked
+LT-4240 | Seal | 173 | box | 372.30 | stocked
+LT-4247 | Bracket | 435 | kit | 70.13 | special order
+LT-4254 | Bracket | 68 | box | 250.87 | stocked
+LT-4261 | Bearing | 460 | box | 260.27 | stocked
+LT-4268 | Coupling | 231 | kit | 141.62 | special order
+LT-4275 | Valve | 125 | each | 149.26 | special order
+LT-4282 | Sprocket | 427 | pair | 30.15 | discontinued
+LT-4289 | Bearing | 60 | kit | 179.49 | backorder
+LT-4296 | Valve | 428 | pair | 344.41 | stocked
+LT-4303 | Bearing | 26 | kit | 55.34 | backorder
+LT-4310 | Sprocket | 25 | kit | 231.09 | discontinued
+LT-4317 | Spindle | 369 | each | 96.10 | backorder
+LT-4324 | Coupling | 220 | kit | 354.71 | reorder
+LT-4331 | Spindle | 222 | kit | 277.16 | stocked
+LT-4338 | Sprocket | 340 | box | 171.80 | stocked
+LT-4345 | Valve | 170 | pair | 120.50 | discontinued
+Page 7

@@ -16,7 +16,7 @@ const UPSTREAM: &[(&str, &str, &str)] = &[
 ];
 
 /// One file attached to an upstream release.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReleaseAsset {
     pub name: String,
     pub size: u64,
@@ -26,7 +26,7 @@ pub struct ReleaseAsset {
 }
 
 /// The newest upstream release that carries binaries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Release {
     pub tag: String,
     pub prerelease: bool,
@@ -143,9 +143,47 @@ pub async fn newest_release(client: &reqwest::Client, engine: &str) -> Result<Re
     pick_release(&body, marker).ok_or_else(|| "no release with binaries in the newest 15".to_string())
 }
 
-/// The tag of [`newest_release`], or the reason it could not be found.
-pub async fn latest_upstream(client: &reqwest::Client, engine: &str) -> Result<String, String> {
-    newest_release(client, engine).await.map(|r| r.tag)
+/// How long a fetched release record is reused before the feed is asked again.
+pub const FEED_TTL_SECS: u64 = 3600;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Cached {
+    fetched: u64,
+    release: Release,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// [`newest_release`] with a one-hour cache under `<data_dir>/updates`, so a check on every engine start costs one
+/// request an hour at most. A failed fetch falls back to an older record when one exists, so a rate limit or an
+/// offline machine does not hide what was last seen.
+pub async fn newest_release_cached(client: &reqwest::Client, data_dir: &Path, engine: &str) -> Result<Release, String> {
+    let file = data_dir.join("updates").join(format!("feed-{engine}.json"));
+    let stored: Option<Cached> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    if let Some(c) = &stored {
+        if now_secs().saturating_sub(c.fetched) < FEED_TTL_SECS {
+            return Ok(c.release.clone());
+        }
+    }
+    match newest_release(client, engine).await {
+        Ok(release) => {
+            if let Some(dir) = file.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Ok(bytes) = serde_json::to_vec(&Cached { fetched: now_secs(), release: release.clone() }) {
+                let _ = std::fs::write(&file, bytes);
+            }
+            Ok(release)
+        }
+        Err(why) => stored.map(|c| c.release).ok_or(why),
+    }
+}
+
+/// The tag of the newest release (cached), or the reason it could not be found.
+pub async fn latest_upstream(client: &reqwest::Client, data_dir: &Path, engine: &str) -> Result<String, String> {
+    newest_release_cached(client, data_dir, engine).await.map(|r| r.tag)
 }
 
 #[cfg(test)]
@@ -196,5 +234,18 @@ mod tests {
         assert!(r.prerelease);
         assert_eq!(r.assets[0].digest.as_deref(), Some("sha256:ab"));
         assert!(pick_release(&feed, "nothing-like-this").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_fresh_cache_answers_without_the_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = Release { tag: "b1".into(), prerelease: true, assets: vec![] };
+        let cached = Cached { fetched: now_secs(), release: release.clone() };
+        std::fs::create_dir_all(dir.path().join("updates")).unwrap();
+        std::fs::write(dir.path().join("updates/feed-llama-cpp.json"), serde_json::to_vec(&cached).unwrap()).unwrap();
+        let client = reqwest::Client::new();
+        assert_eq!(newest_release_cached(&client, dir.path(), "llama-cpp").await.unwrap(), release);
+        // An engine with no known upstream and no record is an error.
+        assert_eq!(latest_upstream(&client, dir.path(), "no-such-engine").await, Err("no known upstream".to_string()));
     }
 }

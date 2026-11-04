@@ -291,7 +291,7 @@ async fn main() -> Result<()> {
             let mut newest: std::collections::HashMap<String, Result<String, String>> = std::collections::HashMap::new();
             if upstream {
                 for engine in found.iter().map(|i| i.engine.clone()).collect::<std::collections::BTreeSet<_>>() {
-                    let tag = cogitator::inventory::latest_upstream(&client, &engine).await;
+                    let tag = cogitator::inventory::latest_upstream(&client, &cfg.data_dir, &engine).await;
                     newest.insert(engine, tag);
                 }
             }
@@ -307,7 +307,7 @@ async fn main() -> Result<()> {
             let client = http_client()?;
             let platform = cogitator_core::manifest::host_platform();
             for spec in &manifest.engines {
-                match cogitator::inventory::newest_release(&client, &spec.id).await {
+                match cogitator::inventory::newest_release_cached(&client, &cfg.data_dir, &spec.id).await {
                     Err(why) => println!("{:<15} {:<20} cannot check: {why}", spec.id, spec.version),
                     Ok(release) => {
                         let c = cogitator::updater::candidate(spec, &release);

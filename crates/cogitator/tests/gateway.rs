@@ -1520,7 +1520,7 @@ impl cogitator::gate::Sensors for Dial {
 /// A node whose `heavy` engine is gated and whose `light` engine is not, in one role, with the sensors in the test's hands.
 async fn gated_node(tag: &str) -> (Harness, std::sync::Arc<std::sync::Mutex<cogitator::gate::Sample>>) {
     let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 900, ..Default::default() }));
-    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false };
+    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false, yield_urls: Vec::new() };
     let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial.clone()))));
     let mut heavy = engine("heavy", 2000, 1, 600);
     heavy.gated = true;
@@ -1712,7 +1712,7 @@ async fn a_machine_with_no_gate_has_nothing_to_pause() {
 #[tokio::test]
 async fn when_nothing_else_can_serve_a_closed_gate_answers_503_with_the_reason() {
     let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 1, ..Default::default() }));
-    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), game_holdoff_secs: 0, notify: false };
+    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), game_holdoff_secs: 0, notify: false, yield_urls: Vec::new() };
     let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial))));
     let mut only = engine("only", 1000, 1, 600);
     only.gated = true;
@@ -1762,7 +1762,7 @@ async fn a_call_reloads_an_evicted_warm_engine_and_a_manual_unload_holds_the_kee
 #[tokio::test]
 async fn a_warm_gated_engine_loads_while_a_person_is_present_but_a_game_unloads_it_and_holds_it_off() {
     let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 5, ..Default::default() }));
-    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false };
+    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false, yield_urls: Vec::new() };
     let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial.clone()))));
     let mut humanizer = warm("humanizer", 2000);
     humanizer.gated = true;
@@ -1780,7 +1780,7 @@ async fn a_warm_gated_engine_loads_while_a_person_is_present_but_a_game_unloads_
 #[tokio::test]
 async fn a_load_that_the_card_cannot_hold_evicts_an_idle_warm_engine_even_when_the_ledger_has_room() {
     let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 900, vram_free_mb: Some(9000), ..Default::default() }));
-    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 1000, games: Vec::new(), game_holdoff_secs: 0, notify: false };
+    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 1000, games: Vec::new(), game_holdoff_secs: 0, notify: false, yield_urls: Vec::new() };
     let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial.clone()))));
     let mut keeper = warm("keeper", 4000);
     keeper.gated = true;
@@ -1793,6 +1793,41 @@ async fn a_load_that_the_card_cannot_hold_evicts_an_idle_warm_engine_even_when_t
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     assert_eq!(h.chat("newcomer", json!({})).await.status(), 200);
     assert_eq!(Harness::state_of(&h.ledger().await, "keeper"), "installed", "the warm engine made room the ledger did not know it needed");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_server_outside_cogitator_is_asked_to_free_video_memory_before_a_load_is_refused() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 900, vram_free_mb: Some(500), ..Default::default() }));
+    // A stand-in for a Laya server: asked to yield, it frees the memory it held and answers 200.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/yield", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let (dial, asked) = (dial.clone(), asked.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                dial.lock().unwrap().vram_free_mb = Some(9000);
+                let _ = sock.write_all(b"HTTP/1.1 200 OK
+content-length: 0
+connection: close
+
+").await;
+            }
+        });
+    }
+    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 1000, games: Vec::new(), game_holdoff_secs: 0, notify: false, yield_urls: vec![url] };
+    let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial.clone()))));
+    let mut newcomer = engine("newcomer", 3000, 1, 600);
+    newcomer.gated = true;
+    let h = start_node_gated("gate-yield", "test", vec![newcomer], Vec::new(), Default::default(), Vec::new(), Some(gate)).await;
+    assert_eq!(h.chat("newcomer", json!({})).await.status(), 200, "the card had 500 MB free until the outside server was asked");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
     h.finish().await;
 }
 

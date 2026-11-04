@@ -133,7 +133,7 @@ mod tests {
 
     fn gate(sample: Sample) -> (Gate, Arc<Mutex<Sample>>) {
         let cell = Arc::new(Mutex::new(sample));
-        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 3000, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false };
+        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 3000, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false, yield_urls: Vec::new() };
         (Gate::with_sensors(cfg, Box::new(Fixed(cell.clone()))), cell)
     }
 

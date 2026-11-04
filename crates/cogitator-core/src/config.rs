@@ -480,6 +480,11 @@ pub struct GateConfig {
     /// Show a desktop notice when the person returns while a gated engine is still loaded.
     #[serde(default = "default_true")]
     pub notify: bool,
+    /// Servers outside Cogitator that keep models in video memory, such as a Laya server. Before a load is refused for
+    /// lack of video memory, each URL gets an empty POST that asks it to unload now (it loads again on its next
+    /// request), and the gate looks again. A server that is down or answers an error is skipped.
+    #[serde(default)]
+    pub yield_urls: Vec<String>,
 }
 
 fn default_gate_idle() -> u64 {

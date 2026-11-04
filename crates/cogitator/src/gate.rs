@@ -604,7 +604,7 @@ mod tests {
     #[test]
     fn a_game_that_vanishes_for_a_moment_keeps_the_gate_shut_until_the_holdoff_passes() {
         let cell = Arc::new(Mutex::new(Sample { idle_secs: 900, games: vec!["a Steam game (AppId 1)".into()], ..Sample::default() }));
-        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), game_holdoff_secs: 2, notify: false };
+        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), game_holdoff_secs: 2, notify: false, yield_urls: Vec::new() };
         let g = Gate::with_sensors(cfg, Box::new(Fixed(cell.clone())));
         assert!(g.check(Class::Normal, 0, false).is_err(), "the game is seen");
 
@@ -647,7 +647,7 @@ mod tests {
 
     fn gate(sample: Sample) -> (Gate, Arc<Mutex<Sample>>) {
         let cell = Arc::new(Mutex::new(sample));
-        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 3000, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false };
+        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 3000, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false, yield_urls: Vec::new() };
         (Gate::with_sensors(cfg, Box::new(Fixed(cell.clone()))), cell)
     }
 

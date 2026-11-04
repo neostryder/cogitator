@@ -80,6 +80,8 @@ pub struct Manager {
     /// Keeps gated engines off a desktop GPU while the person is there; absent when the config has no `[gate]`.
     gate: Option<Arc<Gate>>,
     http: reqwest::Client,
+    /// When outside servers were last asked to yield video memory, so a busy gate does not ask them on every request.
+    last_yield_ask: Mutex<Option<Instant>>,
     preempt_drain_secs: u64,
     /// Warm engines the owner took down by hand, with when the keeper may bring each back; a manual yield means the
     /// memory is wanted for something Cogitator does not know about yet.
@@ -239,6 +241,7 @@ impl Manager {
             warm_names: warm,
             usage: crate::usage::UsageLog::open(&cfg.data_dir),
             http: reqwest::Client::builder().no_proxy().build().expect("http client"),
+            last_yield_ask: Mutex::new(None),
             preempt_drain_secs: cfg.ledger.preempt_drain_secs,
         })
     }
@@ -741,6 +744,52 @@ impl Manager {
         Err(worst.unwrap_or(LoadError::NotFound))
     }
 
+    /// As `gate_refusal`, but when the refusal is a lack of video memory and `[gate] yield_urls` names servers outside
+    /// Cogitator that hold models in it, asks them to unload and looks again for a few seconds before refusing. A
+    /// background caller evicts nothing, so it never triggers the ask.
+    async fn gate_refusal_yielding(&self, cfg: &EngineConfig, class: Class, loaded: bool) -> Option<String> {
+        let mut why = self.gate_refusal(cfg, class, loaded)?;
+        if class == Class::Low || !why.contains("of video memory is free") || !self.ask_outsiders_to_yield().await {
+            return Some(why);
+        }
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            match self.gate_refusal(cfg, class, loaded) {
+                None => return None,
+                Some(w) => why = w,
+            }
+        }
+        Some(why)
+    }
+
+    /// POSTs each `[gate] yield_urls` entry (at most once every 15 s) and reports whether any answered with success.
+    async fn ask_outsiders_to_yield(&self) -> bool {
+        let Some(gate) = self.gate.as_ref() else { return false };
+        let urls = &gate.config().yield_urls;
+        if urls.is_empty() {
+            return false;
+        }
+        {
+            let mut last = self.last_yield_ask.lock().unwrap();
+            if last.is_some_and(|at| at.elapsed() < Duration::from_secs(15)) {
+                return false;
+            }
+            *last = Some(Instant::now());
+        }
+        let mut any = false;
+        for url in urls {
+            match self.http.post(url).timeout(Duration::from_secs(3)).send().await {
+                Ok(r) if r.status().is_success() => {
+                    tracing::info!(%url, "asked a server outside Cogitator to free its video memory");
+                    any = true;
+                }
+                Ok(r) => tracing::warn!(%url, status = %r.status(), "a server outside Cogitator would not free its video memory"),
+                Err(e) => tracing::debug!(%url, error = %e, "a server outside Cogitator did not answer the request to free video memory"),
+            }
+        }
+        any
+    }
+
     /// Loads on demand; interactive callers may drain automated work to make room.
     pub async fn ensure_loaded(self: &Arc<Self>, id: &str, class: Class) -> Result<Lease, LoadError> {
         let engine = self.engine(id).ok_or(LoadError::NotFound)?;
@@ -748,7 +797,7 @@ impl Manager {
             // Someone is asking for this model, so the hold from a manual unload is over.
             self.warm_hold.lock().unwrap().remove(id);
         }
-        if let Some(why) = self.gate_refusal(&engine.cfg, class, self.is_loaded(id)) {
+        if let Some(why) = self.gate_refusal_yielding(&engine.cfg, class, self.is_loaded(id)).await {
             return Err(LoadError::GateClosed(why));
         }
         if self.ledger.lock().unwrap().entries().iter().any(|e| e.id == id && e.draining) {
@@ -770,7 +819,7 @@ impl Manager {
         if let Some(lease) = self.try_lease(id, class)? {
             return Ok(lease);
         }
-        if let Some(why) = self.gate_refusal(&engine.cfg, class, false) {
+        if let Some(why) = self.gate_refusal_yielding(&engine.cfg, class, false).await {
             return Err(LoadError::GateClosed(why));
         }
         let victims = {

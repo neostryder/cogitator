@@ -601,7 +601,7 @@ impl Sensors for Dial {
 
 fn dialed_gate(idle_secs: u64) -> (Arc<Gate>, Arc<Mutex<Sample>>) {
     let cell = Arc::new(Mutex::new(Sample { idle_secs, ..Default::default() }));
-    let cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false };
+    let cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false, yield_urls: Vec::new() };
     (Arc::new(Gate::with_sensors(cfg, Box::new(Dial(cell.clone())))), cell)
 }
 

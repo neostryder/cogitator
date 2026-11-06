@@ -49,6 +49,72 @@ pub enum MediaPlan {
 /// Where the readings come from. The real one asks the operating system; a test supplies its own.
 pub trait Sensors: Send + Sync {
     fn sample(&self, games: &[String]) -> Sample;
+
+    /// Dedicated video memory each process holds as (pid, MB). Empty where the system does not say, which today is
+    /// everywhere but Windows: NVML reports per-process memory as unavailable there (WDDM), so the performance counters
+    /// are read instead.
+    fn vram_holders(&self) -> Vec<(u32, u64)> {
+        Vec::new()
+    }
+}
+
+/// One program's share of the video memory, for a refusal message and the status page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Holder {
+    pub name: String,
+    pub mb: u64,
+}
+
+/// A holder smaller than this is noise in a message about why a model does not fit.
+const HOLDER_FLOOR_MB: u64 = 100;
+
+/// How long a reading of who holds video memory is reused; it is read only when a refusal or the status page asks.
+const HOLDERS_TTL: Duration = Duration::from_secs(5);
+
+/// The pid in a GPU Process Memory instance name such as `pid_1234_luid_0x00000000_0x0000F2B1_phys_0`.
+#[cfg(any(windows, test))]
+fn pid_of_instance(name: &str) -> Option<u32> {
+    name.strip_prefix("pid_")?.split('_').next()?.parse().ok()
+}
+
+/// Folds per-process readings into per-program totals, largest first: names come from the process table, a program with
+/// several processes (a browser) adds up, and Cogitator itself and everything it started are left out, since those engines
+/// are the ones the ledger can unload and the gate is asking about everything else.
+fn rank_holders(rows: &[(u32, u64)], table: &[(u32, u32, String)], own_pid: u32) -> Vec<Holder> {
+    let parent_of: std::collections::HashMap<u32, u32> = table.iter().map(|(pid, parent, _)| (*pid, *parent)).collect();
+    let ours = |mut pid: u32| {
+        for _ in 0..16 {
+            if pid == own_pid {
+                return true;
+            }
+            match parent_of.get(&pid) {
+                Some(p) if *p != pid && *p != 0 => pid = *p,
+                _ => return false,
+            }
+        }
+        false
+    };
+    let name_of: std::collections::HashMap<u32, &str> = table.iter().map(|(pid, _, name)| (*pid, name.as_str())).collect();
+    let mut totals: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for (pid, mb) in rows {
+        if ours(*pid) {
+            continue;
+        }
+        let name = name_of.get(pid).map_or_else(|| format!("process {pid}"), |n| (*n).to_string());
+        *totals.entry(name).or_default() += mb;
+    }
+    let mut ranked: Vec<Holder> = totals.into_iter().filter(|(_, mb)| *mb >= HOLDER_FLOOR_MB).map(|(name, mb)| Holder { name, mb }).collect();
+    ranked.sort_by(|a, b| b.mb.cmp(&a.mb).then_with(|| a.name.cmp(&b.name)));
+    ranked
+}
+
+/// The refusal message's clause naming the biggest holders, or nothing when none is known.
+fn holders_clause(holders: &[Holder]) -> String {
+    if holders.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = holders.iter().take(4).map(|h| format!("{} {} MB", h.name, h.mb)).collect();
+    format!(" (held by other programs: {})", list.join(", "))
 }
 
 #[derive(Debug, Serialize)]
@@ -64,6 +130,9 @@ pub struct GateStatus {
     /// Seconds left on a pause the owner set by hand; absent when the gate is not paused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused_secs: Option<u64>,
+    /// Programs other than Cogitator holding the most video memory, largest first, when the system can say.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub vram_holders: Vec<Holder>,
     pub sample: Sample,
 }
 
@@ -74,6 +143,7 @@ pub struct Gate {
     /// The games seen at the latest reading that saw any, and when.
     last_games: Mutex<Option<(Instant, Vec<String>)>>,
     paused_until: Mutex<Option<Instant>>,
+    holders: Mutex<Option<(Instant, Vec<Holder>)>>,
 }
 
 impl Gate {
@@ -82,7 +152,22 @@ impl Gate {
     }
 
     pub fn with_sensors(cfg: GateConfig, sensors: Box<dyn Sensors>) -> Self {
-        Self { cfg, sensors, last: Mutex::new(None), last_games: Mutex::new(None), paused_until: Mutex::new(None) }
+        Self { cfg, sensors, last: Mutex::new(None), last_games: Mutex::new(None), paused_until: Mutex::new(None), holders: Mutex::new(None) }
+    }
+
+    /// The programs other than Cogitator that hold the most video memory, largest first; empty when the system does not
+    /// say. Read on demand and reused for a few seconds, because it is only wanted to explain a refusal.
+    pub fn vram_holders(&self) -> Vec<Holder> {
+        let mut cache = self.holders.lock().unwrap();
+        if let Some((at, h)) = cache.as_ref()
+            && at.elapsed() < HOLDERS_TTL
+        {
+            return h.clone();
+        }
+        let rows = self.sensors.vram_holders();
+        let ranked = if rows.is_empty() { Vec::new() } else { rank_holders(&rows, &process_table(), std::process::id()) };
+        *cache = Some((Instant::now(), ranked.clone()));
+        ranked
     }
 
     pub fn config(&self) -> &GateConfig {
@@ -162,7 +247,11 @@ impl Gate {
             && let Some(free) = s.vram_free_mb
             && free + reclaimable_mb < need_mb + self.cfg.headroom_mb(s.vram_total_mb)
         {
-            return Err(format!("only {free} MB of video memory is free and loading needs {need_mb} MB plus {} MB for the desktop", self.cfg.headroom_mb(s.vram_total_mb)));
+            return Err(format!(
+                "only {free} MB of video memory is free and loading needs {need_mb} MB plus {} MB for the desktop{}",
+                self.cfg.headroom_mb(s.vram_total_mb),
+                holders_clause(&self.vram_holders())
+            ));
         }
         Ok(())
     }
@@ -231,6 +320,7 @@ impl Gate {
             reasons,
             opens_in_secs: presence_only.then(|| self.cfg.idle_secs.saturating_sub(s.idle_secs)),
             paused_secs: self.paused_for().map(|d| d.as_secs()),
+            vram_holders: self.vram_holders(),
             sample: s,
         }
     }
@@ -417,12 +507,78 @@ mod system {
         found
     }
 
+    #[repr(C)]
+    struct CounterItem {
+        name: *const u16,
+        status: u32,
+        value: i64,
+    }
+
+    #[link(name = "pdh")]
+    unsafe extern "system" {
+        fn PdhOpenQueryW(source: *const u16, user: usize, query: *mut isize) -> i32;
+        fn PdhAddEnglishCounterW(query: isize, path: *const u16, user: usize, counter: *mut isize) -> i32;
+        fn PdhCollectQueryData(query: isize) -> i32;
+        fn PdhGetFormattedCounterArrayW(counter: isize, format: u32, size: *mut u32, count: *mut u32, items: *mut u64) -> i32;
+        fn PdhCloseQuery(query: isize) -> i32;
+    }
+
+    const PDH_FMT_LARGE: u32 = 0x400;
+    const PDH_MORE_DATA: i32 = 0x800007D2_u32 as i32;
+
+    /// Dedicated video memory per process as (pid, MB), from the "GPU Process Memory" performance counters, which are
+    /// what Task Manager shows. Several adapter instances of one pid are summed. A fresh query each time, so processes
+    /// that started since the last reading are included.
+    pub fn vram_holders() -> Vec<(u32, u64)> {
+        let path: Vec<u16> = "\\GPU Process Memory(*)\\Dedicated Usage".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: every handle is checked before use and the query is closed on every path out; the item buffer is sized by
+        // PDH itself (the first call reports the size, the second fills a buffer of at least that many bytes, 8-aligned).
+        unsafe {
+            let mut query: isize = 0;
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
+                return Vec::new();
+            }
+            let mut counter: isize = 0;
+            let mut rows: Vec<(u32, u64)> = Vec::new();
+            if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) == 0 && PdhCollectQueryData(query) == 0 {
+                let (mut size, mut count) = (0u32, 0u32);
+                if PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut size, &mut count, std::ptr::null_mut()) == PDH_MORE_DATA {
+                    let mut buf = vec![0u64; (size as usize).div_ceil(8) + 1];
+                    if PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut size, &mut count, buf.as_mut_ptr()) == 0 {
+                        let items = std::slice::from_raw_parts(buf.as_ptr() as *const CounterItem, count as usize);
+                        let mut by_pid: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+                        for item in items {
+                            if (item.status != 0 && item.status != 1) || item.name.is_null() {
+                                continue;
+                            }
+                            let mut len = 0;
+                            while *item.name.add(len) != 0 && len < 256 {
+                                len += 1;
+                            }
+                            let name = String::from_utf16_lossy(std::slice::from_raw_parts(item.name, len));
+                            if let Some(pid) = super::pid_of_instance(&name) {
+                                *by_pid.entry(pid).or_default() += (item.value.max(0) as u64) / (1 << 20);
+                            }
+                        }
+                        rows = by_pid.into_iter().collect();
+                    }
+                }
+            }
+            PdhCloseQuery(query);
+            rows
+        }
+    }
+
     pub struct Sensors;
 
     impl super::Sensors for Sensors {
         fn sample(&self, games: &[String]) -> Sample {
             let (free, total) = vram().map_or((None, None), |(f, t)| (Some(f), Some(t)));
             Sample { idle_secs: idle_secs(), games: running(games), vram_free_mb: free, vram_total_mb: total, ram_free_mb: crate::platform::available_ram_mb() }
+        }
+
+        fn vram_holders(&self) -> Vec<(u32, u64)> {
+            vram_holders()
         }
     }
 }
@@ -643,6 +799,74 @@ mod tests {
         fn sample(&self, _games: &[String]) -> Sample {
             self.0.lock().unwrap().clone()
         }
+    }
+
+    #[test]
+    fn a_gpu_counter_instance_name_gives_its_pid() {
+        assert_eq!(pid_of_instance("pid_1234_luid_0x00000000_0x0000F2B1_phys_0"), Some(1234));
+        assert_eq!(pid_of_instance("pid_7_luid_0x0_0x1_phys_1"), Some(7));
+        assert_eq!(pid_of_instance("luid_0x00000000_0x0000F2B1_phys_0"), None);
+        assert_eq!(pid_of_instance("pid_x_luid"), None);
+    }
+
+    #[test]
+    fn holders_add_up_by_program_skip_cogitator_and_its_engines_and_drop_the_small() {
+        let table: Vec<(u32, u32, String)> = vec![
+            (1, 0, "System".into()),
+            (10, 1, "cogitator.exe".into()),
+            (11, 10, "llama-server.exe".into()),
+            (12, 11, "worker.exe".into()),
+            (20, 1, "chrome.exe".into()),
+            (21, 20, "chrome.exe".into()),
+            (30, 1, "dwm.exe".into()),
+            (40, 1, "notepad.exe".into()),
+        ];
+        let rows = [(10, 500), (11, 3400), (12, 200), (20, 700), (21, 900), (30, 2100), (40, 12), (99, 150)];
+        let ranked = rank_holders(&rows, &table, 10);
+        assert_eq!(
+            ranked,
+            vec![
+                Holder { name: "dwm.exe".into(), mb: 2100 },
+                Holder { name: "chrome.exe".into(), mb: 1600 },
+                Holder { name: "process 99".into(), mb: 150 },
+            ]
+        );
+        assert_eq!(holders_clause(&ranked), " (held by other programs: dwm.exe 2100 MB, chrome.exe 1600 MB, process 99 150 MB)");
+        assert_eq!(holders_clause(&[]), "");
+    }
+
+    struct WithHolders(Arc<Mutex<Sample>>, Vec<(u32, u64)>);
+    impl Sensors for WithHolders {
+        fn sample(&self, _games: &[String]) -> Sample {
+            self.0.lock().unwrap().clone()
+        }
+        fn vram_holders(&self) -> Vec<(u32, u64)> {
+            self.1.clone()
+        }
+    }
+
+    #[test]
+    fn a_refusal_for_video_memory_names_the_biggest_holders() {
+        let me = std::process::id();
+        let cell = Arc::new(Mutex::new(Sample { idle_secs: 900, vram_free_mb: Some(3000), vram_total_mb: Some(16000), ..Sample::default() }));
+        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), game_holdoff_secs: 2, notify: false, yield_urls: Vec::new() };
+        // Our own process is skipped by pid; an unknown pid is named by number.
+        let g = Gate::with_sensors(cfg, Box::new(WithHolders(cell, vec![(me, 5000), (4_000_000, 2400)])));
+        let why = g.check(Class::Normal, 8000, false).unwrap_err();
+        assert!(why.contains("only 3000 MB of video memory is free"), "{why}");
+        assert!(why.contains("(held by other programs: process 4000000 2400 MB)"), "{why}");
+        assert_eq!(g.status().vram_holders, vec![Holder { name: "process 4000000".into(), mb: 2400 }]);
+    }
+
+    /// Reads the real counters on a Windows desktop; run by hand with `--ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn the_live_gpu_counters_name_holders() {
+        let rows = system::vram_holders();
+        let ranked = rank_holders(&rows, &process_table(), std::process::id());
+        eprintln!("{ranked:#?}");
+        assert!(!rows.is_empty(), "no GPU Process Memory counters were read");
     }
 
     fn gate(sample: Sample) -> (Gate, Arc<Mutex<Sample>>) {

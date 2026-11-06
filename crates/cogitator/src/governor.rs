@@ -94,9 +94,9 @@ pub fn judge(gate: &Gate, class: WorkClass, interactive: bool) -> Verdict {
         return verdict;
     }
     if let Some(free) = sample.vram_free_mb
-        && free < cfg.vram_headroom_mb
+        && free < cfg.headroom_mb(sample.vram_total_mb)
     {
-        verdict.reasons.push(format!("only {free} MB of video memory is free and the desktop keeps {} MB", cfg.vram_headroom_mb));
+        verdict.reasons.push(format!("only {free} MB of video memory is free and the desktop keeps {} MB", cfg.headroom_mb(sample.vram_total_mb)));
     }
     if let Some(free) = sample.ram_free_mb
         && free < RAM_TIGHT_MB

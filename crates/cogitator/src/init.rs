@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gated_machine_gates_every_engine_and_holds_no_headroom_back() {
+    fn a_gated_machine_gates_every_engine_and_leaves_the_headroom_automatic() {
         let dir = tempfile::tempdir().unwrap();
         let mut opts = options(dir.path());
         if build_config(&opts).is_err() {

@@ -1165,7 +1165,7 @@ async fn gate_view(State(state): State<AppState>) -> Json<serde_json::Value> {
     let mut doc = serde_json::to_value(gate.status()).unwrap_or_else(|_| json!({}));
     doc["enabled"] = json!(true);
     doc["idle_secs_needed"] = json!(gate.config().idle_secs);
-    doc["vram_headroom_mb"] = json!(gate.config().vram_headroom_mb);
+    doc["vram_headroom_mb"] = json!(gate.config().headroom_mb(gate.sample().vram_total_mb));
     doc["loaded"] = json!(held);
     Json(doc)
 }

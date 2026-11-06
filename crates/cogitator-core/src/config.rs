@@ -467,6 +467,8 @@ pub struct GateConfig {
     #[serde(default = "default_gate_idle")]
     pub idle_secs: u64,
     /// Video memory that must stay free after a gated engine loads, in MB, for the desktop and anything else running.
+    /// Zero (the default) means one sixteenth of the card's total memory, so every machine keeps the same share; a value
+    /// above zero replaces that share.
     #[serde(default = "default_gate_headroom")]
     pub vram_headroom_mb: u64,
     /// Executable names (matched without regard to case) that close the gate to every caller and unload idle gated engines while they run.
@@ -496,7 +498,14 @@ fn default_game_holdoff() -> u64 {
 }
 
 fn default_gate_headroom() -> u64 {
-    3000
+    0
+}
+
+impl GateConfig {
+    /// The video memory to keep free, in MB: the configured value, or one sixteenth of the card's `total_mb` when none is set.
+    pub fn headroom_mb(&self, total_mb: Option<u64>) -> u64 {
+        if self.vram_headroom_mb > 0 { self.vram_headroom_mb } else { total_mb.map_or(0, |t| t / 16) }
+    }
 }
 
 fn default_true() -> bool {

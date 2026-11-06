@@ -405,8 +405,9 @@ impl Manager {
         if !cfg.gated || cfg.resident || cfg.elastic {
             return 0;
         }
-        let Some(free) = gate.sample().vram_free_mb else { return 0 };
-        (cfg.memory_mb + gate.config().vram_headroom_mb).saturating_sub(free)
+        let sample = gate.sample();
+        let Some(free) = sample.vram_free_mb else { return 0 };
+        (cfg.memory_mb + gate.config().headroom_mb(sample.vram_total_mb)).saturating_sub(free)
     }
 
     /// The gated engines that are loaded now: id, MB, requests in flight, and seconds until an idle one unloads.

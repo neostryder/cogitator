@@ -160,9 +160,9 @@ impl Gate {
         }
         if !loaded
             && let Some(free) = s.vram_free_mb
-            && free + reclaimable_mb < need_mb + self.cfg.vram_headroom_mb
+            && free + reclaimable_mb < need_mb + self.cfg.headroom_mb(s.vram_total_mb)
         {
-            return Err(format!("only {free} MB of video memory is free and loading needs {need_mb} MB plus {} MB for the desktop", self.cfg.vram_headroom_mb));
+            return Err(format!("only {free} MB of video memory is free and loading needs {need_mb} MB plus {} MB for the desktop", self.cfg.headroom_mb(s.vram_total_mb)));
         }
         Ok(())
     }
@@ -178,7 +178,7 @@ impl Gate {
             return Some(format!("{game} is running"));
         }
         let free = s.vram_free_mb?;
-        (free < self.cfg.vram_headroom_mb).then(|| format!("only {free} MB of video memory is free"))
+        (free < self.cfg.headroom_mb(s.vram_total_mb)).then(|| format!("only {free} MB of video memory is free"))
     }
 
     /// What keeps media work off the machine whatever its class: the owner's pause or a running game. A job that is already
@@ -199,9 +199,9 @@ impl Gate {
         let s = self.sample();
         if !loaded {
             if let Some(free) = s.vram_free_mb
-                && free < self.cfg.vram_headroom_mb
+                && free < self.cfg.headroom_mb(s.vram_total_mb)
             {
-                return MediaPlan::Held(format!("only {free} MB of video memory is free and the desktop keeps {} MB", self.cfg.vram_headroom_mb));
+                return MediaPlan::Held(format!("only {free} MB of video memory is free and the desktop keeps {} MB", self.cfg.headroom_mb(s.vram_total_mb)));
             }
             if let Some(free) = s.ram_free_mb
                 && free < need_mb + ram_floor_mb
@@ -696,6 +696,16 @@ mod tests {
         assert!(s.ram_free_mb.is_some());
         assert_eq!(s.idle_secs, u64::MAX, "nobody's keyboard is watched on Linux");
         assert!(process_table().iter().any(|(pid, _, _)| *pid == std::process::id()));
+    }
+
+    #[test]
+    fn headroom_defaults_to_a_sixteenth_of_the_card_and_a_set_value_replaces_it() {
+        let mut cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), game_holdoff_secs: 0, notify: false, yield_urls: Vec::new() };
+        assert_eq!(cfg.headroom_mb(Some(16384)), 1024);
+        assert_eq!(cfg.headroom_mb(Some(10240)), 640);
+        assert_eq!(cfg.headroom_mb(None), 0);
+        cfg.vram_headroom_mb = 1500;
+        assert_eq!(cfg.headroom_mb(Some(16384)), 1500);
     }
 
     #[test]

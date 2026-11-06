@@ -1,0 +1,4 @@
+# labcage scope: one host:port per line. The egress proxy and the scan and browse helpers allow exactly these and nothing else.
+# host.docker.internal is the machine the cage runs on, so host.docker.internal:8080 means "localhost:8080 on this machine".
+# Add only apps you own: localhost or staging. Re-run `labcage.sh up` after editing.
+# host.docker.internal:8080

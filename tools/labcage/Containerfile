@@ -1,0 +1,47 @@
+# labcage agent image: OpenCode (MIT) as the agent loop, Playwright with Chromium for browsing, Nuclei (MIT) for scanning.
+# Built once; it holds no secrets. Every outbound connection goes through lab-proxy, and the model is reached only through lab-gw.
+FROM docker.io/library/node:24-bookworm-slim
+
+ARG OPENCODE_VERSION=1.19.5
+ARG PLAYWRIGHT_VERSION=1.65.0
+ARG NUCLEI_VERSION=3.11.1
+ARG TARGETARCH
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers \
+    NUCLEI_TEMPLATES=/opt/nuclei-templates \
+    PATH=/opt/tools:$PATH
+
+# The slim image has no CA bundle, so fetch it once over plain http (signed packages), then move every later fetch to https:
+# some networks rewrite plain-http downloads, which shows up as a hash mismatch.
+RUN printf 'Acquire::Retries "8";\n' > /etc/apt/apt.conf.d/80retries \
+ && apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+ && sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl unzip git python3 python3-pip jq ripgrep procps \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN npm install -g "opencode-ai@${OPENCODE_VERSION}" "playwright@${PLAYWRIGHT_VERSION}" \
+ && npx --yes playwright@${PLAYWRIGHT_VERSION} install --with-deps chromium \
+ && rm -rf /var/lib/apt/lists/* /root/.npm
+
+RUN mkdir -p /opt/tools \
+ && case "${TARGETARCH:-amd64}" in arm64) A=arm64;; *) A=amd64;; esac \
+ && curl -fsSL -o /tmp/nuclei.zip "https://github.com/projectdiscovery/nuclei/releases/download/v${NUCLEI_VERSION}/nuclei_${NUCLEI_VERSION}_linux_${A}.zip" \
+ && unzip -o /tmp/nuclei.zip nuclei -d /opt/tools && rm /tmp/nuclei.zip \
+ && git clone --depth 1 https://github.com/projectdiscovery/nuclei-templates "$NUCLEI_TEMPLATES" \
+ && git -C "$NUCLEI_TEMPLATES" rev-parse HEAD > /opt/nuclei-templates.commit && rm -rf "$NUCLEI_TEMPLATES/.git" \
+ && chmod -R a+rX /opt/tools "$NUCLEI_TEMPLATES" /opt/pw-browsers
+
+# Scope-checked wrappers: refuse a target that is not in the scope file (the proxy enforces the same list, so this is the second lock).
+COPY scan.sh /opt/tools/scan
+COPY pwbrowse.mjs /opt/tools/pwbrowse.mjs
+RUN chmod 0755 /opt/tools/scan && printf '#!/bin/sh\nexec node /opt/tools/pwbrowse.mjs "$@"\n' > /opt/tools/pwbrowse && chmod 0755 /opt/tools/pwbrowse
+ENV NODE_PATH=/usr/local/lib/node_modules
+
+RUN useradd --create-home --uid 10001 --shell /bin/bash lab
+USER lab
+WORKDIR /work
+CMD ["sleep", "infinity"]

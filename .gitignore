@@ -2,3 +2,5 @@
 node_modules/
 target/
 .dev/
+tools/labcage/state/
+tools/labcage/work/

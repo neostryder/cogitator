@@ -65,8 +65,8 @@ pub fn parse_role(text: &str) -> Result<RoleConfig, String> {
 pub fn parse_peer(text: &str) -> Result<PeerConfig, String> {
     let parts: Vec<&str> = text.split(',').map(str::trim).collect();
     match parts.as_slice() {
-        [name, url] => Ok(PeerConfig { name: name.to_string(), url: url.to_string(), key: None, key_file: None }),
-        [name, url, key_file] => Ok(PeerConfig { name: name.to_string(), url: url.to_string(), key: None, key_file: Some(slashes(Path::new(key_file))) }),
+        [name, url] => Ok(PeerConfig { name: name.to_string(), url: url.to_string(), urls: Vec::new(), key: None, key_file: None }),
+        [name, url, key_file] => Ok(PeerConfig { name: name.to_string(), url: url.to_string(), urls: Vec::new(), key: None, key_file: Some(slashes(Path::new(key_file))) }),
         _ => Err(format!("peer {text:?} needs the form name,url or name,url,key_file")),
     }
 }

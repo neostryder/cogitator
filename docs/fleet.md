@@ -18,6 +18,15 @@ These figures come from an inventory taken on one day. The cabinet shows what is
 
 A peer is another Cogitator that this one calls through its gateway with an `infer` key. Point `key_file` at the key so the secret stays out of the config, and add `manage` scope if the cabinet should show the peer's ledger. Any machine that others must reach needs `listen = "0.0.0.0:8470"`.
 
+A peer takes `url` for a single address, and it may instead (or also) take `urls`, a list of more addresses for the same machine, such as one for each network link. When both are set, `url` comes first, and the addresses are tried in that order. At each poll, which runs every 5 seconds, the first address that answers becomes the one in use, so the preferred address is back in use as soon as it answers again. When a request finds the address in use refusing or timing out connections, the request tries the other addresses before giving up. Any answer, even an error status, counts as final, so a request is never sent twice. If no address answers, the host list shows the failure for the first one. The host list (`GET /api/v1/hosts`) shows the address in use as `url` and all of the addresses as `urls`. A peer needs at least one address, and each address must start with `http://` or `https://`.
+
+```toml
+[[peers]]
+name = "bazzite"
+urls = ["http://192.168.2.60:8470", "http://192.168.2.28:8470"]
+key_file = "D:/Cogitator/peer-bazzite.key"
+```
+
 A peer that answers 401 or 403 is marked down, and so is one that cannot be reached. It stays out of the way until it answers again, and a peer whose gate is closed leaves the roster for as long as the gate holds. A request that another Cogitator already forwarded is served from local models only, so two machines never pass one request back and forth.
 
 ## Roles and chains

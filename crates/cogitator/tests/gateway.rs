@@ -984,7 +984,7 @@ fn broken(id: &str) -> EngineConfig {
 }
 
 fn peer_of(name: &str, far: &Harness) -> cogitator_core::config::PeerConfig {
-    cogitator_core::config::PeerConfig { name: name.into(), url: far.base.clone(), key: Some(far.manage.clone()), key_file: None }
+    cogitator_core::config::PeerConfig { name: name.into(), url: far.base.clone(), urls: Vec::new(), key: Some(far.manage.clone()), key_file: None }
 }
 
 fn refusing(name: &str, chain: &[&str]) -> RoleConfig {
@@ -1096,6 +1096,7 @@ async fn a_dead_peer_is_skipped_and_the_failure_names_every_link() {
     let dead = cogitator_core::config::PeerConfig {
         name: "dead".into(),
         url: format!("http://127.0.0.1:{}", free_port()),
+        urls: Vec::new(),
         key: Some("cog_x".into()),
         key_file: None,
     };
@@ -1110,13 +1111,34 @@ async fn a_dead_peer_is_skipped_and_the_failure_names_every_link() {
     near.finish().await;
 }
 
+/// A peer with two addresses whose first one is dead is reached on the second, and the host list shows which is in use.
+#[tokio::test]
+async fn a_peer_with_a_dead_first_address_is_reached_on_the_next_one() {
+    let far = node("fleet-far-urls", "far", vec![engine("beta", 2000, 1, 600)], vec![], vec![]).await;
+    let both = cogitator_core::config::PeerConfig {
+        name: "far".into(),
+        url: format!("http://127.0.0.1:{}", free_port()),
+        urls: vec![far.base.clone()],
+        key: Some(far.manage.clone()),
+        key_file: None,
+    };
+    let near = node("fleet-near-urls", "near", vec![broken("alpha")], vec![role("main", &["alpha", "beta@far"])], vec![both]).await;
+    let resp = near.chat("main", json!({})).await;
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    let hosts: Value = near.client.get(format!("{}/api/v1/hosts", near.base)).bearer_auth(&near.manage).send().await.unwrap().json().await.unwrap();
+    assert_eq!(hosts["peers"][0]["url"], far.base.trim_end_matches('/'));
+    assert_eq!(hosts["peers"][0]["up"], true);
+    near.finish().await;
+    far.finish().await;
+}
+
 /// A front-door machine whose first link is a dead peer (Eru is down), with two live peers behind it. A burst of requests
 /// at once must all be answered by the first live link, and when that machine goes away too the next one takes over.
 #[tokio::test]
 async fn a_burst_is_answered_through_the_remaining_peers_when_the_first_machine_is_down() {
     let bilbo = node("stress-bilbo", "bilbo", vec![engine("beta", 2000, 1, 600)], vec![], vec![]).await;
     let bazzite = node("stress-bazzite", "bazzite", vec![engine("gamma", 2000, 1, 600)], vec![], vec![]).await;
-    let eru = cogitator_core::config::PeerConfig { name: "eru".into(), url: format!("http://127.0.0.1:{}", free_port()), key: Some("cog_x".into()), key_file: None };
+    let eru = cogitator_core::config::PeerConfig { name: "eru".into(), url: format!("http://127.0.0.1:{}", free_port()), urls: Vec::new(), key: Some("cog_x".into()), key_file: None };
     let front = node(
         "stress-front",
         "gamemaster",
@@ -1191,6 +1213,7 @@ async fn a_role_that_refuses_to_degrade_fails_rather_than_serving_a_different_mo
     let dead = cogitator_core::config::PeerConfig {
         name: "dead".into(),
         url: format!("http://127.0.0.1:{}", free_port()),
+        urls: Vec::new(),
         key: None,
         key_file: None,
     };

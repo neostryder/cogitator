@@ -536,13 +536,25 @@ pub struct RegisterTemplate {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PeerConfig {
     pub name: String,
-    /// Base address of the peer's gateway, for example `http://192.168.2.154:8470`.
+    /// Base address of the peer's gateway, for example `http://192.168.2.154:8470`. Leave it out when `urls` lists the addresses.
+    #[serde(default)]
     pub url: String,
+    /// More addresses for the same peer, tried in order after `url`. The first one that answers is used, so a machine with two
+    /// network links stays reachable when the preferred one is down, and the preferred one is used again as soon as it answers.
+    #[serde(default)]
+    pub urls: Vec<String>,
     /// The key this host presents to the peer. Prefer `key_file`, so the secret stays out of the config.
     #[serde(default)]
     pub key: Option<String>,
     #[serde(default)]
     pub key_file: Option<PathBuf>,
+}
+
+impl PeerConfig {
+    /// Every address to try, in order: `url` when set, then `urls`.
+    pub fn addresses(&self) -> Vec<String> {
+        self.url.split_whitespace().chain(self.urls.iter().map(String::as_str)).map(|u| u.trim_end_matches('/').to_string()).collect()
+    }
 }
 
 /// Whether a role may be served by a model other than the first in its chain.
@@ -842,8 +854,9 @@ impl Config {
             if Some(p.name.as_str()) == self.name.as_deref() {
                 return Err(ConfigError::Invalid(format!("peer {} has this machine's own name", p.name)));
             }
-            if !(p.url.starts_with("http://") || p.url.starts_with("https://")) {
-                return Err(ConfigError::Invalid(format!("peer {} needs an http or https url", p.name)));
+            let addresses = p.addresses();
+            if addresses.is_empty() || !addresses.iter().all(|u| u.starts_with("http://") || u.starts_with("https://")) {
+                return Err(ConfigError::Invalid(format!("peer {} needs an http or https url, and every entry in urls must be one", p.name)));
             }
             if p.key.is_some() && p.key_file.is_some() {
                 return Err(ConfigError::Invalid(format!("peer {} sets both key and key_file", p.name)));
@@ -1125,6 +1138,34 @@ chain = [{chain}]
 "
         );
         toml::from_str::<Config>(&text).expect("test config parses").validate()
+    }
+
+    #[test]
+    fn a_peer_may_list_several_addresses_and_needs_at_least_one() {
+        let two = "[[peers]]
+name = \"bazzite\"
+urls = [\"http://192.168.2.60:8470\", \"http://192.168.2.28:8470/\"]
+";
+        assert!(fleet("\"gemma@bazzite\"", two).is_ok());
+        let both = "[[peers]]
+name = \"bazzite\"
+url = \"http://192.168.2.60:8470\"
+urls = [\"http://192.168.2.28:8470\"]
+";
+        assert!(fleet("\"gemma@bazzite\"", both).is_ok());
+        let cfg: Config = toml::from_str(&format!("listen = \"127.0.0.1:1\"
+data_dir = \"d\"
+{both}")).unwrap();
+        assert_eq!(cfg.peers[0].addresses(), vec!["http://192.168.2.60:8470", "http://192.168.2.28:8470"]);
+        let none = "[[peers]]
+name = \"bazzite\"
+";
+        assert!(fleet("\"gemma@bazzite\"", none).is_err());
+        let bad = "[[peers]]
+name = \"bazzite\"
+urls = [\"http://192.168.2.60:8470\", \"192.168.2.28:8470\"]
+";
+        assert!(fleet("\"gemma@bazzite\"", bad).is_err());
     }
 
     const BILBO: &str = "[[peers]]

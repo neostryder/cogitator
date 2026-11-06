@@ -9,6 +9,7 @@ use cogitator_core::config::{Config, Degrade};
 use cogitator_core::keys::Class;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -35,7 +36,10 @@ struct PeerState {
 
 pub struct Peer {
     pub name: String,
-    url: String,
+    /// Every address the peer answers on, in order of preference. Never empty.
+    urls: Vec<String>,
+    /// Index in `urls` of the address that answered at the latest poll.
+    active: AtomicUsize,
     key: Option<String>,
     state: Mutex<PeerState>,
     /// Counts the times this peer was marked down, so a request in flight to it can stop waiting the moment it is.
@@ -43,6 +47,11 @@ pub struct Peer {
 }
 
 impl Peer {
+    /// The address requests go to now: the first one in the list that answered at the latest poll.
+    pub fn url(&self) -> &str {
+        &self.urls[self.active.load(Ordering::Relaxed).min(self.urls.len() - 1)]
+    }
+
     pub fn is_up(&self) -> bool {
         !self.state.lock().unwrap().down
     }
@@ -107,7 +116,8 @@ impl Fleet {
             };
             peers.push(Arc::new(Peer {
                 name: p.name.clone(),
-                url: p.url.trim_end_matches('/').to_string(),
+                urls: p.addresses(),
+                active: AtomicUsize::new(0),
                 key,
                 state: Mutex::new(PeerState::default()),
                 down_epoch: watch::channel(0).0,
@@ -152,16 +162,17 @@ impl Fleet {
         });
     }
 
-    fn get(&self, peer: &Peer, path: &str) -> reqwest::RequestBuilder {
-        let mut req = self.http.get(format!("{}{path}", peer.url)).header(VIA_HEADER, &self.name).timeout(POLL_TIMEOUT);
+    fn get(&self, peer: &Peer, base: &str, path: &str) -> reqwest::RequestBuilder {
+        let mut req = self.http.get(format!("{base}{path}")).header(VIA_HEADER, &self.name).timeout(POLL_TIMEOUT);
         if let Some(k) = &peer.key {
             req = req.bearer_auth(k);
         }
         req
     }
 
-    pub async fn poll(&self, peer: &Peer) {
-        let result = match self.get(peer, "/v1/models").send().await {
+    /// Reads the models one address of the peer lists.
+    async fn poll_models(&self, peer: &Peer, base: &str) -> Result<Vec<Value>, String> {
+        match self.get(peer, base, "/v1/models").send().await {
             Ok(r) if r.status().is_success() => match r.json::<Value>().await {
                 // A peer on an older build also lists the models it heard about from others; those carry an `@` and
                 // are not this peer's own, so they are dropped rather than nested a level deeper.
@@ -171,10 +182,39 @@ impl Fleet {
             Ok(r) if r.status() == 401 || r.status() == 403 => Err("the peer rejected this host's key".to_string()),
             Ok(r) => Err(format!("the peer answered {}", r.status().as_u16())),
             Err(e) => Err(if e.is_timeout() { "no answer".to_string() } else { "cannot connect".to_string() }),
+        }
+    }
+
+    pub async fn poll(&self, peer: &Peer) {
+        // Try the addresses in order and use the first that answers, so the preferred one is back in use as soon as it is up.
+        // When none answers, the failure shown is the first address's.
+        let mut found = None;
+        let mut first_failure = None;
+        for (i, base) in peer.urls.iter().enumerate() {
+            match self.poll_models(peer, base).await {
+                Ok(models) => {
+                    found = Some((i, models));
+                    break;
+                }
+                Err(why) => {
+                    first_failure.get_or_insert(why);
+                }
+            }
+        }
+        let mut base = peer.url().to_string();
+        let result = match found {
+            Some((i, models)) => {
+                if peer.active.swap(i, Ordering::Relaxed) != i {
+                    tracing::info!(peer = %peer.name, address = %peer.urls[i], "peer address changed");
+                }
+                base = peer.urls[i].clone();
+                Ok(models)
+            }
+            None => Err(first_failure.unwrap_or_else(|| "cannot connect".to_string())),
         };
         // The ledger needs a manage key; without one the peer is still usable, only its memory is not shown.
         let ledger = match &result {
-            Ok(_) => match self.get(peer, "/api/v1/ledger").send().await {
+            Ok(_) => match self.get(peer, &base, "/api/v1/ledger").send().await {
                 Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
                 _ => None,
             },
@@ -217,24 +257,40 @@ impl Fleet {
         class: Class,
     ) -> Result<reqwest::Response, ForwardError> {
         let mut gone = peer.watch_down();
-        let mut req = self.http.request(method, format!("{}{path}", peer.url)).header(VIA_HEADER, &self.name).body(body);
-        if class != Class::Normal {
-            req = req.header(CLASS_HEADER, if class == Class::Low { "low" } else { "interactive" });
-        }
-        if let Some(k) = &peer.key {
-            req = req.bearer_auth(k);
-        }
-        if let Some(ct) = content_type {
-            req = req.header(header::CONTENT_TYPE, ct);
-        }
         // Marked down between the caller's check and now: do not start a wait nothing will end.
         if !peer.is_up() {
             return Err(ForwardError::PeerDown);
         }
-        tokio::select! {
-            sent = req.send() => sent.map_err(ForwardError::Net),
-            _ = gone.changed() => Err(ForwardError::PeerDown),
+        // The address in use first, then the others in order, so a request does not fail on an address that went away since the
+        // last poll while another one answers. Only a refused or timed-out connection moves on; any answer, even an error, is final.
+        let first = peer.active.load(Ordering::Relaxed).min(peer.urls.len() - 1);
+        let order: Vec<usize> = std::iter::once(first).chain((0..peer.urls.len()).filter(|i| *i != first)).collect();
+        let mut last = None;
+        for i in order {
+            let mut req = self.http.request(method.clone(), format!("{}{path}", peer.urls[i])).header(VIA_HEADER, &self.name).body(body.clone());
+            if class != Class::Normal {
+                req = req.header(CLASS_HEADER, if class == Class::Low { "low" } else { "interactive" });
+            }
+            if let Some(k) = &peer.key {
+                req = req.bearer_auth(k);
+            }
+            if let Some(ct) = content_type {
+                req = req.header(header::CONTENT_TYPE, ct);
+            }
+            let sent = tokio::select! {
+                sent = req.send() => sent,
+                _ = gone.changed() => return Err(ForwardError::PeerDown),
+            };
+            match sent {
+                Ok(resp) => {
+                    peer.active.store(i, Ordering::Relaxed);
+                    return Ok(resp);
+                }
+                Err(e) if e.is_connect() || e.is_timeout() => last = Some(e),
+                Err(e) => return Err(ForwardError::Net(e)),
+            }
         }
+        Err(ForwardError::Net(last.expect("a peer always has an address")))
     }
 
     /// Every model the peers that are up report, named `model@peer`, for `/v1/models`.
@@ -265,7 +321,8 @@ impl Fleet {
                 let s = p.state.lock().unwrap();
                 json!({
                     "name": p.name,
-                    "url": p.url,
+                    "url": p.url(),
+                    "urls": p.urls,
                     "up": !s.down,
                     "error": s.error,
                     "checked_secs_ago": s.checked.map(|t| t.elapsed().as_secs()),
@@ -333,7 +390,7 @@ mod tests {
             drop(conn);
         });
         let fleet = Arc::new(Fleet::solo("here"));
-        let peer = Arc::new(Peer { name: "there".into(), url, key: None, state: Mutex::new(PeerState::default()), down_epoch: watch::channel(0).0 });
+        let peer = Arc::new(Peer { name: "there".into(), urls: vec![url], active: AtomicUsize::new(0), key: None, state: Mutex::new(PeerState::default()), down_epoch: watch::channel(0).0 });
         let marker = {
             let (fleet, peer) = (fleet.clone(), peer.clone());
             tokio::spawn(async move {
@@ -351,7 +408,7 @@ mod tests {
     #[tokio::test]
     async fn a_forward_to_a_peer_already_down_returns_at_once() {
         let fleet = Fleet::solo("here");
-        let peer = Peer { name: "there".into(), url: "http://127.0.0.1:9".into(), key: None, state: Mutex::new(PeerState::default()), down_epoch: watch::channel(0).0 };
+        let peer = Peer { name: "there".into(), urls: vec!["http://127.0.0.1:9".into()], active: AtomicUsize::new(0), key: None, state: Mutex::new(PeerState::default()), down_epoch: watch::channel(0).0 };
         fleet.mark_down(&peer, "test");
         let out = fleet.forward(&peer, Method::POST, "/v1/models", None, Bytes::new(), Class::Normal).await;
         assert!(matches!(out, Err(ForwardError::PeerDown)));

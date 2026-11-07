@@ -1,7 +1,7 @@
 // The Engine Cabinet shell: the key gate, the header, the theme and effects switches, the poller and the router.
 // Components use the light DOM and build elements with h(), so nothing from the network is ever parsed as HTML.
 
-import { FIXTURE_TASKS, FIXTURE_TRENDING, FIXTURE_SEARCH, FIXTURE_PICKS, FIXTURE_SIZES } from '/ui/fixtures.js';
+import { FIXTURE_TASKS, FIXTURE_TRENDING, FIXTURE_SEARCH, FIXTURE_PICKS, FIXTURE_SIZES, FIXTURE_GATE, FIXTURE_PRESSURE_HOSTS } from '/ui/fixtures.js';
 
 export function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
@@ -102,6 +102,7 @@ export async function api(path, opts = {}) {
   });
   const data = await r.json().catch(() => null);
   if (path === '/api/v1/hosts') store.offline = r.headers.has('x-cogitator-offline');
+  if (path === '/api/v1/gate') store.gateOffline = r.headers.has('x-cogitator-offline');
   if (r.status === 401 || r.status === 403) {
     const e = new ApiError(data?.error?.message || 'the key was refused', r.status, data?.error?.code);
     if (opts.quietAuth !== true) signOut(r.status === 403 ? 'That key can read but not manage. Use a manage key.' : 'That key was refused.');
@@ -150,7 +151,7 @@ export function mediaSearch(task, query = '', options = {}) {
 
 // ---- live data ----
 // One long request carries every change as it happens. If it cannot be held, a plain poll keeps the page honest until it can.
-export const store = { hosts: null, installs: [], catalog: [], activity: null, skew: 0, failing: false, offline: false, live: false };
+export const store = { hosts: null, installs: [], catalog: [], activity: null, gate: null, gateFailing: false, gateOffline: false, skew: 0, failing: false, offline: false, live: false };
 const bus = new EventTarget();
 export const onData = (fn) => { bus.addEventListener('data', fn); return () => bus.removeEventListener('data', fn); };
 let timer = null;
@@ -168,10 +169,28 @@ function apply(hosts, installs, catalog, activity) {
   bus.dispatchEvent(new Event('data'));
 }
 
+async function refreshGate() {
+  try {
+    store.gate = mediaFixture() ? FIXTURE_GATE : await api('/api/v1/gate');
+    store.gateFailing = false;
+  } catch (e) {
+    store.gate = null;
+    store.gateFailing = true;
+    store.gateOffline = false;
+  }
+}
+
 export async function refresh() {
+  if (mediaFixture()) {
+    await refreshGate();
+    store.offline = false;
+    store.gateOffline = false;
+    apply(FIXTURE_PRESSURE_HOSTS, null, null, null);
+    return;
+  }
   try {
     const [hosts, installs, catalog, activity] = await Promise.all([
-      api('/api/v1/hosts'), api('/v1/cogitator/installs'), api('/v1/cogitator/catalog'), api('/api/v1/activity'),
+      api('/api/v1/hosts'), api('/v1/cogitator/installs'), api('/v1/cogitator/catalog'), api('/api/v1/activity'), refreshGate(),
     ]);
     apply(hosts, installs, catalog, activity);
     return;
@@ -205,6 +224,7 @@ async function hold(signal) {
       try {
         const doc = JSON.parse(frame.slice(6));
         store.offline = false;
+        await refreshGate();
         apply(doc.hosts, doc.installs, doc.catalog, doc.activity);
       } catch (e) { /* a torn frame is dropped; the next snapshot replaces it */ }
     }
@@ -231,7 +251,7 @@ async function keepLive() {
 function startPolling() {
   stopPolling();
   refresh();
-  keepLive();
+  if (!mediaFixture()) keepLive();
 }
 function stopPolling() {
   stream?.abort(); stream = null; store.live = false;
@@ -252,6 +272,9 @@ export function signOut(message) {
   setKey(null, false);
   stopPolling();
   store.hosts = null;
+  store.gate = null;
+  store.gateFailing = false;
+  store.gateOffline = false;
   appEl?.showGate(message);
 }
 
@@ -304,6 +327,7 @@ class CabApp extends HTMLElement {
 
   /** Asks the gateway who Cloudflare Access says is here; only a visitor it cannot vouch for sees the key box. */
   async open() {
+    if (mediaFixture()) { this.showApp(); return; }
     let me = null;
     let why = '';
     // A single failed or slow answer must not send a signed-in manager to the key box, so it is asked up to three times.

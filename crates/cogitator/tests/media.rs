@@ -40,6 +40,7 @@ fn fake(id: &str, port: u16, memory_mb: u64, health: &str, idle_ttl_secs: u64) -
         env: Default::default(),
         env_files: Vec::new(),
         resident: false,
+        pinned: false,
         warm: false,
         serves: Vec::new(),
         upstream_model: None,
@@ -601,7 +602,7 @@ impl Sensors for Dial {
 
 fn dialed_gate(idle_secs: u64) -> (Arc<Gate>, Arc<Mutex<Sample>>) {
     let cell = Arc::new(Mutex::new(Sample { idle_secs, ..Default::default() }));
-    let cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false, yield_urls: Vec::new() };
+    let cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false, yield_urls: Vec::new(), pressure_shed: false, ..Default::default() };
     (Arc::new(Gate::with_sensors(cfg, Box::new(Dial(cell.clone())))), cell)
 }
 

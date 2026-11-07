@@ -663,6 +663,7 @@ async fn engine_catalog(State(state): State<AppState>) -> Json<serde_json::Value
                 command: cfg.command.to_string_lossy().to_string(),
                 args: cfg.args,
                 uses: cfg.uses,
+                backups: cfg.backups,
                 strengths: cfg.strengths,
                 limits: cfg.limits,
             })

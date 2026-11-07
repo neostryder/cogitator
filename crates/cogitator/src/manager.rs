@@ -279,16 +279,16 @@ impl Manager {
         self.engines.read().unwrap().values().any(|e| e.cfg.id == id || e.cfg.serves_name(id)) || self.roles.contains_key(id)
     }
 
-    /// The models that may serve a name, in order: itself for a model, its chain for a role, and
-    /// otherwise the engines that list the name in `serves`.
+    /// The models that may serve a name, in order: a model and its backups, a role's explicit chain,
+    /// or the engines that list the name in `serves`.
     pub fn candidates(&self, name: &str) -> Vec<String> {
         // A role wins over an engine of the same name, so a role can put the local engine first and peers after it.
         if let Some(chain) = self.roles.get(name) {
             return chain.clone();
         }
         let engines = self.engines.read().unwrap();
-        if engines.contains_key(name) {
-            return vec![name.to_string()];
+        if let Some(engine) = engines.get(name) {
+            return std::iter::once(name.to_string()).chain(engine.cfg.backups.iter().cloned()).collect();
         }
         let mut ids: Vec<String> = engines.values().filter(|e| e.cfg.serves_name(name)).map(|e| e.cfg.id.clone()).collect();
         ids.sort();

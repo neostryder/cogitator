@@ -43,6 +43,7 @@ fn fake(id: &str, port: u16, memory_mb: u64, health: &str, idle_ttl_secs: u64) -
         pinned: false,
         warm: false,
         serves: Vec::new(),
+        backups: Vec::new(),
         upstream_model: None,
         passthrough: false,
         elastic: false,

@@ -287,6 +287,7 @@ impl MediaConfig {
             pinned: false,
             warm: false,
             serves: Vec::new(),
+            backups: Vec::new(),
             upstream_model: None,
             passthrough: false,
             elastic: false,
@@ -415,6 +416,7 @@ impl SdModel {
             pinned: false,
             warm: false,
             serves: Vec::new(),
+            backups: Vec::new(),
             upstream_model: None,
             passthrough: false,
             elastic: false,
@@ -705,6 +707,9 @@ pub struct EngineConfig {
     /// adapter name to one Laya server.
     #[serde(default)]
     pub serves: Vec<String>,
+    /// Peer models keep direct requests moving when this engine cannot serve them. Role chains stay explicit.
+    #[serde(default)]
+    pub backups: Vec<String>,
     /// The model name the engine's own API expects, sent in place of the name the client asked for (Apple's `fm serve`
     /// only knows `system`, for example). Unset, the body goes through untouched.
     #[serde(default)]
@@ -907,6 +912,21 @@ impl Config {
                 return Err(ConfigError::Invalid(format!("peer {} sets both key and key_file", p.name)));
             }
         }
+        let local_name = self.name.clone().or_else(|| std::env::var("COMPUTERNAME").ok()).or_else(|| std::env::var("HOSTNAME").ok()).unwrap_or_else(|| "cogitator".into());
+        for e in &self.engines {
+            for backup in &e.backups {
+                let (model, peer) = split_member(backup);
+                let Some(peer) = peer.filter(|_| !model.contains('@') && !model.trim().is_empty()) else {
+                    return Err(ConfigError::Invalid(format!("engine {} backup {backup:?} must be model@peer with exactly one peer", e.id)));
+                };
+                if peer == local_name {
+                    return Err(ConfigError::Invalid(format!("engine {} backup {backup} names the local node; backups must use another device", e.id)));
+                }
+                if !peer_names.contains(peer) {
+                    return Err(ConfigError::Invalid(format!("engine {} backup {backup} names unknown peer {peer}", e.id)));
+                }
+            }
+        }
         let catalog = crate::catalog::Catalog::bundled();
         let mut names = std::collections::HashSet::new();
         for r in &self.roles {
@@ -975,6 +995,27 @@ port = 9000
 memory_mb = 100
 {extra}");
         toml::from_str(&text).expect("test engine parses")
+    }
+
+    #[test]
+    fn engine_backups_default_empty_and_accept_peer_model_names() {
+        assert!(engine_with("").backups.is_empty());
+        let mut cfg: Config = toml::from_str(&format!("data_dir = \"d\"\nname = \"eru\"\n{BILBO}")).unwrap();
+        let e = engine_with("backups = [\"e@bilbo\", \"smaller@bilbo\", \"smallest@bilbo\"]");
+        assert_eq!(e.backups, vec!["e@bilbo", "smaller@bilbo", "smallest@bilbo"]);
+        cfg.engines.push(e);
+        assert!(cfg.validate().is_ok(), "more than two backups are accepted");
+    }
+
+    #[test]
+    fn engine_backups_reject_unknown_peers_local_nodes_and_nested_hops() {
+        let mut cfg: Config = toml::from_str(&format!("data_dir = \"d\"\nname = \"eru\"\n{BILBO}")).unwrap();
+        cfg.engines.push(engine_with(""));
+        for (member, message) in [("e@missing", "unknown peer missing"), ("e@eru", "local node"), ("e", "model@peer"), ("e@", "model@peer"), ("@bilbo", "model@peer"), ("e@eru@bilbo", "exactly one peer")] {
+            cfg.engines[0].backups = vec![member.into()];
+            let error = cfg.validate().unwrap_err().to_string();
+            assert!(error.contains(message), "{member}: {error}");
+        }
     }
 
     #[test]

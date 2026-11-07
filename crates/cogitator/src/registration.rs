@@ -59,6 +59,7 @@ pub fn engine_for(
         pinned: false,
         warm: false,
         serves: Vec::new(),
+        backups: Vec::new(),
         upstream_model: None,
         passthrough: false,
         elastic: false,

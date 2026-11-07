@@ -40,6 +40,7 @@ fn engine(id: &str, mb: u64, priority: u8, idle: u64) -> EngineConfig {
         pinned: false,
         warm: false,
         serves: Vec::new(),
+        backups: Vec::new(),
         upstream_model: None,
         passthrough: false,
         elastic: false,
@@ -1038,6 +1039,141 @@ async fn a_role_falls_over_to_a_peer_and_says_where_it_was_served() {
     assert_eq!(direct.headers()["x-cogitator-chain-position"], "1/1");
     assert!(direct.headers().get("x-cogitator-degraded").is_none());
     near.finish().await;
+    far.finish().await;
+}
+
+#[test]
+fn check_warns_about_more_than_two_engine_backups() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("backups.toml");
+    std::fs::write(&path, "data_dir = \"d\"\nname = \"near\"\n[[peers]]\nname = \"far\"\nurl = \"http://127.0.0.1:9\"\n[[engines]]\nid = \"heavy\"\ncommand = \"unused\"\nport = 9000\nmemory_mb = 100\nbackups = [\"heavy@far\", \"small@far\", \"tiny@far\"]\n").unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cogitator"));
+    command.arg("--config").arg(&path).arg("check");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout).unwrap().contains("config ok: 1 engine(s)"));
+    assert!(String::from_utf8(output.stderr).unwrap().contains("warning: engine heavy lists 3 backups"));
+}
+
+#[tokio::test]
+async fn direct_engine_backups_obey_the_gate_headers_and_explicit_chains() {
+    let far = node("backup-gate-far", "far", vec![engine("heavy", 1000, 1, 600), engine("small", 1000, 1, 600)], vec![], vec![]).await;
+    for (index, backup) in ["heavy", "small"].iter().enumerate() {
+        let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 900, games: vec!["Game.exe".into()], ..Default::default() }));
+        let cfg = cogitator_core::config::GateConfig { games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false, ..Default::default() };
+        let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(cfg, Box::new(Dial(dial.clone()))));
+        let mut heavy = engine("heavy", 2000, 1, 600);
+        heavy.gated = true;
+        heavy.backups = vec![format!("{backup}@far")];
+        let near = start_node_gated(&format!("backup-gate-{index}"), "near", vec![heavy, engine("light", 0, 1, 600)], vec![role("work", &["heavy", "light"])], Default::default(), vec![peer_of("far", &far)], Some(gate.clone())).await;
+        assert_eq!(near.manager.candidates("heavy"), vec!["heavy".to_string(), format!("{backup}@far")]);
+        assert_eq!(near.manager.candidates("work"), vec!["heavy", "light"]);
+        assert_eq!(near.manager.role_names(), vec![("work".into(), vec!["heavy".into(), "light".into()])]);
+        assert!(!near.manager.is_spread("heavy"));
+
+        let response = near.chat("heavy", json!({})).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["x-cogitator-host"], "far");
+        assert_eq!(response.headers()["x-cogitator-model"], *backup);
+        assert_eq!(response.headers()["x-cogitator-chain-position"], "2/2");
+        assert_eq!(response.headers().get("x-cogitator-degraded").is_some(), *backup != "heavy");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["model"], *backup);
+        assert_eq!(body["served_by"], *backup);
+        assert!(!near.manager.is_loaded("heavy"));
+
+        let role_response = near.chat("work", json!({})).await;
+        assert_eq!(role_response.status(), 200);
+        assert_eq!(role_response.headers()["x-cogitator-host"], "near");
+        assert_eq!(role_response.headers()["x-cogitator-model"], "light");
+        assert_eq!(role_response.headers()["x-cogitator-chain-position"], "2/2");
+        let forwarded = near.client.post(format!("{}/v1/chat/completions", near.base)).bearer_auth(&near.infer).header("x-cogitator-via", "front").json(&json!({"model": "heavy", "messages": []})).send().await.unwrap();
+        assert_eq!(forwarded.status(), 503);
+        assert!(forwarded.json::<Value>().await.unwrap()["error"]["message"].as_str().unwrap().contains("already forwarded"));
+
+        let pinned = near.chat(&format!("{backup}@far"), json!({})).await;
+        assert_eq!(pinned.status(), 200);
+        assert_eq!(pinned.headers()["x-cogitator-chain-position"], "1/1");
+        assert!(pinned.headers().get("x-cogitator-degraded").is_none());
+        let catalog: Value = near.client.get(format!("{}/api/v1/catalog", near.base)).bearer_auth(&near.manage).send().await.unwrap().json().await.unwrap();
+        let engines = catalog["engines"].as_array().unwrap();
+        assert_eq!(engines.iter().find(|e| e["id"] == "heavy").unwrap()["backups"], json!([format!("{backup}@far")]));
+        assert_eq!(engines.iter().find(|e| e["id"] == "light").unwrap()["backups"], json!([]));
+
+        dial.lock().unwrap().games.clear();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !gate.sample().games.is_empty() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.unwrap();
+        let local = near.chat("heavy", json!({})).await;
+        assert_eq!(local.status(), 200);
+        assert_eq!(local.headers()["x-cogitator-host"], "near");
+        assert_eq!(local.headers()["x-cogitator-model"], "heavy");
+        assert_eq!(local.headers()["x-cogitator-chain-position"], "1/2");
+        assert!(local.headers().get("x-cogitator-degraded").is_none());
+        near.finish().await;
+    }
+    far.finish().await;
+}
+
+#[tokio::test]
+async fn direct_engine_backups_finish_busy_work_and_take_new_work_during_pressure() {
+    let far = node("backup-pressure-far", "far", vec![engine("small", 1000, 1, 600)], vec![], vec![]).await;
+    let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 900, vram_total_mb: Some(16000), vram_free_mb: Some(15000), vram_cogitator_mb: Some(1000), ..Default::default() }));
+    let cfg = cogitator_core::config::GateConfig { pressure_drain_secs: 15, ..pressure_config() };
+    let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(cfg, Box::new(Dial(dial.clone()))));
+    let mut heavy = engine("heavy", 4000, 1, 600);
+    heavy.backups = vec!["small@far".into()];
+    let near = start_node_gated("backup-pressure-near", "near", vec![heavy], vec![], Default::default(), vec![peer_of("far", &far)], Some(gate)).await;
+    let running = slow_chat(&near, &near.infer, "heavy", 6500);
+    wait_for_model(&near, "heavy", false, 1).await;
+    dial.lock().unwrap().vram_free_mb = Some(2000);
+    wait_for_model(&near, "heavy", true, 1).await;
+    let next = near.chat("heavy", json!({})).await;
+    assert_eq!(next.status(), 200);
+    assert_eq!(next.headers()["x-cogitator-host"], "far");
+    assert_eq!(next.headers()["x-cogitator-model"], "small");
+    assert_eq!(next.headers()["x-cogitator-chain-position"], "2/2");
+    let finished = running.await.unwrap();
+    assert_eq!(finished.status(), 200);
+    assert_eq!(finished.headers()["x-cogitator-model"], "heavy");
+    assert!(wait_for_state(&near, "heavy", "installed", 5).await);
+    let next = near.chat("heavy", json!({})).await;
+    assert_eq!(next.status(), 200);
+    assert_eq!(next.headers()["x-cogitator-model"], "small");
+    assert_eq!(next.headers()["x-cogitator-degraded"], "true");
+    assert!(!near.manager.is_loaded("heavy"));
+    near.finish().await;
+    far.finish().await;
+}
+
+#[tokio::test]
+async fn direct_engine_backups_skip_a_dead_peer_after_a_crash_or_server_error() {
+    let far = node("backup-errors-far", "far", vec![engine("small", 1000, 1, 600)], vec![], vec![]).await;
+    for (index, flag) in ["--crash-on-chat", "--error-on-chat", "--busy"].iter().enumerate() {
+        let mut heavy = engine("heavy", 2000, 1, 600);
+        heavy.args.push((*flag).into());
+        heavy.elastic = *flag == "--busy";
+        heavy.backups = vec!["heavy@dead".into(), "small@far".into()];
+        let dead = cogitator_core::config::PeerConfig { name: "dead".into(), url: format!("http://127.0.0.1:{}", free_port()), urls: vec![], key: None, key_file: None };
+        let near = node(&format!("backup-errors-{index}"), "near", vec![heavy], vec![], vec![dead, peer_of("far", &far)]).await;
+        let response = near.chat("heavy", json!({})).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["x-cogitator-host"], "far");
+        assert_eq!(response.headers()["x-cogitator-model"], "small");
+        assert_eq!(response.headers()["x-cogitator-chain-position"], "3/3");
+        assert_eq!(response.headers()["x-cogitator-degraded"], "true");
+        if *flag == "--crash-on-chat" {
+            assert!(!near.manager.is_loaded("heavy"));
+        }
+        near.finish().await;
+    }
     far.finish().await;
 }
 

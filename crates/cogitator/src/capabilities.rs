@@ -194,6 +194,7 @@ pub struct CatalogEngine {
     pub command: String,
     pub args: Vec<String>,
     pub uses: Vec<String>,
+    pub backups: Vec<String>,
     pub strengths: Option<String>,
     pub limits: Option<String>,
 }
@@ -221,6 +222,7 @@ pub fn engine_catalog(node: &str, engines: &[CatalogEngine], roles: &[(String, V
                 "context_tokens": context_tokens(&e.args),
                 "uses": uses,
                 "uses_declared": declared,
+                "backups": e.backups,
                 "strengths": e.strengths,
                 "limits": e.limits,
             })

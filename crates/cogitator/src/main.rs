@@ -321,7 +321,14 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Cmd::Init(_) | Cmd::Service(_) => unreachable!("handled before the config loads"),
-        Cmd::Check => println!("config ok: {} engine(s)", cfg.engines.len()),
+        Cmd::Check => {
+            for engine in &cfg.engines {
+                if engine.backups.len() > 2 {
+                    eprintln!("warning: engine {} lists {} backups; one or two are expected", engine.id, engine.backups.len());
+                }
+            }
+            println!("config ok: {} engine(s)", cfg.engines.len());
+        }
         Cmd::Keys(KeysCmd::New { name, scope, class }) => {
             let mut store = KeyStore::open(&keys_path)?;
             let secret = store.create_with_class(&name, scope, class)?;

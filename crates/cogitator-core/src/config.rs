@@ -284,8 +284,10 @@ impl MediaConfig {
             env: [("PYTHONIOENCODING".to_string(), "utf-8".to_string())].into(),
             env_files: Vec::new(),
             resident: false,
+            pinned: false,
             warm: false,
             serves: Vec::new(),
+            backups: Vec::new(),
             upstream_model: None,
             passthrough: false,
             elastic: false,
@@ -411,8 +413,10 @@ impl SdModel {
             env: Default::default(),
             env_files: Vec::new(),
             resident: false,
+            pinned: false,
             warm: false,
             serves: Vec::new(),
+            backups: Vec::new(),
             upstream_model: None,
             passthrough: false,
             elastic: false,
@@ -487,6 +491,39 @@ pub struct GateConfig {
     /// request), and the gate looks again. A server that is down or answers an error is skipped.
     #[serde(default)]
     pub yield_urls: Vec<String>,
+    #[serde(default = "default_true")]
+    pub pressure_shed: bool,
+    #[serde(default = "default_pressure_hold")]
+    pub pressure_hold_secs: u64,
+    #[serde(default = "default_pressure_clear")]
+    pub pressure_clear_secs: u64,
+    #[serde(default)]
+    pub pressure_drain_secs: u64,
+}
+
+impl Default for GateConfig {
+    fn default() -> Self {
+        Self {
+            idle_secs: default_gate_idle(),
+            vram_headroom_mb: default_gate_headroom(),
+            games: Vec::new(),
+            game_holdoff_secs: default_game_holdoff(),
+            notify: true,
+            yield_urls: Vec::new(),
+            pressure_shed: true,
+            pressure_hold_secs: default_pressure_hold(),
+            pressure_clear_secs: default_pressure_clear(),
+            pressure_drain_secs: 0,
+        }
+    }
+}
+
+fn default_pressure_hold() -> u64 {
+    10
+}
+
+fn default_pressure_clear() -> u64 {
+    30
 }
 
 fn default_gate_idle() -> u64 {
@@ -659,6 +696,9 @@ pub struct EngineConfig {
     /// idled out or swept up by a manual yield, and is started again when it dies. It still counts on the ledger.
     #[serde(default)]
     pub resident: bool,
+    /// Pressure shedding leaves this engine loaded even when other programs need memory.
+    #[serde(default)]
+    pub pinned: bool,
     /// Kept loaded while the memory is not needed: an idle warm model never idles out, any newcomer that is not a
     /// background caller may evict it whatever its priority, and Cogitator loads it again once the memory is free.
     #[serde(default)]
@@ -667,6 +707,9 @@ pub struct EngineConfig {
     /// adapter name to one Laya server.
     #[serde(default)]
     pub serves: Vec<String>,
+    /// Peer models keep direct requests moving when this engine cannot serve them. Role chains stay explicit.
+    #[serde(default)]
+    pub backups: Vec<String>,
     /// The model name the engine's own API expects, sent in place of the name the client asked for (Apple's `fm serve`
     /// only knows `system`, for example). Unset, the body goes through untouched.
     #[serde(default)]
@@ -736,6 +779,13 @@ impl EngineConfig {
     /// What this engine counts for on the memory ledger: an elastic one counts for nothing.
     pub fn ledger_mb(&self) -> u64 {
         if self.elastic { 0 } else { self.memory_mb }
+    }
+
+    pub fn cpu_only(&self) -> bool {
+        self.args.windows(2).any(|args| {
+            (matches!(args[0].as_str(), "-ngl" | "--gpu-layers" | "--n-gpu-layers") && args[1] == "0")
+                || (args[0] == "--device" && args[1].eq_ignore_ascii_case("cpu"))
+        }) || self.args.iter().any(|arg| matches!(arg.as_str(), "--gpu-layers=0" | "--n-gpu-layers=0" | "--device=cpu"))
     }
 
     /// True when this engine answers to `name`, by an exact entry in `serves` or a `prefix*` entry.
@@ -862,6 +912,21 @@ impl Config {
                 return Err(ConfigError::Invalid(format!("peer {} sets both key and key_file", p.name)));
             }
         }
+        let local_name = self.name.clone().or_else(|| std::env::var("COMPUTERNAME").ok()).or_else(|| std::env::var("HOSTNAME").ok()).unwrap_or_else(|| "cogitator".into());
+        for e in &self.engines {
+            for backup in &e.backups {
+                let (model, peer) = split_member(backup);
+                let Some(peer) = peer.filter(|_| !model.contains('@') && !model.trim().is_empty()) else {
+                    return Err(ConfigError::Invalid(format!("engine {} backup {backup:?} must be model@peer with exactly one peer", e.id)));
+                };
+                if peer == local_name {
+                    return Err(ConfigError::Invalid(format!("engine {} backup {backup} names the local node; backups must use another device", e.id)));
+                }
+                if !peer_names.contains(peer) {
+                    return Err(ConfigError::Invalid(format!("engine {} backup {backup} names unknown peer {peer}", e.id)));
+                }
+            }
+        }
         let catalog = crate::catalog::Catalog::bundled();
         let mut names = std::collections::HashSet::new();
         for r in &self.roles {
@@ -930,6 +995,43 @@ port = 9000
 memory_mb = 100
 {extra}");
         toml::from_str(&text).expect("test engine parses")
+    }
+
+    #[test]
+    fn engine_backups_default_empty_and_accept_peer_model_names() {
+        assert!(engine_with("").backups.is_empty());
+        let mut cfg: Config = toml::from_str(&format!("data_dir = \"d\"\nname = \"eru\"\n{BILBO}")).unwrap();
+        let e = engine_with("backups = [\"e@bilbo\", \"smaller@bilbo\", \"smallest@bilbo\"]");
+        assert_eq!(e.backups, vec!["e@bilbo", "smaller@bilbo", "smallest@bilbo"]);
+        cfg.engines.push(e);
+        assert!(cfg.validate().is_ok(), "more than two backups are accepted");
+    }
+
+    #[test]
+    fn engine_backups_reject_unknown_peers_local_nodes_and_nested_hops() {
+        let mut cfg: Config = toml::from_str(&format!("data_dir = \"d\"\nname = \"eru\"\n{BILBO}")).unwrap();
+        cfg.engines.push(engine_with(""));
+        for (member, message) in [("e@missing", "unknown peer missing"), ("e@eru", "local node"), ("e", "model@peer"), ("e@", "model@peer"), ("@bilbo", "model@peer"), ("e@eru@bilbo", "exactly one peer")] {
+            cfg.engines[0].backups = vec![member.into()];
+            let error = cfg.validate().unwrap_err().to_string();
+            assert!(error.contains(message), "{member}: {error}");
+        }
+    }
+
+    #[test]
+    fn pressure_settings_default_on_and_accept_overrides() {
+        let defaults: GateConfig = toml::from_str("").unwrap();
+        assert!(defaults.pressure_shed);
+        assert_eq!(defaults.pressure_hold_secs, 10);
+        assert_eq!(defaults.pressure_clear_secs, 30);
+        assert_eq!(defaults.pressure_drain_secs, 0);
+        let custom: GateConfig = toml::from_str("pressure_shed = false\npressure_hold_secs = 2\npressure_clear_secs = 4\npressure_drain_secs = 8").unwrap();
+        assert!(!custom.pressure_shed);
+        assert_eq!((custom.pressure_hold_secs, custom.pressure_clear_secs, custom.pressure_drain_secs), (2, 4, 8));
+        assert!(!engine_with("").pinned);
+        assert!(engine_with("pinned = true").pinned);
+        assert!(engine_with("args = [\"-ngl\", \"0\"]").cpu_only());
+        assert!(!engine_with("args = [\"-ngl\", \"99\"]").cpu_only());
     }
 
     #[test]

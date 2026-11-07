@@ -168,6 +168,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/retention", get(retention_report))
         .route("/api/v1/stream", get(stream))
         .route("/api/v1/gate", get(gate_view))
+        .route("/v1/cogitator/gate", get(gate_view))
         .route("/api/v1/vram", get(vram_view))
         .route("/api/v1/activity", get(activity_view))
         .route("/api/v1/gate/pause", post(gate_pause))
@@ -671,6 +672,7 @@ async fn engine_catalog(State(state): State<AppState>) -> Json<serde_json::Value
                 command: cfg.command.to_string_lossy().to_string(),
                 args: cfg.args,
                 uses: cfg.uses,
+                backups: cfg.backups,
                 strengths: cfg.strengths,
                 limits: cfg.limits,
             })
@@ -1268,6 +1270,7 @@ async fn gate_view(State(state): State<AppState>) -> Json<serde_json::Value> {
     doc["idle_secs_needed"] = json!(gate.config().idle_secs);
     doc["vram_headroom_mb"] = json!(gate.config().headroom_mb(gate.sample().vram_total_mb));
     doc["loaded"] = json!(held);
+    doc["pressure"] = json!(state.manager.pressure_status());
     Json(doc)
 }
 

@@ -28,9 +28,11 @@ A resident engine is always on and counts on the ledger. An elastic engine count
 
 On the main desktop the cabinet also shows VRAM read from the device and the per-process figures next to the ledger, and warns when they drift apart or when a program outside Cogitator is using the card.
 
+On a machine whose sensors read video memory, the memory Cogitator may use shrinks as other programs take it: the budget is device total minus external use minus `vram_headroom_mb`. When loaded engines stay over that budget for `pressure_hold_secs`, Cogitator sheds engines and refuses loads that would go over it, so requests move to the next chain member (see Eviction).
+
 ## Failover as balancing
 
-A closed gate or a full ledger moves work to the next chain member. A request that cannot run here runs on another machine instead of waiting, and the response says where it ran.
+A closed gate or a full ledger moves work to the next chain member. A request that cannot run here runs on another machine instead of waiting, and the response says where it ran. An engine that is draining or shed under memory pressure takes no new requests, and they go to the next chain member the same way a refused load does. A direct model request falls through like this only when the engine has `backups` set, and without them it gets a 503.
 
 ## Warm models
 

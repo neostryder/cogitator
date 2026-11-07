@@ -37,8 +37,10 @@ fn engine(id: &str, mb: u64, priority: u8, idle: u64) -> EngineConfig {
         env: Default::default(),
         env_files: Vec::new(),
         resident: false,
+        pinned: false,
         warm: false,
         serves: Vec::new(),
+        backups: Vec::new(),
         upstream_model: None,
         passthrough: false,
         elastic: false,
@@ -1040,6 +1042,141 @@ async fn a_role_falls_over_to_a_peer_and_says_where_it_was_served() {
     far.finish().await;
 }
 
+#[test]
+fn check_warns_about_more_than_two_engine_backups() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("backups.toml");
+    std::fs::write(&path, "data_dir = \"d\"\nname = \"near\"\n[[peers]]\nname = \"far\"\nurl = \"http://127.0.0.1:9\"\n[[engines]]\nid = \"heavy\"\ncommand = \"unused\"\nport = 9000\nmemory_mb = 100\nbackups = [\"heavy@far\", \"small@far\", \"tiny@far\"]\n").unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cogitator"));
+    command.arg("--config").arg(&path).arg("check");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout).unwrap().contains("config ok: 1 engine(s)"));
+    assert!(String::from_utf8(output.stderr).unwrap().contains("warning: engine heavy lists 3 backups"));
+}
+
+#[tokio::test]
+async fn direct_engine_backups_obey_the_gate_headers_and_explicit_chains() {
+    let far = node("backup-gate-far", "far", vec![engine("heavy", 1000, 1, 600), engine("small", 1000, 1, 600)], vec![], vec![]).await;
+    for (index, backup) in ["heavy", "small"].iter().enumerate() {
+        let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 900, games: vec!["Game.exe".into()], ..Default::default() }));
+        let cfg = cogitator_core::config::GateConfig { games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false, ..Default::default() };
+        let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(cfg, Box::new(Dial(dial.clone()))));
+        let mut heavy = engine("heavy", 2000, 1, 600);
+        heavy.gated = true;
+        heavy.backups = vec![format!("{backup}@far")];
+        let near = start_node_gated(&format!("backup-gate-{index}"), "near", vec![heavy, engine("light", 0, 1, 600)], vec![role("work", &["heavy", "light"])], Default::default(), vec![peer_of("far", &far)], Some(gate.clone())).await;
+        assert_eq!(near.manager.candidates("heavy"), vec!["heavy".to_string(), format!("{backup}@far")]);
+        assert_eq!(near.manager.candidates("work"), vec!["heavy", "light"]);
+        assert_eq!(near.manager.role_names(), vec![("work".into(), vec!["heavy".into(), "light".into()])]);
+        assert!(!near.manager.is_spread("heavy"));
+
+        let response = near.chat("heavy", json!({})).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["x-cogitator-host"], "far");
+        assert_eq!(response.headers()["x-cogitator-model"], *backup);
+        assert_eq!(response.headers()["x-cogitator-chain-position"], "2/2");
+        assert_eq!(response.headers().get("x-cogitator-degraded").is_some(), *backup != "heavy");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["model"], *backup);
+        assert_eq!(body["served_by"], *backup);
+        assert!(!near.manager.is_loaded("heavy"));
+
+        let role_response = near.chat("work", json!({})).await;
+        assert_eq!(role_response.status(), 200);
+        assert_eq!(role_response.headers()["x-cogitator-host"], "near");
+        assert_eq!(role_response.headers()["x-cogitator-model"], "light");
+        assert_eq!(role_response.headers()["x-cogitator-chain-position"], "2/2");
+        let forwarded = near.client.post(format!("{}/v1/chat/completions", near.base)).bearer_auth(&near.infer).header("x-cogitator-via", "front").json(&json!({"model": "heavy", "messages": []})).send().await.unwrap();
+        assert_eq!(forwarded.status(), 503);
+        assert!(forwarded.json::<Value>().await.unwrap()["error"]["message"].as_str().unwrap().contains("already forwarded"));
+
+        let pinned = near.chat(&format!("{backup}@far"), json!({})).await;
+        assert_eq!(pinned.status(), 200);
+        assert_eq!(pinned.headers()["x-cogitator-chain-position"], "1/1");
+        assert!(pinned.headers().get("x-cogitator-degraded").is_none());
+        let catalog: Value = near.client.get(format!("{}/api/v1/catalog", near.base)).bearer_auth(&near.manage).send().await.unwrap().json().await.unwrap();
+        let engines = catalog["engines"].as_array().unwrap();
+        assert_eq!(engines.iter().find(|e| e["id"] == "heavy").unwrap()["backups"], json!([format!("{backup}@far")]));
+        assert_eq!(engines.iter().find(|e| e["id"] == "light").unwrap()["backups"], json!([]));
+
+        dial.lock().unwrap().games.clear();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !gate.sample().games.is_empty() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.unwrap();
+        let local = near.chat("heavy", json!({})).await;
+        assert_eq!(local.status(), 200);
+        assert_eq!(local.headers()["x-cogitator-host"], "near");
+        assert_eq!(local.headers()["x-cogitator-model"], "heavy");
+        assert_eq!(local.headers()["x-cogitator-chain-position"], "1/2");
+        assert!(local.headers().get("x-cogitator-degraded").is_none());
+        near.finish().await;
+    }
+    far.finish().await;
+}
+
+#[tokio::test]
+async fn direct_engine_backups_finish_busy_work_and_take_new_work_during_pressure() {
+    let far = node("backup-pressure-far", "far", vec![engine("small", 1000, 1, 600)], vec![], vec![]).await;
+    let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 900, vram_total_mb: Some(16000), vram_free_mb: Some(15000), vram_cogitator_mb: Some(1000), ..Default::default() }));
+    let cfg = cogitator_core::config::GateConfig { pressure_drain_secs: 15, ..pressure_config() };
+    let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(cfg, Box::new(Dial(dial.clone()))));
+    let mut heavy = engine("heavy", 4000, 1, 600);
+    heavy.backups = vec!["small@far".into()];
+    let near = start_node_gated("backup-pressure-near", "near", vec![heavy], vec![], Default::default(), vec![peer_of("far", &far)], Some(gate)).await;
+    let running = slow_chat(&near, &near.infer, "heavy", 6500);
+    wait_for_model(&near, "heavy", false, 1).await;
+    dial.lock().unwrap().vram_free_mb = Some(2000);
+    wait_for_model(&near, "heavy", true, 1).await;
+    let next = near.chat("heavy", json!({})).await;
+    assert_eq!(next.status(), 200);
+    assert_eq!(next.headers()["x-cogitator-host"], "far");
+    assert_eq!(next.headers()["x-cogitator-model"], "small");
+    assert_eq!(next.headers()["x-cogitator-chain-position"], "2/2");
+    let finished = running.await.unwrap();
+    assert_eq!(finished.status(), 200);
+    assert_eq!(finished.headers()["x-cogitator-model"], "heavy");
+    assert!(wait_for_state(&near, "heavy", "installed", 5).await);
+    let next = near.chat("heavy", json!({})).await;
+    assert_eq!(next.status(), 200);
+    assert_eq!(next.headers()["x-cogitator-model"], "small");
+    assert_eq!(next.headers()["x-cogitator-degraded"], "true");
+    assert!(!near.manager.is_loaded("heavy"));
+    near.finish().await;
+    far.finish().await;
+}
+
+#[tokio::test]
+async fn direct_engine_backups_skip_a_dead_peer_after_a_crash_or_server_error() {
+    let far = node("backup-errors-far", "far", vec![engine("small", 1000, 1, 600)], vec![], vec![]).await;
+    for (index, flag) in ["--crash-on-chat", "--error-on-chat", "--busy"].iter().enumerate() {
+        let mut heavy = engine("heavy", 2000, 1, 600);
+        heavy.args.push((*flag).into());
+        heavy.elastic = *flag == "--busy";
+        heavy.backups = vec!["heavy@dead".into(), "small@far".into()];
+        let dead = cogitator_core::config::PeerConfig { name: "dead".into(), url: format!("http://127.0.0.1:{}", free_port()), urls: vec![], key: None, key_file: None };
+        let near = node(&format!("backup-errors-{index}"), "near", vec![heavy], vec![], vec![dead, peer_of("far", &far)]).await;
+        let response = near.chat("heavy", json!({})).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["x-cogitator-host"], "far");
+        assert_eq!(response.headers()["x-cogitator-model"], "small");
+        assert_eq!(response.headers()["x-cogitator-chain-position"], "3/3");
+        assert_eq!(response.headers()["x-cogitator-degraded"], "true");
+        if *flag == "--crash-on-chat" {
+            assert!(!near.manager.is_loaded("heavy"));
+        }
+        near.finish().await;
+    }
+    far.finish().await;
+}
+
 #[tokio::test]
 async fn a_local_primary_answers_before_any_peer_is_tried() {
     let far = node("fleet-far2", "far", vec![engine("beta", 2000, 1, 600)], vec![], vec![]).await;
@@ -1543,7 +1680,7 @@ impl cogitator::gate::Sensors for Dial {
 /// A node whose `heavy` engine is gated and whose `light` engine is not, in one role, with the sensors in the test's hands.
 async fn gated_node(tag: &str) -> (Harness, std::sync::Arc<std::sync::Mutex<cogitator::gate::Sample>>) {
     let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 900, ..Default::default() }));
-    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false, yield_urls: Vec::new() };
+    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false, yield_urls: Vec::new(), pressure_shed: false, ..Default::default() };
     let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial.clone()))));
     let mut heavy = engine("heavy", 2000, 1, 600);
     heavy.gated = true;
@@ -1554,6 +1691,280 @@ async fn gated_node(tag: &str) -> (Harness, std::sync::Arc<std::sync::Mutex<cogi
 
 fn served_by(resp: &reqwest::Response) -> String {
     resp.headers().get("x-cogitator-model").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string()
+}
+
+fn pressure_config() -> cogitator_core::config::GateConfig {
+    cogitator_core::config::GateConfig { pressure_hold_secs: 0, pressure_clear_secs: 2, vram_headroom_mb: 1000, game_holdoff_secs: 0, notify: false, ..Default::default() }
+}
+
+async fn pressure_node(
+    tag: &str,
+    cfg: cogitator_core::config::GateConfig,
+    engines: Vec<EngineConfig>,
+    roles: Vec<RoleConfig>,
+) -> (Harness, std::sync::Arc<std::sync::Mutex<cogitator::gate::Sample>>) {
+    let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample {
+        idle_secs: 900,
+        vram_total_mb: Some(16000),
+        vram_free_mb: Some(15000),
+        vram_cogitator_mb: Some(1000),
+        ..Default::default()
+    }));
+    let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(cfg, Box::new(Dial(dial.clone()))));
+    let h = start_node_gated(tag, "test", engines, roles, Default::default(), Vec::new(), Some(gate)).await;
+    (h, dial)
+}
+
+async fn pressure_view(h: &Harness) -> Value {
+    let response = h.client.get(format!("{}/v1/cogitator/gate", h.base)).bearer_auth(&h.manage).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    response.json::<Value>().await.unwrap()["pressure"].clone()
+}
+
+#[tokio::test]
+async fn pressure_sheds_an_idle_resident_and_the_watchdog_waits_for_clear_readings() {
+    let (h, dial) = pressure_node("pressure-resident", pressure_config(), vec![service("resident", 4000)], vec![]).await;
+    assert!(wait_for_state(&h, "resident", "ready", 10).await);
+    dial.lock().unwrap().vram_free_mb = Some(2000);
+    assert!(wait_for_state(&h, "resident", "installed", 8).await);
+    let pressure = pressure_view(&h).await;
+    assert_eq!(pressure["active"], true);
+    assert_eq!(pressure["external_mb"], 13000);
+    assert_eq!(pressure["budget_mb"], 2000);
+    assert_eq!(pressure["loaded_mb"], 0);
+    assert_eq!(pressure["shedding"], json!(["resident"]));
+    assert_eq!(pressure["draining"], json!([]));
+    assert!(pressure["since_secs"].is_u64());
+    dial.lock().unwrap().vram_free_mb = Some(15000);
+    assert_eq!(h.chat("resident", json!({})).await.status(), 503);
+    assert!(!h.manager.is_loaded("resident"));
+    assert!(wait_for_state(&h, "resident", "ready", 12).await);
+    assert_eq!(pressure_view(&h).await["active"], false);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pressure_drains_a_busy_engine_and_chain_requests_use_the_next_member() {
+    let (h, dial) = pressure_node("pressure-drain", pressure_config(), vec![engine("heavy", 4000, 1, 600), engine("light", 0, 1, 600)], vec![role("work", &["heavy", "light"])]).await;
+    let running = slow_chat(&h, &h.infer, "heavy", 6500);
+    wait_for_model(&h, "heavy", false, 1).await;
+    dial.lock().unwrap().vram_free_mb = Some(2000);
+    wait_for_model(&h, "heavy", true, 1).await;
+    assert_eq!(pressure_view(&h).await["draining"], json!(["heavy"]));
+    let next = h.chat("work", json!({})).await;
+    assert_eq!(next.status(), 200);
+    assert_eq!(next.headers()["x-cogitator-host"], "test");
+    assert_eq!(next.headers()["x-cogitator-model"], "light");
+    assert_eq!(next.headers()["x-cogitator-chain-position"], "2/2");
+    let finished = running.await.unwrap();
+    assert_eq!(finished.status(), 200);
+    assert_eq!(finished.headers()["x-cogitator-model"], "heavy");
+    assert!(wait_for_state(&h, "heavy", "installed", 5).await);
+    let refused = h.chat("heavy", json!({})).await;
+    assert_eq!(refused.status(), 503);
+    assert_eq!(refused.json::<Value>().await.unwrap()["error"]["code"], "gate_closed");
+    let next = h.chat("work", json!({})).await;
+    assert_eq!(next.status(), 200);
+    assert_eq!(next.headers()["x-cogitator-host"], "test");
+    assert_eq!(next.headers()["x-cogitator-model"], "light");
+    assert_eq!(next.headers()["x-cogitator-chain-position"], "2/2");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pressure_drain_timeout_uses_the_existing_preempted_response() {
+    let cfg = cogitator_core::config::GateConfig { pressure_drain_secs: 1, ..pressure_config() };
+    let (h, dial) = pressure_node("pressure-timeout", cfg, vec![engine("heavy", 4000, 1, 600)], vec![]).await;
+    let running = slow_chat(&h, &h.infer, "heavy", 10000);
+    wait_for_model(&h, "heavy", false, 1).await;
+    dial.lock().unwrap().vram_free_mb = Some(2000);
+    wait_for_model(&h, "heavy", true, 1).await;
+    assert_preempted(running.await.unwrap()).await;
+    assert!(wait_for_state(&h, "heavy", "installed", 5).await);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pressure_leaves_pinned_cpu_and_zero_cost_engines_loaded() {
+    let mut pinned = engine("pinned", 2000, 1, 600);
+    pinned.pinned = true;
+    pinned.gated = true;
+    let mut cpu = engine("cpu", 1000, 1, 600);
+    cpu.args.extend(["-ngl".into(), "0".into()]);
+    let (h, dial) = pressure_node("pressure-protected", pressure_config(), vec![pinned, cpu, engine("free", 0, 1, 600), engine("victim", 3000, 1, 600)], vec![]).await;
+    for id in ["pinned", "cpu", "free", "victim"] {
+        drop(h.manager.ensure_loaded(id, Class::Normal).await.unwrap());
+    }
+    dial.lock().unwrap().vram_free_mb = Some(2000);
+    assert!(wait_for_state(&h, "victim", "installed", 8).await);
+    for id in ["pinned", "cpu", "free"] {
+        assert!(h.manager.is_loaded(id), "{id} stays loaded");
+    }
+    assert_eq!(pressure_view(&h).await["shedding"], json!(["victim"]));
+    let paused = h.client.post(format!("{}/api/v1/gate/pause", h.base)).bearer_auth(&h.manage).json(&json!({"minutes": 1})).send().await.unwrap();
+    assert_eq!(paused.status(), 200);
+    assert!(h.manager.is_loaded("pinned"), "an owner pause also respects pressure pinning");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pressure_spikes_shorter_than_the_hold_do_not_shed() {
+    let cfg = cogitator_core::config::GateConfig { pressure_hold_secs: 5, ..pressure_config() };
+    let (h, dial) = pressure_node("pressure-spike", cfg, vec![engine("heavy", 4000, 1, 600)], vec![]).await;
+    drop(h.manager.ensure_loaded("heavy", Class::Normal).await.unwrap());
+    dial.lock().unwrap().vram_free_mb = Some(2000);
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let pressure = pressure_view(&h).await;
+    assert_eq!(pressure["active"], false);
+    assert!(pressure["since_secs"].is_u64(), "the spike was observed during the hold interval");
+    assert!(h.manager.is_loaded("heavy"));
+    dial.lock().unwrap().vram_free_mb = Some(15000);
+    tokio::time::sleep(Duration::from_millis(4200)).await;
+    assert_eq!(pressure_view(&h).await["active"], false);
+    assert!(h.manager.is_loaded("heavy"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pressure_shedding_can_be_disabled_without_changing_the_old_gate() {
+    let cfg = cogitator_core::config::GateConfig { pressure_shed: false, ..pressure_config() };
+    let mut gated = engine("gated", 2000, 1, 600);
+    gated.gated = true;
+    let (h, dial) = pressure_node("pressure-disabled", cfg, vec![service("resident", 4000), gated], vec![]).await;
+    for id in ["resident", "gated"] {
+        drop(h.manager.ensure_loaded(id, Class::Normal).await.unwrap());
+    }
+    dial.lock().unwrap().vram_free_mb = Some(2000);
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(pressure_view(&h).await["active"], false);
+    assert!(h.manager.is_loaded("resident"));
+    assert!(h.manager.is_loaded("gated"));
+    dial.lock().unwrap().games = vec!["Game.exe".into()];
+    assert!(wait_for_state(&h, "gated", "installed", 8).await);
+    assert!(h.manager.is_loaded("resident"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_game_still_unloads_idle_gated_engines_at_once_with_pressure_shedding_on() {
+    // Plenty of free memory and a long hold: only the game, not the memory budget, can be why the engine goes.
+    let cfg = cogitator_core::config::GateConfig { games: vec!["Game.exe".into()], pressure_hold_secs: 600, ..pressure_config() };
+    let mut gated = engine("gated", 2000, 1, 600);
+    gated.gated = true;
+    let (h, dial) = pressure_node("pressure-game", cfg, vec![gated], vec![]).await;
+    drop(h.manager.ensure_loaded("gated", Class::Normal).await.unwrap());
+    assert!(h.manager.is_loaded("gated"));
+    dial.lock().unwrap().games = vec!["Game.exe".into()];
+    assert!(wait_for_state(&h, "gated", "installed", 8).await);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pressure_proactively_asks_outsiders_to_yield_once_per_url() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let asked = std::sync::Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/yield", listener.local_addr().unwrap());
+    let count = asked.clone();
+    let router = axum::Router::new().route("/yield", axum::routing::post(move || {
+        let count = count.clone();
+        async move { count.fetch_add(1, Ordering::SeqCst); axum::http::StatusCode::OK }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let cfg = cogitator_core::config::GateConfig { yield_urls: vec![url.clone(), url], ..pressure_config() };
+    let (h, dial) = pressure_node("pressure-proactive-yield", cfg, vec![engine("heavy", 4000, 1, 600)], vec![]).await;
+    drop(h.manager.ensure_loaded("heavy", Class::Normal).await.unwrap());
+    dial.lock().unwrap().vram_free_mb = Some(2000);
+    assert!(wait_for_state(&h, "heavy", "installed", 8).await);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while asked.load(Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    assert_eq!(h.chat_as(&h.low, "heavy").await.status(), 503);
+    assert_eq!(h.chat("heavy", json!({})).await.status(), 503);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    h.finish().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn pressure_keeps_normal_idle_swaps_available_when_the_memory_is_not_under_pressure() {
+    let (h, dial) = pressure_node("pressure-swap", pressure_config(), vec![engine("old", 4000, 1, 600), engine("new", 4000, 1, 600)], vec![]).await;
+    drop(h.manager.ensure_loaded("old", Class::Normal).await.unwrap());
+    {
+        let mut sample = dial.lock().unwrap();
+        sample.vram_free_mb = Some(3000);
+        sample.vram_cogitator_mb = Some(4000);
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(h.chat("new", json!({})).await.status(), 200);
+    assert!(!h.manager.is_loaded("old"));
+    assert!(h.manager.is_loaded("new"));
+    assert_eq!(pressure_view(&h).await["active"], false);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pressure_keeps_interactive_preemption_available_when_memory_is_not_under_pressure() {
+    let (h, dial) = pressure_node("pressure-interactive", pressure_config(), vec![engine("old", 4000, 1, 600), engine("new", 4000, 1, 600)], vec![]).await;
+    let old = h.manager.ensure_loaded("old", Class::Normal).await.unwrap();
+    {
+        let mut sample = dial.lock().unwrap();
+        sample.vram_free_mb = Some(3000);
+        sample.vram_cogitator_mb = Some(4000);
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let new = h.manager.ensure_loaded("new", Class::Interactive).await.unwrap();
+    assert!(old.is_preempted());
+    assert!(h.manager.is_loaded("new"));
+    assert_eq!(pressure_view(&h).await["active"], false);
+    drop((old, new));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pressure_sheds_only_the_needed_victims_in_the_existing_order() {
+    let (h, dial) = pressure_node("pressure-order", pressure_config(), vec![warm("warm", 1000), engine("important", 1000, 0, 600), engine("old", 2000, 5, 600), engine("new", 2000, 5, 600)], vec![]).await;
+    for id in ["warm", "important", "old", "new"] {
+        drop(h.manager.ensure_loaded(id, Class::Normal).await.unwrap());
+    }
+    dial.lock().unwrap().vram_free_mb = Some(4000);
+    assert!(wait_for_state(&h, "old", "installed", 8).await);
+    assert_eq!(pressure_view(&h).await["shedding"], json!(["old"]));
+    for id in ["warm", "important", "new"] {
+        assert!(h.manager.is_loaded(id), "{id} stays loaded once the budget fits");
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pressure_sheds_only_the_headroom_shortfall_with_ledger_fallback() {
+    let (h, dial) = pressure_node("pressure-headroom", pressure_config(), vec![engine("old", 2000, 5, 600), engine("new", 2000, 1, 600)], vec![]).await;
+    for id in ["old", "new"] {
+        drop(h.manager.ensure_loaded(id, Class::Normal).await.unwrap());
+    }
+    {
+        let mut sample = dial.lock().unwrap();
+        sample.vram_free_mb = Some(500);
+        sample.vram_cogitator_mb = None;
+    }
+    assert!(wait_for_state(&h, "old", "installed", 8).await);
+    dial.lock().unwrap().vram_free_mb = Some(2500);
+    assert_eq!(pressure_view(&h).await["shedding"], json!(["old"]));
+    assert!(h.manager.is_loaded("new"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pressure_holds_the_warm_keeper_until_memory_has_stayed_clear() {
+    let (h, dial) = pressure_node("pressure-warm", pressure_config(), vec![warm("warm", 4000)], vec![]).await;
+    assert!(wait_for_state(&h, "warm", "ready", 10).await);
+    dial.lock().unwrap().vram_free_mb = Some(2000);
+    assert!(wait_for_state(&h, "warm", "installed", 8).await);
+    dial.lock().unwrap().vram_free_mb = Some(15000);
+    assert_eq!(h.chat_as(&h.low, "warm").await.status(), 503);
+    assert!(wait_for_state(&h, "warm", "ready", 12).await);
+    assert_eq!(pressure_view(&h).await["active"], false);
+    h.finish().await;
 }
 
 #[tokio::test]
@@ -1735,7 +2146,7 @@ async fn a_machine_with_no_gate_has_nothing_to_pause() {
 #[tokio::test]
 async fn when_nothing_else_can_serve_a_closed_gate_answers_503_with_the_reason() {
     let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 1, ..Default::default() }));
-    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), game_holdoff_secs: 0, notify: false, yield_urls: Vec::new() };
+    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), game_holdoff_secs: 0, notify: false, yield_urls: Vec::new(), pressure_shed: false, ..Default::default() };
     let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial))));
     let mut only = engine("only", 1000, 1, 600);
     only.gated = true;
@@ -1785,7 +2196,7 @@ async fn a_call_reloads_an_evicted_warm_engine_and_a_manual_unload_holds_the_kee
 #[tokio::test]
 async fn a_warm_gated_engine_loads_while_a_person_is_present_but_a_game_unloads_it_and_holds_it_off() {
     let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 5, ..Default::default() }));
-    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false, yield_urls: Vec::new() };
+    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false, yield_urls: Vec::new(), pressure_shed: false, ..Default::default() };
     let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial.clone()))));
     let mut humanizer = warm("humanizer", 2000);
     humanizer.gated = true;
@@ -1803,7 +2214,7 @@ async fn a_warm_gated_engine_loads_while_a_person_is_present_but_a_game_unloads_
 #[tokio::test]
 async fn a_load_that_the_card_cannot_hold_evicts_an_idle_warm_engine_even_when_the_ledger_has_room() {
     let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 900, vram_free_mb: Some(9000), ..Default::default() }));
-    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 1000, games: Vec::new(), game_holdoff_secs: 0, notify: false, yield_urls: Vec::new() };
+    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 1000, games: Vec::new(), game_holdoff_secs: 0, notify: false, yield_urls: Vec::new(), pressure_shed: false, ..Default::default() };
     let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial.clone()))));
     let mut keeper = warm("keeper", 4000);
     keeper.gated = true;
@@ -1844,7 +2255,7 @@ connection: close
             }
         });
     }
-    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 1000, games: Vec::new(), game_holdoff_secs: 0, notify: false, yield_urls: vec![url] };
+    let gate_cfg = cogitator_core::config::GateConfig { idle_secs: 300, vram_headroom_mb: 1000, games: Vec::new(), game_holdoff_secs: 0, notify: false, yield_urls: vec![url], pressure_shed: false, ..Default::default() };
     let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial.clone()))));
     let mut newcomer = engine("newcomer", 3000, 1, 600);
     newcomer.gated = true;

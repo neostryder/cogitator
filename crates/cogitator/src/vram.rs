@@ -29,6 +29,13 @@ pub struct Reading {
     pub table: Vec<(u32, u32, String)>,
 }
 
+impl Reading {
+    pub fn process_mb(&self, pid: u32) -> Option<u64> {
+        let usage = self.usage.as_ref()?;
+        Some(tree(&[pid], &self.table).iter().filter_map(|pid| usage.get(pid)).sum())
+    }
+}
+
 /// An engine Cogitator started, with the figure the ledger holds for it.
 #[derive(Debug, Clone)]
 pub struct EngineProc {
@@ -336,6 +343,15 @@ mod tests {
 
     fn engine(id: &str, pid: u32, ledger: u64) -> EngineProc {
         EngineProc { id: id.into(), pid, ledger_mb: ledger, elastic: false }
+    }
+
+    #[test]
+    fn measured_process_memory_includes_children_without_ledger_costs() {
+        let r = reading(Some(vec![(10, 100), (20, 2000), (21, 500), (30, 6000)]));
+        assert_eq!(r.process_mb(10), Some(2600));
+        assert_eq!(r.process_mb(20), Some(2500));
+        assert_eq!(r.process_mb(99), Some(0));
+        assert_eq!(reading(None).process_mb(10), None);
     }
 
     #[test]

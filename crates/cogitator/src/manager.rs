@@ -81,7 +81,8 @@ pub struct Manager {
     gate: Option<Arc<Gate>>,
     http: reqwest::Client,
     /// When outside servers were last asked to yield video memory, so a busy gate does not ask them on every request.
-    last_yield_ask: Mutex<Option<Instant>>,
+    last_yield_ask: Mutex<HashMap<String, Instant>>,
+    pressure_shedding: Mutex<HashSet<String>>,
     preempt_drain_secs: u64,
     /// Warm engines the owner took down by hand, with when the keeper may bring each back; a manual yield means the
     /// memory is wanted for something Cogitator does not know about yet.
@@ -243,7 +244,8 @@ impl Manager {
             usage: crate::usage::UsageLog::open(&cfg.data_dir),
             jobs: std::sync::OnceLock::new(),
             http: reqwest::Client::builder().no_proxy().build().expect("http client"),
-            last_yield_ask: Mutex::new(None),
+            last_yield_ask: Mutex::new(HashMap::new()),
+            pressure_shedding: Mutex::new(HashSet::new()),
             preempt_drain_secs: cfg.ledger.preempt_drain_secs,
         })
     }
@@ -288,16 +290,16 @@ impl Manager {
         self.engines.read().unwrap().values().any(|e| e.cfg.id == id || e.cfg.serves_name(id)) || self.roles.contains_key(id)
     }
 
-    /// The models that may serve a name, in order: itself for a model, its chain for a role, and
-    /// otherwise the engines that list the name in `serves`.
+    /// The models that may serve a name, in order: a model and its backups, a role's explicit chain,
+    /// or the engines that list the name in `serves`.
     pub fn candidates(&self, name: &str) -> Vec<String> {
         // A role wins over an engine of the same name, so a role can put the local engine first and peers after it.
         if let Some(chain) = self.roles.get(name) {
             return chain.clone();
         }
         let engines = self.engines.read().unwrap();
-        if engines.contains_key(name) {
-            return vec![name.to_string()];
+        if let Some(engine) = engines.get(name) {
+            return std::iter::once(name.to_string()).chain(engine.cfg.backups.iter().cloned()).collect();
         }
         let mut ids: Vec<String> = engines.values().filter(|e| e.cfg.serves_name(name)).map(|e| e.cfg.id.clone()).collect();
         ids.sort();
@@ -389,12 +391,91 @@ impl Manager {
         self.gate.as_ref()
     }
 
-    /// Why the load gate refuses this engine to a caller right now, if it does. Only gated, on-demand engines are subject to it.
+    pub fn pressure_status(&self) -> Option<crate::gate::PressureStatus> {
+        let gate = self.gate.as_ref()?;
+        let ledger = self.ledger.lock().unwrap();
+        let mut status = gate.pressure_status(ledger.used_mb());
+        let mut shedding = self.pressure_shedding.lock().unwrap();
+        if !status.active {
+            shedding.retain(|id| ledger.entries().iter().any(|e| &e.id == id && e.draining));
+        }
+        status.shedding = shedding.iter().cloned().collect();
+        status.draining = ledger.entries().iter().filter(|e| e.draining && shedding.contains(&e.id)).map(|e| e.id.clone()).collect();
+        status.shedding.sort();
+        status.draining.sort();
+        Some(status)
+    }
+
+    async fn shed_pressure(self: &Arc<Self>) {
+        let Some(gate) = self.gate.as_ref() else { return };
+        let _admit = self.admit.lock().await;
+        let Some(status) = self.pressure_status().filter(|s| s.active) else { return };
+        let forced = gate.forces_unload();
+        let sample = gate.sample();
+        let shortfall = sample.vram_free_mb.map_or(0, |free| gate.config().headroom_mb(sample.vram_total_mb).saturating_sub(free));
+        let target = if gate.media_hold().is_some() { 0 } else { status.budget_mb.unwrap_or(status.loaded_mb).min(status.loaded_mb.saturating_sub(shortfall)) };
+        let victims = {
+            let mut ledger = self.ledger.lock().unwrap();
+            // Draining engines already promise this memory back; another tick must not select extra victims for it.
+            let mut projected = ledger.entries().iter().filter(|e| !e.draining).map(|e| e.mb).sum::<u64>();
+            let mut candidates: Vec<_> = ledger.entries().iter().filter(|e| {
+                e.mb > 0 && !e.draining && self.engine(&e.id).is_some_and(|engine| {
+                    !engine.cfg.pinned && !engine.cfg.cpu_only() && engine.child.lock().unwrap().as_ref().and_then(|c| c.id()).and_then(|pid| gate.process_vram_mb(pid)) != Some(0)
+                })
+            }).cloned().collect();
+            candidates.sort_by(|a, b| a.warm.cmp(&b.warm).then(b.priority.cmp(&a.priority)).then(a.last_used.cmp(&b.last_used)).then(a.id.cmp(&b.id)));
+            let mut victims = Vec::new();
+            for candidate in candidates {
+                if projected <= target {
+                    break;
+                }
+                projected = projected.saturating_sub(candidate.mb);
+                ledger.get_mut(&candidate.id).unwrap().draining = true;
+                victims.push(candidate.id);
+            }
+            victims
+        };
+        if victims.is_empty() {
+            return;
+        }
+        self.pressure_shedding.lock().unwrap().extend(victims.iter().cloned());
+        let why = forced.unwrap_or_else(|| "loaded engines exceed the external memory budget".to_string());
+        tracing::info!(%why, external_mb = ?status.external_mb, budget_mb = ?status.budget_mb, loaded_mb = status.loaded_mb, engines = %victims.join(", "), "shedding video memory pressure");
+        let manager = self.clone();
+        tokio::spawn(async move { manager.ask_outsiders_to_yield().await; });
+        for id in victims {
+            let manager = self.clone();
+            let engine = self.engine(&id).unwrap();
+            let run = engine.run.lock().unwrap().clone();
+            let drain_secs = gate.config().pressure_drain_secs;
+            tokio::spawn(async move {
+                let started = Instant::now();
+                while manager.is_busy(&id) && (drain_secs == 0 || started.elapsed() < Duration::from_secs(drain_secs)) {
+                    if *run.borrow() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let _own = engine.load_lock.lock().await;
+                let _admit = manager.admit.lock().await;
+                {
+                    let mut ledger = manager.ledger.lock().unwrap();
+                    if !Arc::ptr_eq(&run, &engine.run.lock().unwrap()) || !ledger.entries().iter().any(|e| e.id == id && e.draining) {
+                        return;
+                    }
+                    if ledger.entries().iter().any(|e| e.id == id && e.in_flight > 0) {
+                        run.send_replace(true);
+                    }
+                    ledger.remove(&id);
+                }
+                manager.kill(&id).await;
+            });
+        }
+    }
+
+    /// Pressure admission applies to every GPU engine; presence and game gating also apply to gated on-demand engines.
     fn gate_refusal(&self, cfg: &EngineConfig, class: Class, loaded: bool) -> Option<String> {
         let gate = self.gate.as_ref()?;
-        if !(cfg.gated && !cfg.resident) {
-            return None;
-        }
         // Idle engines the ledger would evict for this one are not a reason to refuse it; a background caller evicts nothing.
         let reclaimable: u64 = if class == Class::Low {
             0
@@ -402,6 +483,23 @@ impl Manager {
             let ledger = self.ledger.lock().unwrap();
             ledger.entries().iter().filter(|e| e.id != cfg.id && !e.resident && !e.draining && e.in_flight == 0 && (e.warm || e.priority >= cfg.priority)).map(|e| e.mb).sum()
         };
+        if !loaded {
+            let (loaded_mb, pressure_reclaimable) = {
+                let ledger = self.ledger.lock().unwrap();
+                let busy_mb = if class == Class::Interactive {
+                    ledger.entries().iter().filter(|e| e.id != cfg.id && !e.resident && !e.draining && e.in_flight > 0 && e.interactive_in_flight == 0).map(|e| e.mb).sum()
+                } else {
+                    0
+                };
+                (ledger.used_mb(), reclaimable + busy_mb)
+            };
+            if let Some(why) = gate.pressure_refusal(loaded_mb, if cfg.cpu_only() { 0 } else { cfg.ledger_mb() }, pressure_reclaimable, cfg.gated || cfg.warm || cfg.resident) {
+                return Some(why);
+            }
+        }
+        if !(cfg.gated && !cfg.resident) {
+            return None;
+        }
         // A warm engine loads while the person is at the machine (that is the point of keeping it ready); a game, a pause
         // and a lack of free video memory still hold it off, so it never competes with the desktop.
         let gate_class = if cfg.warm && class == Class::Low { Class::Normal } else { class };
@@ -458,6 +556,11 @@ impl Manager {
     pub async fn unload_gated_idle(self: &Arc<Self>) -> Vec<String> {
         let mut freed = Vec::new();
         for (id, _, in_flight, _) in self.gated_loaded() {
+            if self.gate.as_ref().is_some_and(|gate| gate.config().pressure_shed)
+                && self.engine(&id).is_some_and(|engine| engine.cfg.pinned || engine.cfg.cpu_only() || engine.cfg.ledger_mb() == 0)
+            {
+                continue;
+            }
             if in_flight == 0 && self.unload_with(&id, false).await == Unload::Done {
                 freed.push(id);
             }
@@ -627,13 +730,13 @@ impl Manager {
 
     /// Reports whether a request for `name` could be served right now, without loading or evicting anything.
     pub fn probe(&self, name: &str, class: Class) -> Probe {
-        let ledger = self.ledger.lock().unwrap();
         for id in self.candidates(name) {
             let Some(engine) = self.engine(&id) else { continue };
             let cfg = &engine.cfg;
-            if self.gate_refusal(cfg, class, ledger.entries().iter().any(|e| e.id == id)).is_some() {
+            if self.gate_refusal(cfg, class, self.is_loaded(&id)).is_some() {
                 continue;
             }
+            let ledger = self.ledger.lock().unwrap();
             match ledger.entries().iter().find(|e| e.id == id) {
                 Some(e) if e.in_flight == 0 && !e.draining => return Probe::Idle(id),
                 Some(_) => continue,
@@ -761,7 +864,7 @@ impl Manager {
     /// background caller evicts nothing, so it never triggers the ask.
     async fn gate_refusal_yielding(&self, cfg: &EngineConfig, class: Class, loaded: bool) -> Option<String> {
         let mut why = self.gate_refusal(cfg, class, loaded)?;
-        if class == Class::Low || !why.contains("of video memory is free") || !self.ask_outsiders_to_yield().await {
+        if class == Class::Low || !(why.contains("of video memory is free") || why.starts_with("video memory pressure:")) || !self.ask_outsiders_to_yield().await {
             return Some(why);
         }
         for _ in 0..10 {
@@ -781,15 +884,15 @@ impl Manager {
         if urls.is_empty() {
             return false;
         }
-        {
-            let mut last = self.last_yield_ask.lock().unwrap();
-            if last.is_some_and(|at| at.elapsed() < Duration::from_secs(15)) {
-                return false;
-            }
-            *last = Some(Instant::now());
-        }
         let mut any = false;
         for url in urls {
+            {
+                let mut last = self.last_yield_ask.lock().unwrap();
+                if last.get(url).is_some_and(|at| at.elapsed() < Duration::from_secs(15)) {
+                    continue;
+                }
+                last.insert(url.clone(), Instant::now());
+            }
             match self.http.post(url).timeout(Duration::from_secs(3)).send().await {
                 Ok(r) if r.status().is_success() => {
                     tracing::info!(%url, "asked a server outside Cogitator to free its video memory");
@@ -1023,7 +1126,7 @@ impl Manager {
                 .iter()
                 .filter(|e| {
                     let engine = self.engine(&e.id);
-                    if engine.as_ref().is_some_and(|en| en.cfg.resident || en.cfg.warm) {
+                    if e.draining || engine.as_ref().is_some_and(|en| en.cfg.resident || en.cfg.warm) {
                         return false;
                     }
                     let ttl = engine.map_or(0, |en| en.cfg.idle_ttl_secs) * 1000;
@@ -1128,6 +1231,7 @@ pub fn spawn_warm_keeper(manager: Arc<Manager>) {
     tokio::spawn(async move {
         let mut wait: HashMap<String, u64> = HashMap::new();
         let mut next_try: HashMap<String, Instant> = HashMap::new();
+        let mut waiting: HashSet<String> = HashSet::new();
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
             tick.tick().await;
@@ -1135,6 +1239,7 @@ pub fn spawn_warm_keeper(manager: Arc<Manager>) {
                 manager.reap_if_exited(&id).await;
                 if manager.is_loaded(&id) {
                     wait.remove(&id);
+                    waiting.remove(&id);
                     continue;
                 }
                 if manager.warm_held(&id) || next_try.get(&id).is_some_and(|t| Instant::now() < *t) {
@@ -1145,9 +1250,15 @@ pub fn spawn_warm_keeper(manager: Arc<Manager>) {
                         drop(lease);
                         tracing::info!(model = %id, "warm engine is back");
                         wait.remove(&id);
+                        waiting.remove(&id);
                     }
                     // Not enough free memory, or the gate is closed: not a fault, try again on the next tick.
-                    Err(LoadError::NoCapacity | LoadError::Deferred | LoadError::GateClosed(_) | LoadError::Preempted(_)) => {}
+                    Err(LoadError::NoCapacity) => {
+                        if waiting.insert(id.clone()) {
+                            tracing::info!(model = %id, "warm engine waits for memory; the keeper never evicts another engine to make room");
+                        }
+                    }
+                    Err(LoadError::Deferred | LoadError::GateClosed(_) | LoadError::Preempted(_)) => {}
                     Err(e) => {
                         let secs = wait.entry(id.clone()).or_insert(5);
                         tracing::warn!(model = %id, error = %e, retry_in_secs = *secs, "warm engine did not start");
@@ -1184,6 +1295,7 @@ pub fn spawn_resident_watchdog(manager: Arc<Manager>) {
                         tracing::info!(model = %id, "always-on engine is up");
                         wait.remove(&id);
                     }
+                    Err(LoadError::GateClosed(_) | LoadError::Preempted(_)) => {}
                     Err(e) => {
                         let secs = wait.entry(id.clone()).or_insert(5);
                         tracing::warn!(model = %id, error = %e, retry_in_secs = *secs, "always-on engine did not start");
@@ -1220,12 +1332,30 @@ pub fn spawn_gate_watch(manager: Arc<Manager>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         let mut present = false;
+        let mut told: HashSet<String> = HashSet::new();
+        let mut pressure_was_active = false;
+        let mut last_pressure_toast: Option<Instant> = None;
         loop {
             tick.tick().await;
+            // A pause, a game, or free memory under the headroom still unloads idle gated engines at once; pressure
+            // shedding adds the held-and-budgeted shedding of every other engine on top of it.
             if let Some(why) = gate.forces_unload() {
                 let freed = manager.unload_gated_idle().await;
                 if !freed.is_empty() {
                     tracing::info!(%why, models = %freed.join(", "), "the load gate unloaded idle engines");
+                }
+            }
+            if gate.config().pressure_shed {
+                manager.shed_pressure().await;
+                if gate.config().notify {
+                    if let Some(status) = manager.pressure_status() {
+                        if let Some((title, body)) = pressure_notice(&status, &mut told, &mut pressure_was_active) {
+                            if last_pressure_toast.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                                crate::notify::toast(title, &body);
+                                last_pressure_toast = Some(Instant::now());
+                            }
+                        }
+                    }
                 }
             }
             let now_present = gate.sample().idle_secs < gate.config().idle_secs;
@@ -1238,6 +1368,28 @@ pub fn spawn_gate_watch(manager: Arc<Manager>) {
             present = now_present;
         }
     });
+}
+
+/// The notice for a change in memory pressure: engines newly shed, or the pressure ending. `told` holds the engines
+/// already announced during this spell of pressure and `was_active` the last state seen; both are updated here.
+fn pressure_notice(status: &crate::gate::PressureStatus, told: &mut HashSet<String>, was_active: &mut bool) -> Option<(&'static str, String)> {
+    let fresh: Vec<&String> = status.shedding.iter().filter(|id| !told.contains(*id)).collect();
+    let notice = if !fresh.is_empty() {
+        let names = fresh.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ");
+        let held = status.external_mb.map(|mb| format!(" Other programs hold {:.1} GB.", mb as f64 / 1024.0)).unwrap_or_default();
+        told.extend(fresh.into_iter().cloned());
+        Some(("Cogitator is freeing video memory", format!("{names} is being unloaded so your other programs keep their memory.{held} Requests go to another machine when a backup is set up.")))
+    } else if *was_active && !status.active && status.shedding.is_empty() {
+        told.clear();
+        Some(("Cogitator has its video memory back", "The pressure is over. Engines load again on demand.".to_string()))
+    } else {
+        None
+    };
+    if !status.active && status.shedding.is_empty() {
+        told.clear();
+    }
+    *was_active = status.active;
+    notice
 }
 
 /// What is still loaded and when it lets go, for the notice shown on return.
@@ -1258,5 +1410,36 @@ fn duration_words(secs: u64) -> String {
         (0, s) => format!("{s} s"),
         (m, 0) => format!("{m} min"),
         (m, s) => format!("{m} min {s} s"),
+    }
+}
+
+#[cfg(test)]
+mod pressure_notice_tests {
+    use super::*;
+    use crate::gate::PressureStatus;
+
+    fn status(active: bool, shedding: &[&str]) -> PressureStatus {
+        PressureStatus { active, external_mb: Some(6144), budget_mb: Some(8000), loaded_mb: 9000, shedding: shedding.iter().map(|s| s.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn announces_each_shed_engine_once_and_the_end_of_the_pressure() {
+        let (mut told, mut was_active) = (HashSet::new(), false);
+        let (title, body) = pressure_notice(&status(true, &["gemma-4-12b"]), &mut told, &mut was_active).expect("a notice for the first shed engine");
+        assert_eq!(title, "Cogitator is freeing video memory");
+        assert!(body.contains("gemma-4-12b") && body.contains("6.0 GB"), "{body}");
+        assert!(pressure_notice(&status(true, &["gemma-4-12b"]), &mut told, &mut was_active).is_none(), "the same engine is not announced twice");
+        let (_, body) = pressure_notice(&status(true, &["gemma-4-12b", "humanizer"]), &mut told, &mut was_active).expect("a second engine is new");
+        assert!(body.contains("humanizer") && !body.contains("gemma-4-12b"), "{body}");
+        let (title, _) = pressure_notice(&status(false, &[]), &mut told, &mut was_active).expect("a notice when the pressure ends");
+        assert_eq!(title, "Cogitator has its video memory back");
+        assert!(pressure_notice(&status(false, &[]), &mut told, &mut was_active).is_none());
+        assert!(told.is_empty());
+    }
+
+    #[test]
+    fn stays_quiet_when_nothing_was_ever_shed() {
+        let (mut told, mut was_active) = (HashSet::new(), false);
+        assert!(pressure_notice(&status(false, &[]), &mut told, &mut was_active).is_none());
     }
 }

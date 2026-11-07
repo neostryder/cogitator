@@ -30,6 +30,9 @@ pub struct Sample {
     /// Free and total video memory in MB; absent when the machine has no readable GPU.
     pub vram_free_mb: Option<u64>,
     pub vram_total_mb: Option<u64>,
+    /// Measured memory of this process and its children, including elastic engines; absent without process counters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_cogitator_mb: Option<u64>,
     /// RAM available to a new program in MB; absent where it cannot be read.
     pub ram_free_mb: Option<u64>,
 }
@@ -55,6 +58,10 @@ pub trait Sensors: Send + Sync {
     /// are read instead.
     fn vram_holders(&self) -> Vec<(u32, u64)> {
         Vec::new()
+    }
+
+    fn process_vram_mb(&self, _pid: u32) -> Option<u64> {
+        None
     }
 }
 
@@ -117,6 +124,68 @@ fn holders_clause(holders: &[Holder]) -> String {
     format!(" (held by other programs: {})", list.join(", "))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PressureMemory {
+    pub free_mb: Option<u64>,
+    pub total_mb: Option<u64>,
+    pub measured_cogitator_mb: Option<u64>,
+    pub loaded_mb: u64,
+    pub headroom_mb: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PressureBudget {
+    pub external_mb: u64,
+    pub budget_mb: u64,
+    pub over_budget: bool,
+}
+
+pub fn pressure_budget(memory: PressureMemory) -> Option<PressureBudget> {
+    let total = memory.total_mb?;
+    let free = memory.free_mb?;
+    let external_mb = total.saturating_sub(free).saturating_sub(memory.measured_cogitator_mb.unwrap_or(memory.loaded_mb));
+    let budget_mb = total.saturating_sub(external_mb).saturating_sub(memory.headroom_mb);
+    Some(PressureBudget { external_mb, budget_mb, over_budget: memory.loaded_mb > budget_mb })
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PressureStatus {
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_mb: Option<u64>,
+    pub loaded_mb: u64,
+    pub shedding: Vec<String>,
+    pub draining: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since_secs: Option<u64>,
+}
+
+#[derive(Default)]
+struct PressureState {
+    since: Option<Instant>,
+    clear_since: Option<Instant>,
+    active: bool,
+}
+
+impl PressureState {
+    fn update(&mut self, now: Instant, pressure: bool, hold: Duration, clear: Duration) {
+        if pressure {
+            self.clear_since = None;
+            let since = *self.since.get_or_insert(now);
+            if now.duration_since(since) >= hold {
+                self.active = true;
+            }
+        } else if self.since.is_some() && (!self.active || now.duration_since(*self.clear_since.get_or_insert(now)) >= clear) {
+            if self.active {
+                tracing::info!("video memory pressure cleared");
+            }
+            *self = Self::default();
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct GateStatus {
     /// Whether a gated engine may load for a background caller right now, and for an interactive one.
@@ -144,6 +213,7 @@ pub struct Gate {
     last_games: Mutex<Option<(Instant, Vec<String>)>>,
     paused_until: Mutex<Option<Instant>>,
     holders: Mutex<Option<(Instant, Vec<Holder>)>>,
+    pressure: Mutex<PressureState>,
 }
 
 impl Gate {
@@ -152,7 +222,7 @@ impl Gate {
     }
 
     pub fn with_sensors(cfg: GateConfig, sensors: Box<dyn Sensors>) -> Self {
-        Self { cfg, sensors, last: Mutex::new(None), last_games: Mutex::new(None), paused_until: Mutex::new(None), holders: Mutex::new(None) }
+        Self { cfg, sensors, last: Mutex::new(None), last_games: Mutex::new(None), paused_until: Mutex::new(None), holders: Mutex::new(None), pressure: Mutex::new(PressureState::default()) }
     }
 
     /// The programs other than Cogitator that hold the most video memory, largest first; empty when the system does not
@@ -168,6 +238,52 @@ impl Gate {
         let ranked = if rows.is_empty() { Vec::new() } else { rank_holders(&rows, &process_table(), std::process::id()) };
         *cache = Some((Instant::now(), ranked.clone()));
         ranked
+    }
+
+    pub fn process_vram_mb(&self, pid: u32) -> Option<u64> {
+        self.sensors.process_vram_mb(pid)
+    }
+
+    pub fn pressure_status(&self, loaded_mb: u64) -> PressureStatus {
+        let sample = self.sample();
+        let memory = pressure_budget(PressureMemory {
+            free_mb: sample.vram_free_mb,
+            total_mb: sample.vram_total_mb,
+            measured_cogitator_mb: sample.vram_cogitator_mb,
+            loaded_mb,
+            headroom_mb: self.cfg.headroom_mb(sample.vram_total_mb),
+        });
+        let mut pressure = self.pressure.lock().unwrap();
+        if self.cfg.pressure_shed {
+            let holds = memory.is_some_and(|m| m.over_budget) || self.forces_unload().is_some();
+            pressure.update(Instant::now(), holds, Duration::from_secs(self.cfg.pressure_hold_secs), Duration::from_secs(self.cfg.pressure_clear_secs));
+        }
+        PressureStatus {
+            active: pressure.active,
+            external_mb: memory.map(|m| m.external_mb),
+            budget_mb: memory.map(|m| m.budget_mb),
+            loaded_mb,
+            since_secs: pressure.since.map(|at| at.elapsed().as_secs()),
+            ..Default::default()
+        }
+    }
+
+    pub fn pressure_refusal(&self, loaded_mb: u64, need_mb: u64, reclaimable_mb: u64, wait_for_clear: bool) -> Option<String> {
+        if !self.cfg.pressure_shed || need_mb == 0 {
+            return None;
+        }
+        let status = self.pressure_status(loaded_mb);
+        if let Some(why) = self.media_hold() {
+            return Some(why);
+        }
+        // A normal swap can release idle models; pressure must move work away while those models drain.
+        let reclaimable = if status.since_secs.is_some() { 0 } else { reclaimable_mb };
+        if let Some(budget) = status.budget_mb
+            && loaded_mb.saturating_sub(reclaimable).saturating_add(need_mb) > budget
+        {
+            return Some(format!("video memory pressure: {loaded_mb} MB loaded plus {need_mb} MB exceeds the {budget} MB budget{}", holders_clause(&self.vram_holders())));
+        }
+        (status.active && wait_for_clear).then(|| format!("video memory pressure is waiting for {} s of clear readings{}", self.cfg.pressure_clear_secs, holders_clause(&self.vram_holders())))
     }
 
     pub fn config(&self) -> &GateConfig {
@@ -574,11 +690,15 @@ mod system {
     impl super::Sensors for Sensors {
         fn sample(&self, games: &[String]) -> Sample {
             let (free, total) = vram().map_or((None, None), |(f, t)| (Some(f), Some(t)));
-            Sample { idle_secs: idle_secs(), games: running(games), vram_free_mb: free, vram_total_mb: total, ram_free_mb: crate::platform::available_ram_mb() }
+            Sample { idle_secs: idle_secs(), games: running(games), vram_free_mb: free, vram_total_mb: total, vram_cogitator_mb: crate::vram::read().process_mb(std::process::id()), ram_free_mb: crate::platform::available_ram_mb() }
         }
 
         fn vram_holders(&self) -> Vec<(u32, u64)> {
             vram_holders()
+        }
+
+        fn process_vram_mb(&self, pid: u32) -> Option<u64> {
+            crate::vram::read().process_mb(pid)
         }
     }
 }
@@ -700,7 +820,7 @@ mod system {
     impl super::Sensors for Sensors {
         fn sample(&self, games: &[String]) -> Sample {
             let (free, total) = vram().map_or((None, None), |(f, t)| (Some(f), Some(t)));
-            Sample { idle_secs: u64::MAX, games: running(games), vram_free_mb: free, vram_total_mb: total, ram_free_mb: crate::platform::available_ram_mb() }
+            Sample { idle_secs: u64::MAX, games: running(games), vram_free_mb: free, vram_total_mb: total, vram_cogitator_mb: crate::vram::read().process_mb(std::process::id()), ram_free_mb: crate::platform::available_ram_mb() }
         }
     }
 }
@@ -730,7 +850,7 @@ mod system {
         fn sample(&self, _games: &[String]) -> Sample {
             let free = crate::platform::available_ram_mb();
             let total = Some(crate::platform::detect().ram_mb).filter(|t| *t > 0);
-            Sample { idle_secs: u64::MAX, games: Vec::new(), vram_free_mb: free, vram_total_mb: total.filter(|_| free.is_some()), ram_free_mb: free }
+            Sample { idle_secs: u64::MAX, games: Vec::new(), vram_free_mb: free, vram_total_mb: total.filter(|_| free.is_some()), vram_cogitator_mb: None, ram_free_mb: free }
         }
     }
 }
@@ -739,6 +859,59 @@ mod system {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn pressure_budget_uses_measured_memory_including_elastic_engines_or_the_ledger() {
+        let memory = PressureMemory { free_mb: Some(3000), total_mb: Some(16000), measured_cogitator_mb: Some(2000), loaded_mb: 6000, headroom_mb: 1000 };
+        assert_eq!(pressure_budget(memory), Some(PressureBudget { external_mb: 11000, budget_mb: 4000, over_budget: true }));
+        assert_eq!(pressure_budget(PressureMemory { measured_cogitator_mb: None, ..memory }), Some(PressureBudget { external_mb: 7000, budget_mb: 8000, over_budget: false }));
+        assert_eq!(pressure_budget(PressureMemory { measured_cogitator_mb: Some(8000), ..memory }), Some(PressureBudget { external_mb: 5000, budget_mb: 10000, over_budget: false }));
+    }
+
+    #[test]
+    fn pressure_budget_requires_a_sensor_and_reserves_headroom_without_underflow() {
+        let memory = PressureMemory { free_mb: Some(500), total_mb: Some(16000), measured_cogitator_mb: None, loaded_mb: 6000, headroom_mb: 1000 };
+        assert_eq!(pressure_budget(memory), Some(PressureBudget { external_mb: 9500, budget_mb: 5500, over_budget: true }));
+        assert!(pressure_budget(PressureMemory { free_mb: None, ..memory }).is_none());
+        assert!(pressure_budget(PressureMemory { total_mb: None, ..memory }).is_none());
+        assert_eq!(pressure_budget(PressureMemory { headroom_mb: 20000, ..memory }).unwrap().budget_mb, 0);
+        assert_eq!(pressure_budget(PressureMemory { free_mb: Some(0), measured_cogitator_mb: Some(u64::MAX), ..memory }).unwrap().external_mb, 0);
+    }
+
+    #[test]
+    fn pressure_without_a_sensor_never_holds_a_load_and_omits_unknown_figures() {
+        let sample = Sample { idle_secs: 900, ..Default::default() };
+        let gate = Gate::with_sensors(GateConfig::default(), Box::new(Fixed(Arc::new(Mutex::new(sample)))));
+        assert!(gate.pressure_refusal(6000, 4000, 0, true).is_none());
+        let status = serde_json::to_value(gate.pressure_status(6000)).unwrap();
+        assert_eq!(status["active"], false);
+        for field in ["external_mb", "budget_mb", "since_secs"] {
+            assert!(status.get(field).is_none());
+        }
+    }
+
+    #[test]
+    fn pressure_hysteresis_requires_continuous_hold_and_clear_intervals() {
+        let mut pressure = PressureState::default();
+        let start = Instant::now();
+        let hold = Duration::from_secs(10);
+        let clear = Duration::from_secs(30);
+        let mut update = |seconds, holds| {
+            pressure.update(start + Duration::from_secs(seconds), holds, hold, clear);
+            pressure.active
+        };
+        assert!(!update(0, true));
+        assert!(!update(9, true));
+        assert!(!update(9, false));
+        assert!(!update(10, true));
+        assert!(!update(19, true));
+        assert!(update(20, true));
+        assert!(update(21, false));
+        assert!(update(50, false));
+        assert!(update(50, true));
+        assert!(update(51, false));
+        assert!(!update(81, false));
+    }
 
     #[test]
     fn an_amd_card_is_read_from_sysfs_and_the_biggest_one_wins() {
@@ -760,7 +933,7 @@ mod tests {
     #[test]
     fn a_game_that_vanishes_for_a_moment_keeps_the_gate_shut_until_the_holdoff_passes() {
         let cell = Arc::new(Mutex::new(Sample { idle_secs: 900, games: vec!["a Steam game (AppId 1)".into()], ..Sample::default() }));
-        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), game_holdoff_secs: 2, notify: false, yield_urls: Vec::new() };
+        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), game_holdoff_secs: 2, notify: false, yield_urls: Vec::new(), pressure_shed: false, ..Default::default() };
         let g = Gate::with_sensors(cfg, Box::new(Fixed(cell.clone())));
         assert!(g.check(Class::Normal, 0, false).is_err(), "the game is seen");
 
@@ -849,7 +1022,7 @@ mod tests {
     fn a_refusal_for_video_memory_names_the_biggest_holders() {
         let me = std::process::id();
         let cell = Arc::new(Mutex::new(Sample { idle_secs: 900, vram_free_mb: Some(3000), vram_total_mb: Some(16000), ..Sample::default() }));
-        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), game_holdoff_secs: 2, notify: false, yield_urls: Vec::new() };
+        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), game_holdoff_secs: 2, notify: false, yield_urls: Vec::new(), pressure_shed: false, ..Default::default() };
         // Our own process is skipped by pid; an unknown pid is named by number.
         let g = Gate::with_sensors(cfg, Box::new(WithHolders(cell, vec![(me, 5000), (4_000_000, 2400)])));
         let why = g.check(Class::Normal, 8000, false).unwrap_err();
@@ -871,12 +1044,12 @@ mod tests {
 
     fn gate(sample: Sample) -> (Gate, Arc<Mutex<Sample>>) {
         let cell = Arc::new(Mutex::new(sample));
-        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 3000, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false, yield_urls: Vec::new() };
+        let cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 3000, games: vec!["Game.exe".into()], game_holdoff_secs: 0, notify: false, yield_urls: Vec::new(), pressure_shed: false, ..Default::default() };
         (Gate::with_sensors(cfg, Box::new(Fixed(cell.clone()))), cell)
     }
 
     fn quiet() -> Sample {
-        Sample { idle_secs: 900, games: Vec::new(), vram_free_mb: Some(13000), vram_total_mb: Some(16303), ram_free_mb: Some(40000) }
+        Sample { idle_secs: 900, games: Vec::new(), vram_free_mb: Some(13000), vram_total_mb: Some(16303), vram_cogitator_mb: None, ram_free_mb: Some(40000) }
     }
 
     fn words(line: &str) -> Vec<String> {
@@ -924,7 +1097,7 @@ mod tests {
 
     #[test]
     fn headroom_defaults_to_a_sixteenth_of_the_card_and_a_set_value_replaces_it() {
-        let mut cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), game_holdoff_secs: 0, notify: false, yield_urls: Vec::new() };
+        let mut cfg = GateConfig { idle_secs: 300, vram_headroom_mb: 0, games: Vec::new(), game_holdoff_secs: 0, notify: false, yield_urls: Vec::new(), pressure_shed: false, ..Default::default() };
         assert_eq!(cfg.headroom_mb(Some(16384)), 1024);
         assert_eq!(cfg.headroom_mb(Some(10240)), 640);
         assert_eq!(cfg.headroom_mb(None), 0);

@@ -28,6 +28,9 @@ enum Cmd {
     Serve,
     /// Check the config file and exit.
     Check,
+    /// Propose peer backups for engines that have none.
+    #[command(subcommand)]
+    Backups(BackupsCmd),
     #[command(subcommand)]
     Keys(KeysCmd),
     #[command(subcommand)]
@@ -42,6 +45,17 @@ enum Cmd {
     /// Compare models on the same inputs: run a suite on a model, then read the comparison.
     #[command(subcommand)]
     Bench(BenchCmd),
+}
+
+#[derive(Subcommand)]
+enum BackupsCmd {
+    /// Rank peer models and optionally insert the proposed backups into the config.
+    Suggest {
+        #[arg(long)]
+        write: bool,
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=2))]
+        max: u8,
+    },
 }
 
 #[derive(Subcommand)]
@@ -321,6 +335,9 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Cmd::Init(_) | Cmd::Service(_) => unreachable!("handled before the config loads"),
+        Cmd::Backups(BackupsCmd::Suggest { write, max }) => {
+            cogitator::suggest::run(&cli.config, &cfg, write, usize::from(max)).await?;
+        }
         Cmd::Check => {
             for engine in &cfg.engines {
                 if engine.backups.len() > 2 {

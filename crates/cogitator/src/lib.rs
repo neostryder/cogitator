@@ -41,6 +41,7 @@ pub mod resolver;
 pub mod retention;
 pub mod samples;
 pub mod stale;
+pub mod suggest;
 pub mod sources;
 pub mod tray;
 pub mod tray_link;

@@ -1999,3 +1999,183 @@ async fn read_rejects_bad_requests_and_a_host_with_no_reader() {
     let response = none.client.post(format!("{}/v1/cogitator/read", none.base)).bearer_auth(&none.infer).json(&json!({"regions": [{"id": "a", "image": PIXEL}]})).send().await.unwrap();
     assert_eq!(response.status(), 404);
 }
+
+#[tokio::test]
+async fn job_feed_requires_manage_scope_and_records_direct_calls_without_content() {
+    let h = start("job-feed", vec![reader("small", "private-answer-marker")]).await;
+    let url = format!("{}/api/v1/jobs", h.base);
+    assert_eq!(h.client.get(&url).send().await.unwrap().status(), 401);
+    assert_eq!(h.client.get(&url).bearer_auth(&h.infer).send().await.unwrap().status(), 403);
+    for cursor in ["00", "-1", "18446744073709551616"] {
+        assert_eq!(h.client.get(format!("{url}?since={cursor}")).bearer_auth(&h.manage).send().await.unwrap().status(), 400);
+    }
+    let response = h.client.post(format!("{}/v1/chat/completions", h.base)).bearer_auth(&h.infer)
+        .header("x-augur-session", "session%2520one").header("x-augur-origin", "hermes")
+        .header("x-augur-summary", "Describe%20the%20operation")
+        .json(&json!({"model": "small", "messages": [{"role": "user", "content": "private-prompt-marker"}]}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.text().await.unwrap().contains("private-answer-marker"));
+    let page: Value = h.client.get(&url).bearer_auth(&h.manage).send().await.unwrap().json().await.unwrap();
+    assert_eq!(page["version"], 1);
+    let events = page["events"].as_array().unwrap();
+    assert!(events.iter().enumerate().all(|(index, event)| event["seq"].as_str().and_then(|s| s.parse::<usize>().ok()) == Some(index + 1)));
+    let job = events.iter().rev().find(|e| e["job"]["kind"] == "llm-request").unwrap()["job"].clone();
+    assert_eq!(job["state"], "done");
+    assert_eq!(job["stamp"]["sessionId"], "session%20one");
+    assert_eq!(job["attribution"]["session"], "stamped");
+    assert_eq!(job["attribution"]["origin"], "stamped");
+    assert_eq!(job["summarySource"], "caller");
+    assert_eq!(job["model"], "small");
+    let snapshot: Value = h.client.get(format!("{}/api/v1/jobs/{}", h.base, job["localId"].as_str().unwrap())).bearer_auth(&h.manage).send().await.unwrap().json().await.unwrap();
+    assert_eq!(snapshot, job);
+    assert_eq!(h.client.get(format!("{}/api/v1/jobs/absent", h.base)).bearer_auth(&h.manage).send().await.unwrap().status(), 404);
+    let empty: Value = h.client.get(format!("{url}?since={}", page["next"].as_str().unwrap())).bearer_auth(&h.manage).send().await.unwrap().json().await.unwrap();
+    assert_eq!(empty["next"], page["next"]);
+    assert_eq!(empty["more"], false);
+    let bytes = std::fs::read(h.dir.join("jobs/events.jsonl")).unwrap();
+    for forbidden in ["private-prompt-marker", "private-answer-marker", "\"messages\"", "\"choices\""] {
+        assert!(!String::from_utf8_lossy(&bytes).contains(forbidden));
+    }
+    let capabilities: Value = h.client.get(format!("{}/v1/cogitator/capabilities", h.base)).bearer_auth(&h.infer).send().await.unwrap().json().await.unwrap();
+    assert_eq!(capabilities["jobLedger"]["endpoint"], "/api/v1/jobs");
+    h.manager.shutdown().await;
+    assert!(h.manager.jobs().unwrap().page(0).unwrap().events.iter().any(|e| e.job.kind == cogitator::jobs::Kind::ModelEvict && e.job.state == cogitator::jobs::State::Done));
+}
+
+#[tokio::test]
+async fn job_feed_tracks_running_streams_and_client_cancellation() {
+    let h = start("job-stream", vec![engine("small", 1000, 1, 600)]).await;
+    let response = h.client.post(format!("{}/v1/chat/completions", h.base)).bearer_auth(&h.infer)
+        .header("x-augur-summary", "Stream%20a%20reply")
+        .json(&json!({"model": "small", "stream": true, "stream_delay_ms": 2000, "messages": []})).send().await.unwrap();
+    let log = h.manager.jobs().unwrap();
+    let page = log.page(0).unwrap();
+    let id = page.events.iter().rev().find(|e| e.job.kind == cogitator::jobs::Kind::LlmRequest && e.job.parent_id.is_none()).unwrap().job.local_id.clone();
+    assert_eq!(log.get(&id).unwrap().state, cogitator::jobs::State::Running);
+    drop(response);
+    for _ in 0..30 {
+        if log.get(&id).unwrap().state.terminal() { break; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(log.get(&id).unwrap().state, cogitator::jobs::State::Canceled);
+    h.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn job_summaries_use_a_local_role_without_forwarding_or_recursion() {
+    let far = node("summary-remote", "remote", vec![reader("missing", "REMOTE SUMMARY")], vec![], vec![]).await;
+    let h = node("job-summary", "here", vec![reader("small", "Explain the local operation.")], vec![role("summarize", &["missing@remote", "small"])], vec![peer_of("remote", &far)]).await;
+    let warm = h.manager.ensure_loaded("small", Class::Normal).await.unwrap();
+    let response = h.chat("small", json!({})).await;
+    assert_eq!(response.status(), 200);
+    response.bytes().await.unwrap();
+    drop(warm);
+    let log = h.manager.jobs().unwrap();
+    let id = log.page(0).unwrap().events.iter().find(|e| e.job.kind == cogitator::jobs::Kind::LlmRequest && e.job.stamp.summary.is_none()).unwrap().job.local_id.clone();
+    for _ in 0..40 {
+        if log.get(&id).unwrap().summary_source == "local-model" { break; }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(log.get(&id).unwrap().summary_source, "local-model");
+    assert_eq!(log.get(&id).unwrap().summary, "Explain the local operation.");
+    let page = log.page(0).unwrap();
+    let summaries: std::collections::HashSet<_> = page.events.iter().filter(|e| e.job.model.as_deref() == Some("summarize")).map(|e| e.job.id.clone()).collect();
+    assert!(summaries.len() <= 3);
+    assert!(far.manager.jobs().unwrap().page(0).unwrap().events.is_empty());
+    assert!(page.events.iter().filter(|e| e.job.model.as_deref() == Some("summarize")).all(|e| e.job.summary_source == "caller"));
+    h.manager.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!h.manager.is_loaded("small"));
+}
+
+#[tokio::test]
+async fn job_feed_reports_an_expired_cursor_without_resetting_it() {
+    use cogitator::jobs::{JobLog, Kind, State};
+    let dir = tempfile::tempdir().unwrap();
+    let log = JobLog::open(dir.path()).unwrap();
+    let mut job = log.begin(Kind::Download, None, Some("weights"), "download").unwrap();
+    job.running().unwrap();
+    job.finish(State::Done, "downloaded").unwrap();
+    let id = job.local_id.clone();
+    drop(job);
+    drop(log);
+    let path = dir.path().join("jobs/events.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut aged = String::new();
+    for line in text.lines() {
+        let mut value: Value = serde_json::from_str(line).unwrap();
+        if value.get("seq").is_some() { value["at"] = json!(0); }
+        aged.push_str(&serde_json::to_string(&value).unwrap());
+        aged.push('\n');
+    }
+    std::fs::write(&path, aged).unwrap();
+    let cfg: Config = serde_json::from_value(json!({"data_dir": dir.path()})).unwrap();
+    let keys_path = dir.path().join("keys.json");
+    let mut keys = KeyStore::open(&keys_path).unwrap();
+    let manage = keys.create("reader", Scope::Manage).unwrap();
+    let manager = Manager::new(&cfg);
+    let state = gateway::app_state(manager, keys_path).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/v1/jobs", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });
+    let client = reqwest::Client::new();
+    let response = client.get(format!("{url}?since=0")).bearer_auth(&manage).send().await.unwrap();
+    assert_eq!(response.status(), 410);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "cursor_expired");
+    assert_eq!(body["error"]["oldest"], "3");
+    assert_eq!(body["error"]["retentionDays"], 7);
+    let fresh: Value = client.get(format!("{url}?since=3")).bearer_auth(&manage).send().await.unwrap().json().await.unwrap();
+    assert_eq!(fresh["next"], "3");
+    assert_eq!(fresh["more"], false);
+    assert_eq!(fresh["events"], json!([]));
+    let snapshot = client.get(format!("{url}/{id}")).bearer_auth(&manage).send().await.unwrap();
+    assert_eq!(snapshot.status(), 200);
+    assert_eq!(client.get(format!("{url}?since=4")).bearer_auth(&manage).send().await.unwrap().status(), 400);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn model_card_requests_record_metadata_without_the_card_or_reply() {
+    use cogitator::profiles::Reader;
+    let h = start_with("profile-job", vec![reader("small", "private-profile-answer")], vec![role("summarize", &["small"])]).await;
+    let reader = cogitator::profiles::LocalReader::new(h.manager.clone(), "test");
+    assert_eq!(reader.read("private-profile-prompt").await.unwrap(), "private-profile-answer");
+    let page = h.manager.jobs().unwrap().page(0).unwrap();
+    let job = page.events.iter().rev().find(|e| e.job.activity == "read model card").unwrap();
+    assert_eq!(job.job.state, cogitator::jobs::State::Done);
+    assert_eq!(job.job.summary_source, "caller");
+    assert_eq!(job.job.model.as_deref(), Some("small"));
+    let bytes = std::fs::read(h.dir.join("jobs/events.jsonl")).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("private-profile-prompt"));
+    assert!(!String::from_utf8_lossy(&bytes).contains("private-profile-answer"));
+    h.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn forwarded_jobs_keep_encoded_stamps_and_link_the_originating_request() {
+    let far = node("ledger-stamp-far", "far", vec![engine("small", 1000, 1, 600)], vec![], vec![]).await;
+    let near = node("ledger-stamp-near", "near", vec![], vec![role("work", &["small@far"])], vec![peer_of("far", &far)]).await;
+    let response = near.client.post(format!("{}/v1/chat/completions", near.base)).bearer_auth(&near.infer)
+        .header("x-augur-session", "shared%2520session").header("x-augur-origin", "hermes")
+        .header("x-augur-summary", "The%20caller%20requested%20a%20reply.")
+        .json(&json!({"model": "work", "messages": []})).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    response.bytes().await.unwrap();
+    let near_page = near.manager.jobs().unwrap().page(0).unwrap();
+    let far_page = far.manager.jobs().unwrap().page(0).unwrap();
+    let near_job = near_page.events.iter().rev().find(|e| e.job.kind == cogitator::jobs::Kind::LlmRequest).unwrap();
+    let far_job = far_page.events.iter().rev().find(|e| e.job.kind == cogitator::jobs::Kind::LlmRequest).unwrap();
+    assert_ne!(near_page.node, far_page.node);
+    assert_eq!(far_job.job.parent_id.as_deref(), Some(near_job.job.id.as_str()));
+    for job in [&near_job.job, &far_job.job] {
+        assert_eq!(job.state, cogitator::jobs::State::Done);
+        assert_eq!(job.stamp.session_id.as_deref(), Some("shared%20session"));
+        assert_eq!(job.attribution.session, cogitator::jobs::Source::Stamped);
+    }
+    assert!(far_page.events.iter().all(|e| e.job.node == far_page.node));
+    far.manager.shutdown().await;
+    near.manager.shutdown().await;
+}

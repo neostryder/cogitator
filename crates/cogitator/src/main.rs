@@ -553,7 +553,7 @@ async fn main() -> Result<()> {
             cogitator::discovery::write(&cfg.data_dir, &doc).context("writing the discovery file")?;
             let listener = tokio::net::TcpListener::bind(&cfg.listen).await.with_context(|| format!("binding {}", cfg.listen))?;
             tracing::info!(listen = %cfg.listen, "cogitator is up");
-            axum::serve(listener, gateway::router(state))
+            axum::serve(listener, gateway::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .with_graceful_shutdown(shutdown_signal())
                 .await?;
             manager.shutdown().await;

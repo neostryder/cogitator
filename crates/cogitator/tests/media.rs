@@ -170,6 +170,11 @@ async fn an_automated_media_job_is_held_for_retry_after_preemption() {
     assert!(held["held_reason"].as_str().unwrap().contains("retry elsewhere"));
     assert!(held["error"].is_null());
     assert!(!h.manager.is_loaded(MEDIA_ENGINE_ID));
+    let page = h.manager.jobs().unwrap().page(0).unwrap();
+    let canceled = page.events.iter().find(|e| e.job.kind == cogitator::jobs::Kind::MediaJob && e.job.exit_reason.as_deref() == Some("preempted")).unwrap();
+    let retried = page.events.iter().rev().find(|e| e.job.retry_of.as_deref() == Some(canceled.job.id.as_str())).unwrap();
+    assert_eq!(retried.job.state, cogitator::jobs::State::Stalled);
+    assert_ne!(canceled.job.id, retried.job.id);
     h.client.post(format!("{}/api/v1/media/jobs/{id}/cancel", h.base)).bearer_auth(&h.infer).send().await.unwrap();
     drop(user);
     h.manager.shutdown().await;
@@ -207,6 +212,15 @@ async fn a_create_job_runs_and_returns_a_picture_with_its_provenance() {
     assert_eq!(models.len(), 3);
     assert_eq!(models[0]["file"], "flux-2-klein-4b.safetensors");
     assert_eq!(models[0]["size"], 3, "the model file's size is read from the folder that holds it");
+    let page = h.manager.jobs().unwrap().page(0).unwrap();
+    let snapshots: Vec<_> = page.events.iter().filter(|e| e.job.kind == cogitator::jobs::Kind::MediaJob).collect();
+    assert_eq!(snapshots.first().unwrap().job.state, cogitator::jobs::State::Queued);
+    assert!(snapshots.iter().any(|e| e.job.state == cogitator::jobs::State::Running));
+    assert_eq!(snapshots.last().unwrap().job.state, cogitator::jobs::State::Done);
+    let bytes = std::fs::read(h.dir.join("jobs/events.jsonl")).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("a teapot"));
+    assert!(!String::from_utf8_lossy(&bytes).contains("\"parameters\""));
+
 }
 
 #[tokio::test]

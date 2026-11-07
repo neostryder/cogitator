@@ -22,6 +22,8 @@ pub enum Status {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallRequest {
     pub id: String,
+    #[serde(default)]
+    pub ledger_id: Option<String>,
     pub catalog_id: String,
     pub title: String,
     pub kind: String,
@@ -65,6 +67,7 @@ struct Inner {
     requests: Mutex<Vec<InstallRequest>>,
     registrar: Option<Registrar>,
     budget: Option<Budget>,
+    job_log: Option<Arc<crate::jobs::JobLog>>,
 }
 
 /// Called after a download finishes; returns the engine ids it registered.
@@ -90,7 +93,8 @@ impl InstallQueue {
             })
             .collect();
         let client = reqwest::Client::builder().no_proxy().build().expect("http client");
-        Self { inner: Arc::new(Inner { data_dir, endpoint, client, requests: Mutex::new(requests), registrar: None, budget: None }) }
+        let job_log = crate::jobs::JobLog::open(&data_dir).ok();
+        Self { inner: Arc::new(Inner { data_dir, endpoint, client, requests: Mutex::new(requests), registrar: None, budget: None, job_log }) }
     }
 
     /// Runs `registrar` after each finished download so the new model can be served without a restart.
@@ -103,6 +107,7 @@ impl InstallQueue {
             requests: Mutex::new(i.requests.lock().unwrap().clone()),
             registrar: Some(registrar),
             budget: i.budget.clone(),
+            job_log: i.job_log.clone(),
         };
         Self { inner: Arc::new(inner) }
     }
@@ -117,6 +122,7 @@ impl InstallQueue {
             requests: Mutex::new(i.requests.lock().unwrap().clone()),
             registrar: i.registrar.clone(),
             budget: Some(budget),
+            job_log: i.job_log.clone(),
         };
         Self { inner: Arc::new(inner) }
     }
@@ -146,6 +152,7 @@ impl InstallQueue {
         getrandom::fill(&mut raw).map_err(|e| RequestError::Io(e.to_string()))?;
         let req = InstallRequest {
             id: hex::encode(raw),
+            ledger_id: Some(self.inner.job_log.as_ref().ok_or_else(|| RequestError::Io("The job log is unavailable.".into()))?.begin(crate::jobs::Kind::Install, Some("/v1/cogitator/installs"), Some(catalog_id), "install model").map_err(|_| RequestError::Io("The job log is unavailable.".into()))?.detach()),
             catalog_id: catalog_id.to_string(),
             title: entry.title.clone(),
             kind: entry.kind.clone(),
@@ -168,6 +175,9 @@ impl InstallQueue {
         if r.status != Status::Pending {
             return Err(RequestError::NotPending(id.to_string()));
         }
+        if let (Some(log), Some(id)) = (&self.inner.job_log, &r.ledger_id) {
+            log.transition(id, crate::jobs::State::Canceled, Some("denied")).map_err(|_| RequestError::Io("The job log is unavailable.".into()))?;
+        }
         r.status = Status::Denied;
         let out = r.clone();
         self.save(&reqs);
@@ -182,6 +192,9 @@ impl InstallQueue {
             if r.status != Status::Pending {
                 return Err(RequestError::NotPending(id.to_string()));
             }
+            if let (Some(log), Some(id)) = (&self.inner.job_log, &r.ledger_id) {
+                log.transition(id, crate::jobs::State::Running, None).map_err(|_| RequestError::Io("The job log is unavailable.".into()))?;
+            }
             r.status = Status::Approved;
             let out = r.clone();
             self.save(&reqs);
@@ -189,10 +202,11 @@ impl InstallQueue {
         };
         let queue = self.clone();
         let (id, catalog_id) = (out.id.clone(), out.catalog_id.clone());
-        tokio::spawn(async move {
+        let context = out.ledger_id.as_ref().and_then(|id| self.inner.job_log.as_ref()?.context(id)).unwrap_or_default();
+        tokio::spawn(crate::jobs::CONTEXT.scope(context, async move {
             let result = queue.pull(&catalog_id).await;
             queue.finish(&id, result);
-        });
+        }));
         Ok(out)
     }
 
@@ -210,6 +224,11 @@ impl InstallQueue {
         };
         let mut reqs = self.inner.requests.lock().unwrap();
         if let Some(r) = reqs.iter_mut().find(|r| r.id == id) {
+            if let (Some(log), Some(id)) = (&self.inner.job_log, &r.ledger_id)
+                && log.transition(id, if result.is_ok() { crate::jobs::State::Done } else { crate::jobs::State::Failed }, Some(if result.is_ok() { "installed" } else { "install_failed" })).is_err()
+            {
+                tracing::error!("The job log could not record a finished install.");
+            }
             match result {
                 Ok(()) => {
                     r.status = Status::Done;

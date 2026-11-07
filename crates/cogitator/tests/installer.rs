@@ -410,3 +410,33 @@ fn the_speech_runtime_pins_the_cuda_12_dlls_it_needs() {
     assert_eq!(kept, ["cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"]);
     assert!(set.iter().all(|a| a.sha256.len() == 64));
 }
+
+#[tokio::test]
+async fn install_and_download_events_record_success_failure_and_parent_links() {
+    use cogitator::jobs::{JobLog, Kind, State};
+    let zip = zip_of(&[(exe_name(), b"#!engine")]);
+    let (base, _) = serve(vec![("fake.zip".into(), zip.clone())], true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = reqwest::Client::new();
+    let log = JobLog::open(dir.path()).unwrap();
+    let good = manifest_for(&base, "fake.zip", &zip, &sha(&zip));
+    installer::install_engine(&client, &good, dir.path(), "fake", None, NOOP).await.unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let bad_log = JobLog::open(other.path()).unwrap();
+    let bad = manifest_for(&base, "fake.zip", &zip, &sha(b"wrong"));
+    assert!(installer::install_engine(&client, &bad, other.path(), "fake", None, NOOP).await.is_err());
+    for (log, terminal) in [(&log, State::Done), (&bad_log, State::Failed)] {
+        let page = log.page(0).unwrap();
+        for kind in [Kind::Install, Kind::Download] {
+            let snapshots: Vec<_> = page.events.iter().filter(|event| event.job.kind == kind).collect();
+            assert_eq!(snapshots.first().unwrap().job.state, State::Queued);
+            assert_eq!(snapshots[1].job.state, State::Running);
+            assert_eq!(snapshots.last().unwrap().job.state, terminal);
+        }
+        let install = page.events.iter().find(|event| event.job.kind == Kind::Install).unwrap();
+        let download = page.events.iter().find(|event| event.job.kind == Kind::Download).unwrap();
+        assert_eq!(download.job.parent_id.as_deref(), Some(install.job.id.as_str()));
+        let bytes = std::fs::read(if terminal == State::Done { dir.path() } else { other.path() }.join("jobs/events.jsonl")).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(&base));
+    }
+}

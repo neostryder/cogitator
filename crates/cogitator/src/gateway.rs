@@ -113,6 +113,7 @@ impl KeyCache {
 }
 
 pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, cogitator_core::keys::KeyError> {
+    manager.jobs()?.attach(&manager);
     let registrar = manager.clone();
     let budgeter = manager.clone();
     let media = MediaQueue::open(manager.clone());
@@ -160,6 +161,8 @@ pub fn router(state: AppState) -> Router {
     let manage = Router::new()
         .merge(crate::samples::manage_routes(state.samples.clone()))
         .route("/api/v1/ledger", get(ledger))
+        .route("/api/v1/jobs", get(job_events))
+        .route("/api/v1/jobs/{id}", get(job_snapshot))
         .route("/api/v1/hosts", get(hosts))
         .route("/api/v1/catalog", get(engine_catalog))
         .route("/api/v1/retention", get(retention_report))
@@ -216,7 +219,7 @@ async fn embed_texts(state: &AppState, class: Class, caller: &str, prefix: &str,
     let body = serde_json::to_vec(&json!({"model": SIMILAR_ROLE, "input": input})).ok()?;
     let request = Request::builder().method("POST").uri("/v1/embeddings").header(header::CONTENT_TYPE, "application/json").body(Body::from(body)).ok()?;
     let mut note = Note::default();
-    let response = proxy_run(state, class, caller, request, &mut note).await;
+    let response = internal_proxy(state, class, caller, request, &mut note).await;
     if !response.status().is_success() { return None }
     let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY).await.ok()?;
     embedding_vectors(&serde_json::from_slice(&bytes).ok()?)
@@ -290,7 +293,7 @@ async fn read_with(state: &AppState, class: Class, caller: &str, role: &str, pro
     let body = serde_json::to_vec(&json!({ "model": role, "temperature": 0, "messages": [{ "role": "user", "content": content }] })).map_err(|e| e.to_string())?;
     let request = Request::builder().method("POST").uri("/v1/chat/completions").header(header::CONTENT_TYPE, "application/json").body(Body::from(body)).map_err(|e| e.to_string())?;
     let mut note = Note::default();
-    let response = proxy_run(state, class, caller, request, &mut note).await;
+    let response = internal_proxy(state, class, caller, request, &mut note).await;
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY).await.map_err(|e| e.to_string())?;
     if !status.is_success() {
@@ -411,12 +414,16 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 async fn auth(State(state): State<AppState>, mut req: Request, next: Next, needed: Scope) -> Response {
+    let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|p| p.0);
+    let metadata = crate::jobs::Metadata::from_headers(req.headers(), peer);
+    let parent_id = req.headers().get("x-cogitator-job-parent").and_then(|v| v.to_str().ok()).filter(|id| id.split_once(':').is_some_and(|(node, local)| crate::jobs::valid_id(node) && crate::jobs::valid_id(local))).map(String::from);
+    let context = crate::jobs::Context { metadata, parent_id, suppress_summary: false };
     let Some(secret) = bearer(req.headers()) else {
         return match access_identity(&state, req.headers()).await {
             Some(Ok(email)) => {
                 req.extensions_mut().insert(Class::Interactive);
                 req.extensions_mut().insert(Caller(email));
-                next.run(req).await
+                crate::jobs::CONTEXT.scope(context, job_request(&state, req, next)).await
             }
             Some(Err(refusal)) => access_refusal(refusal),
             None => error(StatusCode::UNAUTHORIZED, "missing_key", "missing bearer key"),
@@ -432,7 +439,7 @@ async fn auth(State(state): State<AppState>, mut req: Request, next: Next, neede
             };
             req.extensions_mut().insert(class);
             req.extensions_mut().insert(Caller(name));
-            next.run(req).await
+            crate::jobs::CONTEXT.scope(context, job_request(&state, req, next)).await
         }
         Err(StatusCode::FORBIDDEN) => error(StatusCode::FORBIDDEN, "insufficient_scope", "key lacks the required scope"),
         Err(_) => error(StatusCode::UNAUTHORIZED, "invalid_key", "invalid key"),
@@ -644,7 +651,9 @@ async fn capabilities(State(state): State<AppState>) -> Json<serde_json::Value> 
         })
         .collect();
     let catalog = cogitator_core::catalog::Catalog::for_data(state.manager.data_dir());
-    Json(crate::capabilities::build(state.fleet.name(), &served, &state.manager.role_names(), &catalog))
+    let mut value = crate::capabilities::build(state.fleet.name(), &served, &state.manager.role_names(), &catalog);
+    value["jobLedger"] = json!({"version": 1, "endpoint": "/api/v1/jobs", "snapshot": "/api/v1/jobs/{id}", "scope": "manage"});
+    Json(value)
 }
 
 /// For a tool that picks a model for a task: each engine here with what it is for, and each role with its chain.
@@ -846,6 +855,98 @@ fn vram_doc(state: &AppState) -> serde_json::Value {
     let ledger = state.manager.view();
     let view = crate::vram::analyse(&crate::vram::read(), &state.manager.engine_procs(), ledger.used_mb, ledger.budget_mb, std::process::id());
     serde_json::to_value(view).unwrap_or_else(|_| json!({}))
+}
+
+async fn job_events(State(state): State<AppState>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let Some(since) = crate::jobs::cursor(query.get("since").map_or("0", String::as_str)) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_cursor", "The job cursor must be an unsigned decimal integer.");
+    };
+    let Ok(log) = state.manager.jobs() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "job_log_unavailable", "The job log is unavailable.");
+    };
+    match log.page(since) {
+        Ok(page) => Json(page).into_response(),
+        Err(crate::jobs::PageError::Stale { oldest }) => (StatusCode::GONE, Json(json!({"error": {"code": "cursor_expired", "message": "The job cursor is older than the retained log.", "oldest": oldest, "retentionDays": 7}}))).into_response(),
+        Err(crate::jobs::PageError::Future) => error(StatusCode::BAD_REQUEST, "future_cursor", "The job cursor is newer than this node's log."),
+        Err(crate::jobs::PageError::Unavailable) => error(StatusCode::SERVICE_UNAVAILABLE, "job_log_unavailable", "The job log is unavailable."),
+    }
+}
+
+async fn job_snapshot(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.manager.jobs() {
+        Ok(log) => match log.get(&id) {
+            Some(job) => Json(job).into_response(),
+            None => no_such_job(),
+        },
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "job_log_unavailable", "The job log is unavailable."),
+    }
+}
+
+async fn job_request(state: &AppState, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let inference = req.method() == axum::http::Method::POST
+        && ((path.starts_with("/v1/") && !matches!(path, "/v1/cogitator/installs" | "/v1/cogitator/ensure")) || path == "/api/v1/media/similar");
+    if !inference {
+        return next.run(req).await;
+    }
+    let job = match state.manager.jobs().and_then(|log| log.begin(crate::jobs::Kind::LlmRequest, Some(path), None, &activity_of(path.trim_start_matches("/v1/")))) {
+        Ok(job) => job,
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "job_log_unavailable", "The job log is unavailable."),
+    };
+    if job.running().is_err() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "job_log_unavailable", "The job log is unavailable.");
+    }
+    let context = job.context();
+    let response = crate::jobs::CONTEXT.scope(context, next.run(req)).await;
+    track_job_response(job, response)
+}
+
+async fn internal_proxy(state: &AppState, class: Class, caller: &str, request: Request, note: &mut Note) -> Response {
+    let path = request.uri().path();
+    let job = match state.manager.jobs().and_then(|log| log.begin(crate::jobs::Kind::LlmRequest, Some(path), None, &activity_of(path.trim_start_matches("/v1/")))) {
+        Ok(job) => job,
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "job_log_unavailable", "The job log is unavailable."),
+    };
+    if job.running().is_err() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "job_log_unavailable", "The job log is unavailable.");
+    }
+    let response = crate::jobs::CONTEXT.scope(job.context(), proxy_run(state, class, caller, request, note)).await;
+    track_job_response(job, response)
+}
+
+fn track_job_response(job: crate::jobs::Guard, response: Response) -> Response {
+    let failed = !response.status().is_success();
+    let stream_failure = response.extensions().get::<StreamFailure>().cloned();
+    if let Some(model) = response.headers().get("x-cogitator-model").and_then(|v| v.to_str().ok()) {
+        let _ = job.log.patch(&job.local_id, |j| j.model = Some(crate::jobs::metadata_line(model)));
+    }
+    let (parts, body) = response.into_parts();
+    let stream = futures_util::stream::unfold((body.into_data_stream(), Some(job), crate::jobs::UsageReader::default(), stream_failure), move |(mut stream, mut job, mut usage, stream_failure)| async move {
+        match stream.next().await {
+            Some(chunk) => {
+                if let Some(job) = &mut job {
+                    match &chunk {
+                        Ok(bytes) => usage.push(bytes, &job.log, &job.local_id),
+                        Err(_) => {
+                            let _ = job.finish(crate::jobs::State::Failed, "stream_failed");
+                        }
+                    }
+                }
+                Some((chunk, (stream, job, usage, stream_failure)))
+            }
+            None => {
+                if let Some(job) = &mut job {
+                    usage.finish(&job.log, &job.local_id);
+                    let stream_failed = stream_failure.as_ref().is_some_and(|failure| failure.0.load(std::sync::atomic::Ordering::Relaxed));
+                    if job.finish(if failed || stream_failed { crate::jobs::State::Failed } else { crate::jobs::State::Done }, if stream_failed { "stream_failed" } else if failed { "http_error" } else { "completed" }).is_err() {
+                        tracing::error!("The job log could not record a finished request.");
+                    }
+                }
+                None
+            }
+        }
+    });
+    Response::from_parts(parts, Body::from_stream(stream))
 }
 
 async fn activity_view(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -1297,6 +1398,11 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
     // One line per request, so what keeps an engine loaded can be traced to the key that asked for it.
     tracing::info!(%caller, %model, path = %parts.uri.path(), low = (class == Class::Low), "request");
     note.asked = model.clone();
+    if let Some(id) = crate::jobs::current().parent_id.and_then(|id| id.split_once(':').map(|(_, local)| local.to_string()))
+        && let Ok(log) = state.manager.jobs()
+    {
+        let _ = log.patch(&id, |job| job.model = Some(crate::jobs::metadata_line(&model)));
+    }
     note.bytes = bytes.len() as u64;
     if !upload {
         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
@@ -1403,6 +1509,9 @@ struct Served {
     degraded: bool,
 }
 
+#[derive(Clone, Default)]
+struct StreamFailure(Arc<std::sync::atomic::AtomicBool>);
+
 /// Streams an upstream answer back with the headers that say who served it. Whatever must outlive the request (a
 /// local lease, an in-flight count) rides inside the stream, so the model stays pinned until the client has read the last byte.
 fn relay<H: Send + 'static>(resp: reqwest::Response, held: H, served: Served) -> Response {
@@ -1431,16 +1540,21 @@ fn relay_until<H: Send + 'static>(resp: reqwest::Response, held: H, served: Serv
             out = out.header(name, value);
         }
     }
+    let failure = StreamFailure::default();
+    let gone_failure = failure.clone();
     let ended = async move {
         match gone {
             Some(mut rx) => {
                 let _ = rx.changed().await;
+                gone_failure.0.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             None => std::future::pending::<()>().await,
         }
     };
-    let stream = resp.bytes_stream().take_until(ended).take_while(|chunk| {
+    let body_failure = failure.clone();
+    let stream = resp.bytes_stream().take_until(ended).take_while(move |chunk| {
         if let Err(e) = chunk {
+            body_failure.0.store(true, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!(error = %e, "upstream stream ended after an engine failure or preemption");
         }
         std::future::ready(chunk.is_ok())
@@ -1448,7 +1562,9 @@ fn relay_until<H: Send + 'static>(resp: reqwest::Response, held: H, served: Serv
         let _held = &held;
         chunk
     });
-    out.body(Body::from_stream(stream)).unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "engine_error", "bad engine response"))
+    let mut response = out.body(Body::from_stream(stream)).unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "engine_error", "bad engine response"));
+    response.extensions_mut().insert(failure);
+    response
 }
 
 /// Serves a chain that names other machines (or whose role refuses a weaker model) one link at a time:
@@ -1570,7 +1686,7 @@ async fn proxy_chain(
                 };
                 let hold = state.manager.hold(member);
                 let gone = peer.watch_down();
-                match fleet.forward(peer, parts.method.clone(), path, content_type, body, class).await {
+                match fleet.forward_stamped(peer, parts.method.clone(), path, content_type, body, class, &parts.headers).await {
                     Ok(resp) if !fleet::should_fail_over(resp.status().as_u16()) => {
                         let model = resp.headers().get("x-cogitator-model").and_then(|v| v.to_str().ok()).unwrap_or(name).to_string();
                         return relay_until(resp, hold, served(peer_name, &model), Some(gone));

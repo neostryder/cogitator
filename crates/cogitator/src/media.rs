@@ -57,6 +57,8 @@ struct StoredFile {
 #[derive(Clone, Serialize, Deserialize)]
 struct Job {
     id: String,
+    #[serde(default)]
+    ledger_id: Option<String>,
     caller: String,
     class: Class,
     seq: u64,
@@ -283,6 +285,7 @@ impl MediaQueue {
         let now = unix_now();
         let job = Job {
             id: new_id(),
+            ledger_id: Some(self.inner.manager.jobs().and_then(|log| log.begin(crate::jobs::Kind::MediaJob, Some("/api/v1/media/jobs"), params.model.as_deref(), task)).map_err(|_| SubmitError::Invalid("The job log is unavailable.".into()))?.detach()),
             caller: caller.to_string(),
             class,
             seq: self.inner.seq.fetch_add(1, Ordering::SeqCst),
@@ -411,11 +414,47 @@ impl Inner {
             if job.state.finished() && next.state != job.state {
                 return;
             }
+            if self.record_job(&mut next).is_err() {
+                tracing::error!("The job log could not record a media job.");
+                next.state = JobState::Failed;
+                next.error = Some("The job log is unavailable.".into());
+                if let Some(id) = &next.ledger_id
+                    && let Ok(log) = self.manager.jobs()
+                {
+                    let _ = log.transition(id, crate::jobs::State::Failed, Some("job_log_unavailable"));
+                }
+            }
             next.updated = unix_now();
             *job = next.clone();
             next
         };
         self.save(&snapshot);
+    }
+
+    fn record_job(&self, job: &mut Job) -> std::io::Result<()> {
+        use crate::jobs::{Kind, State};
+        let log = self.manager.jobs()?;
+        let previous = job.ledger_id.as_ref().and_then(|id| log.get(id));
+        if previous.as_ref().is_some_and(|old| old.state.terminal()) && !job.state.finished() {
+            let prior = previous.as_ref().unwrap();
+            job.ledger_id = Some(log.retry(&prior.local_id)?.detach());
+        } else if job.ledger_id.is_none() {
+            job.ledger_id = Some(log.begin(Kind::MediaJob, Some("/api/v1/media/jobs"), job.params.model.as_deref(), &job.task)?.detach());
+        }
+        let id = job.ledger_id.as_ref().unwrap();
+        let state = match job.state {
+            JobState::Queued => State::Queued,
+            JobState::Held => State::Stalled,
+            JobState::Running => State::Running,
+            JobState::Done => State::Done,
+            JobState::Failed => State::Failed,
+            JobState::Cancelled => State::Canceled,
+        };
+        log.transition(id, state, state.terminal().then_some(match state { State::Done => "completed", State::Canceled => "canceled", _ => "media_failed" }))?;
+        if let Some(reason) = &job.held {
+            log.progress(id, reason);
+        }
+        Ok(())
     }
 
     fn state_of(&self, id: &str) -> Option<JobState> {
@@ -433,6 +472,11 @@ impl Inner {
                 job.state = JobState::Queued;
                 job.held = None;
             }
+            if self.record_job(&mut job).is_err() {
+                job.state = JobState::Failed;
+                job.error = Some("The job log is unavailable.".into());
+            }
+            self.save(&job);
             job.retry_at = Instant::now();
             self.seq.fetch_max(job.seq + 1, Ordering::SeqCst);
             jobs.insert(job.id.clone(), job);
@@ -467,6 +511,12 @@ impl Inner {
     }
 
     async fn process(self: &Arc<Self>, id: &str) {
+        let ledger_id = self.jobs.lock().unwrap().get(id).and_then(|j| j.ledger_id.clone());
+        let context = ledger_id.and_then(|id| self.manager.jobs().ok().and_then(|log| log.context(&id))).unwrap_or_default();
+        crate::jobs::CONTEXT.scope(context, self.process_job(id)).await;
+    }
+
+    async fn process_job(self: &Arc<Self>, id: &str) {
         let Some((class, params, cancel)) = ({
             let jobs = self.jobs.lock().unwrap();
             jobs.get(id).map(|j| (j.class, j.params.clone(), j.cancel.clone()))
@@ -532,6 +582,9 @@ impl Inner {
             j.state = JobState::Running;
             j.held = None;
         });
+        if self.state_of(id) != Some(JobState::Running) {
+            return;
+        }
         let preempted = Arc::new(AtomicBool::new(false));
         let outcome = tokio::select! {
             biased;
@@ -633,6 +686,13 @@ impl Inner {
     /// Sends a job back to waiting with the reason, retrying after a backoff that grows with each hold.
     fn hold(&self, id: &str, reason: String) {
         self.update(id, |j| {
+            if j.state == JobState::Running
+                && let Some(id) = &j.ledger_id
+                && let Ok(log) = self.manager.jobs()
+                && log.transition(id, crate::jobs::State::Canceled, Some("preempted")).is_err()
+            {
+                tracing::error!("The job log could not record a preempted media job.");
+            }
             j.attempts += 1;
             j.retry_at = Instant::now() + hold_backoff(j.attempts);
             j.state = JobState::Held;

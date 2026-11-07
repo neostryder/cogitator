@@ -90,6 +90,7 @@ pub struct Manager {
     warm_names: HashSet<String>,
     /// When each model last served a request, kept across restarts.
     usage: crate::usage::UsageLog,
+    jobs: std::sync::OnceLock<Arc<crate::jobs::JobLog>>,
 }
 
 /// How long a manual unload or yield keeps the warm keeper from loading a warm engine again.
@@ -240,6 +241,7 @@ impl Manager {
             warm_hold: Mutex::new(HashMap::new()),
             warm_names: warm,
             usage: crate::usage::UsageLog::open(&cfg.data_dir),
+            jobs: std::sync::OnceLock::new(),
             http: reqwest::Client::builder().no_proxy().build().expect("http client"),
             last_yield_ask: Mutex::new(None),
             preempt_drain_secs: cfg.ledger.preempt_drain_secs,
@@ -252,6 +254,15 @@ impl Manager {
 
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
+    }
+
+    pub fn jobs(&self) -> std::io::Result<Arc<crate::jobs::JobLog>> {
+        if let Some(log) = self.jobs.get() {
+            return Ok(log.clone());
+        }
+        let log = crate::jobs::JobLog::open(&self.data_dir)?;
+        let _ = self.jobs.set(log.clone());
+        Ok(log)
     }
 
     pub fn usage(&self) -> &crate::usage::UsageLog {
@@ -807,7 +818,8 @@ impl Manager {
         let manager = self.clone();
         let id = id.to_string();
         // Admission must finish even when the waiting client disconnects during a drain.
-        tokio::spawn(async move { manager.load(&id, class).await }).await.map_err(|e| LoadError::StartFailed(e.to_string()))?
+        let context = crate::jobs::current();
+        tokio::spawn(crate::jobs::CONTEXT.scope(context, async move { manager.load(&id, class).await })).await.map_err(|e| LoadError::StartFailed(e.to_string()))?
     }
 
     async fn load(self: &Arc<Self>, id: &str, class: Class) -> Result<Lease, LoadError> {
@@ -823,15 +835,25 @@ impl Manager {
         if let Some(why) = self.gate_refusal_yielding(&engine.cfg, class, false).await {
             return Err(LoadError::GateClosed(why));
         }
+        let log = self.jobs().map_err(|_| LoadError::StartFailed("The job log is unavailable.".into()))?;
+        let mut job = log.begin(crate::jobs::Kind::ModelLoad, None, Some(id), "load model").map_err(|_| LoadError::StartFailed("The job log is unavailable.".into()))?;
+        job.running().map_err(|_| LoadError::StartFailed("The job log is unavailable.".into()))?;
+        log.progress(&job.local_id, "The model is starting.");
         let victims = {
             let mut ledger = self.ledger.lock().unwrap();
             let planning_class = if class == Class::Low { Class::Normal } else { class };
             let reclaim = self.measured_shortfall(&engine.cfg);
             let victims = match ledger.plan_reclaiming(id, engine.cfg.ledger_mb(), engine.cfg.priority, planning_class, reclaim) {
                 Admission::Fits => Vec::new(),
-                Admission::Evict(_) if class == Class::Low => return Err(LoadError::Deferred),
+                Admission::Evict(_) if class == Class::Low => {
+                    let _ = job.finish(crate::jobs::State::Failed, "deferred");
+                    return Err(LoadError::Deferred);
+                }
                 Admission::Evict(v) => v,
-                Admission::NoCapacity => return Err(LoadError::NoCapacity),
+                Admission::NoCapacity => {
+                    let _ = job.finish(crate::jobs::State::Failed, "no_capacity");
+                    return Err(LoadError::NoCapacity);
+                }
             };
             for v in &victims {
                 ledger.get_mut(v).unwrap().draining = true;
@@ -839,6 +861,8 @@ impl Manager {
             victims
         };
         let deadline = Instant::now() + Duration::from_secs(self.preempt_drain_secs);
+        let load_context = job.context();
+        let load_context = &load_context;
         futures_util::future::join_all(victims.iter().map(|v| async move {
             while self.is_busy(v) && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -851,7 +875,7 @@ impl Manager {
                 ledger.remove(v);
             }
             tracing::info!(model = %v, "unloading a victim for admission");
-            self.kill(v).await;
+            crate::jobs::CONTEXT.scope(load_context.clone(), self.kill(v)).await;
         })).await;
         let run = Arc::new(tokio::sync::watch::channel(false).0);
         {
@@ -871,10 +895,18 @@ impl Manager {
         }
         match self.spawn_and_wait(&engine).await {
             Ok(()) => {
+                if job.finish(crate::jobs::State::Done, "loaded").is_err() {
+                    self.ledger.lock().unwrap().remove(id);
+                    self.kill(id).await;
+                    return Err(LoadError::StartFailed("The job log is unavailable.".into()));
+                }
                 self.usage.touch(id);
                 Ok(Lease { manager: self.clone(), id: id.to_string(), port: engine.cfg.port, class, run })
             }
             Err(e) => {
+                if job.finish(crate::jobs::State::Failed, "load_failed").is_err() {
+                    tracing::error!("The job log could not record a failed load.");
+                }
                 self.ledger.lock().unwrap().remove(id);
                 self.kill(id).await;
                 Err(e)
@@ -964,7 +996,18 @@ impl Manager {
     async fn kill(&self, id: &str) {
         let child = self.engine(id).and_then(|e| e.child.lock().unwrap().take());
         if let Some(mut c) = child {
-            let _ = c.kill().await;
+            let mut job = self.jobs().and_then(|log| log.begin(crate::jobs::Kind::ModelEvict, None, Some(id), "evict model")).ok();
+            if let Some(job) = &job {
+                let _ = job.running();
+            }
+            let result = c.kill().await;
+            if let Some(job) = &mut job {
+                if job.finish(if result.is_ok() { crate::jobs::State::Done } else { crate::jobs::State::Failed }, if result.is_ok() { "evicted" } else { "eviction_failed" }).is_err() {
+                    tracing::error!("The job log could not record an eviction.");
+                }
+            } else {
+                tracing::error!("The job log could not record an eviction.");
+            }
         }
         crate::stale::forget(&self.data_dir, id);
     }

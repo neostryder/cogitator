@@ -51,6 +51,17 @@ pub async fn install_engine(
     variant: Option<&str>,
     progress: Progress<'_>,
 ) -> Result<EngineInstall, InstallError> {
+    record_install(data_dir, id, install_engine_run(client, manifest, data_dir, id, variant, progress)).await
+}
+
+async fn install_engine_run(
+    client: &reqwest::Client,
+    manifest: &Manifest,
+    data_dir: &Path,
+    id: &str,
+    variant: Option<&str>,
+    progress: Progress<'_>,
+) -> Result<EngineInstall, InstallError> {
     let spec = manifest.engine(id)?;
     let set = spec.select(&host_platform(), variant)?;
     let variant = set[0].variant.clone();
@@ -67,7 +78,7 @@ pub async fn install_engine(
         let archive = cache.join(&a.name);
         let name = a.name.clone();
         let report = move |done: u64, total: Option<u64>| progress(&name, done, total);
-        let got = fetch::download(client, &a.url, &archive, Some(&a.sha256), &report).await?;
+        let got = download(data_dir, client, &a.url, &archive, Some(&a.sha256), &report).await?;
         match a.unpack {
             Unpack::Zip => {
                 let (src, dst, only) = (archive.clone(), dir.clone(), a.only.clone());
@@ -96,6 +107,37 @@ pub async fn install_engine(
     std::fs::write(&marker, serde_json::to_vec_pretty(&record).map_err(|e| InstallError::Other(e.to_string()))?)?;
     // The downloaded archives are kept in the cache so a reinstall needs no network; `cache clear` removes them.
     Ok(EngineInstall { dir, binary, already: false })
+}
+
+async fn record_install<T>(data_dir: &Path, model: &str, work: impl std::future::Future<Output = Result<T, InstallError>>) -> Result<T, InstallError> {
+    let log = crate::jobs::JobLog::open(data_dir)?;
+    let parent = crate::jobs::current().parent_id.and_then(|id| log.get(&id));
+    if parent.is_some_and(|job| job.kind == crate::jobs::Kind::Install) {
+        return work.await;
+    }
+    let mut job = log.begin(crate::jobs::Kind::Install, None, Some(model), "install")?;
+    job.running()?;
+    let result = crate::jobs::CONTEXT.scope(job.context(), work).await;
+    job.finish(if result.is_ok() { crate::jobs::State::Done } else { crate::jobs::State::Failed }, if result.is_ok() { "installed" } else { "install_failed" })?;
+    result
+}
+
+async fn download(client_data: &Path, client: &reqwest::Client, url: &str, dest: &Path, expected: Option<&str>, progress: &(dyn Fn(u64, Option<u64>) + Sync)) -> Result<fetch::Fetched, InstallError> {
+    let log = crate::jobs::JobLog::open(client_data)?;
+    let label = dest.file_name().unwrap_or_default().to_string_lossy();
+    let mut job = log.begin(crate::jobs::Kind::Download, None, Some(&label), "download")?;
+    job.running()?;
+    let report = |done: u64, total: Option<u64>| {
+        let line = match total {
+            Some(total) => format!("The download received {done} of {total} bytes."),
+            None => format!("The download received {done} bytes."),
+        };
+        log.progress(&job.local_id, &line);
+        progress(done, total);
+    };
+    let result = fetch::download(client, url, dest, expected, &report).await;
+    job.finish(if result.is_ok() { crate::jobs::State::Done } else { crate::jobs::State::Failed }, if result.is_ok() { "downloaded" } else { "download_failed" })?;
+    result.map_err(InstallError::from)
 }
 
 /// How the weights' hash was established.
@@ -224,13 +266,25 @@ pub async fn pull_hf(
     revision: Option<&str>,
     progress: Progress<'_>,
 ) -> Result<ModelRecord, InstallError> {
+    record_install(data_dir, file, pull_hf_run(client, data_dir, endpoint, repo, file, revision, progress)).await
+}
+
+async fn pull_hf_run(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    endpoint: &str,
+    repo: &str,
+    file: &str,
+    revision: Option<&str>,
+    progress: Progress<'_>,
+) -> Result<ModelRecord, InstallError> {
     let hf = resolve_hf(client, endpoint, repo, file, revision).await?;
     let name = file_name_of(&hf.path)?;
     let dest = data_dir.join("models").join(repo.replace('/', "__")).join(&name);
     let url = format!("{endpoint}/{}/resolve/{}/{}", hf.repo, hf.revision, hf.path);
     let label = name.clone();
     let report = move |done: u64, total: Option<u64>| progress(&label, done, total);
-    let got = fetch::download(client, &url, &dest, hf.lfs_sha256.as_deref(), &report).await?;
+    let got = download(data_dir, client, &url, &dest, hf.lfs_sha256.as_deref(), &report).await?;
     let trust = if hf.lfs_sha256.is_some() { Trust::Declared } else { Trust::FirstDownload };
     let rec = ModelRecord {
         name,
@@ -257,6 +311,17 @@ pub async fn pull_url(
     sha256: Option<&str>,
     progress: Progress<'_>,
 ) -> Result<ModelRecord, InstallError> {
+    record_install(data_dir, name.unwrap_or("model"), pull_url_run(client, data_dir, url, name, sha256, progress)).await
+}
+
+async fn pull_url_run(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    url: &str,
+    name: Option<&str>,
+    sha256: Option<&str>,
+    progress: Progress<'_>,
+) -> Result<ModelRecord, InstallError> {
     let name = match name {
         Some(n) => file_name_of(n)?,
         None => file_name_of(url.split('?').next().unwrap_or(url))?,
@@ -264,7 +329,7 @@ pub async fn pull_url(
     let dest = data_dir.join("models").join("url").join(&name);
     let label = name.clone();
     let report = move |done: u64, total: Option<u64>| progress(&label, done, total);
-    let got = fetch::download(client, url, &dest, sha256, &report).await?;
+    let got = download(data_dir, client, url, &dest, sha256, &report).await?;
     let trust = if sha256.is_some() { Trust::Declared } else { Trust::FirstDownload };
     let rec = ModelRecord { name, source: format!("url:{url}"), revision: None, sha256: got.sha256, size: got.size, trust, path: dest, catalog: None };
     let mut lock = ModelLock::load(data_dir)?;
@@ -294,6 +359,16 @@ pub async fn pull_catalog(
     entry: &CatalogModel,
     progress: Progress<'_>,
 ) -> Result<Vec<ModelRecord>, InstallError> {
+    record_install(data_dir, &entry.id, pull_catalog_run(client, data_dir, endpoint, entry, progress)).await
+}
+
+async fn pull_catalog_run(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    endpoint: &str,
+    entry: &CatalogModel,
+    progress: Progress<'_>,
+) -> Result<Vec<ModelRecord>, InstallError> {
     let mut records = Vec::new();
     for file in &entry.files {
         let name = file_name_of(&file.path)?;
@@ -301,7 +376,7 @@ pub async fn pull_catalog(
         let url = format!("{endpoint}/{}/resolve/{}/{}", entry.repo(), entry.revision, file.path);
         let label = name.clone();
         let report = move |done: u64, total: Option<u64>| progress(&label, done, total);
-        fetch::download(client, &url, &dest, Some(&file.sha256), &report).await?;
+        download(data_dir, client, &url, &dest, Some(&file.sha256), &report).await?;
         records.push(catalog_record(entry, file, dest));
     }
     let mut lock = ModelLock::load(data_dir)?;

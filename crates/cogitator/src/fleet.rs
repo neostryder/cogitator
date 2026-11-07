@@ -256,6 +256,20 @@ impl Fleet {
         body: Bytes,
         class: Class,
     ) -> Result<reqwest::Response, ForwardError> {
+        self.forward_stamped(peer, method, path, content_type, body, class, &axum::http::HeaderMap::new()).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_stamped(
+        &self,
+        peer: &Peer,
+        method: Method,
+        path: &str,
+        content_type: Option<&HeaderValue>,
+        body: Bytes,
+        class: Class,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<reqwest::Response, ForwardError> {
         let mut gone = peer.watch_down();
         // Marked down between the caller's check and now: do not start a wait nothing will end.
         if !peer.is_up() {
@@ -268,6 +282,14 @@ impl Fleet {
         let mut last = None;
         for i in order {
             let mut req = self.http.request(method.clone(), format!("{}{path}", peer.urls[i])).header(VIA_HEADER, &self.name).body(body.clone());
+            if let Some(parent) = crate::jobs::current().parent_id {
+                req = req.header("x-cogitator-job-parent", parent);
+            }
+            for (_, name) in &crate::jobs::STAMP_HEADERS {
+                if let Some(value) = headers.get(*name) {
+                    req = req.header(*name, value);
+                }
+            }
             if class != Class::Normal {
                 req = req.header(CLASS_HEADER, if class == Class::Low { "low" } else { "interactive" });
             }

@@ -396,14 +396,30 @@ impl Reader for LocalReader {
 
     fn read<'a>(&'a self, prompt: &'a str) -> ReadFuture<'a, String> {
         Box::pin(async move {
-            let (lease, served_by) = self.manager.ensure_any("summarize", Class::Low).await?;
-            let model = self.manager.upstream_model(&served_by).unwrap_or(served_by);
-            let mut body = json!({"model": model, "messages": [{"role": "user", "content": prompt}], "stream": false, "temperature": 0, "response_format": {"type": "json_object"}});
-            for (key, value) in self.manager.body_defaults(lease.id()) {
-                body.as_object_mut().unwrap().entry(key).or_insert(value);
+            let log = self.manager.jobs()?;
+            let mut context = crate::jobs::current();
+            if context.metadata.stamp.summary.as_deref().is_none_or(str::is_empty) {
+                context.metadata.stamp.summary = Some("The node is reading a model card.".into());
             }
-            let response: Value = self.manager.http().post(format!("http://127.0.0.1:{}/v1/chat/completions", lease.port)).timeout(Duration::from_secs(180)).json(&body).send().await?.error_for_status()?.json().await?;
-            Ok(response["choices"][0]["message"]["content"].as_str().ok_or_else(|| anyhow::anyhow!("The card reader's reply had no JSON in it."))?.to_string())
+            context.suppress_summary = true;
+            let mut job = log.begin_with(crate::jobs::Kind::LlmRequest, Some("/v1/chat/completions"), Some("summarize"), "read model card", context)?;
+            job.running()?;
+            let result = crate::jobs::CONTEXT.scope(job.context(), async {
+                let (lease, served_by) = self.manager.ensure_any("summarize", Class::Low).await?;
+                log.patch(&job.local_id, |job| job.model = Some(crate::jobs::metadata_line(&served_by)))?;
+                let model = self.manager.upstream_model(&served_by).unwrap_or(served_by);
+                let mut body = json!({"model": model, "messages": [{"role": "user", "content": prompt}], "stream": false, "temperature": 0, "response_format": {"type": "json_object"}});
+                for (key, value) in self.manager.body_defaults(lease.id()) {
+                    body.as_object_mut().unwrap().entry(key).or_insert(value);
+                }
+                let response: Value = self.manager.http().post(format!("http://127.0.0.1:{}/v1/chat/completions", lease.port)).timeout(Duration::from_secs(180)).json(&body).send().await?.error_for_status()?.json().await?;
+                let mut usage = crate::jobs::UsageReader::default();
+                usage.push(&serde_json::to_vec(&response)?, &log, &job.local_id);
+                usage.finish(&log, &job.local_id);
+                Ok(response["choices"][0]["message"]["content"].as_str().ok_or_else(|| anyhow::anyhow!("The card reader's reply had no JSON in it."))?.to_string())
+            }).await;
+            job.finish(if result.is_ok() { crate::jobs::State::Done } else { crate::jobs::State::Failed }, if result.is_ok() { "completed" } else { "profile_read_failed" })?;
+            result
         })
     }
 }
@@ -562,6 +578,22 @@ pub fn append_choice(store_dir: &Path, event: &ChoiceEvent) -> anyhow::Result<()
     Ok(())
 }
 
+#[derive(Serialize, Deserialize)]
+struct QueuedInput {
+    input: ProfileInput,
+    context: crate::jobs::Context,
+}
+
+fn queued_input(bytes: &[u8]) -> anyhow::Result<QueuedInput> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored { Current(Box<QueuedInput>), Legacy(Box<ProfileInput>) }
+    Ok(match serde_json::from_slice(bytes)? {
+        Stored::Current(input) => *input,
+        Stored::Legacy(input) => QueuedInput { input: *input, context: crate::jobs::Context::default() },
+    })
+}
+
 pub struct ProfileService {
     pipeline: Pipeline,
     gate: Arc<Gate>,
@@ -592,7 +624,8 @@ impl ProfileService {
 
     pub fn submit(self: &Arc<Self>, input: ProfileInput) -> anyhow::Result<()> {
         let input = collect(input)?;
-        save(&self.input_path(&input.id), &input)?;
+        let path = self.input_path(&input.id);
+        save(&path, &QueuedInput { input, context: crate::jobs::current() })?;
         self.start();
         Ok(())
     }
@@ -607,7 +640,7 @@ impl ProfileService {
             }
             Err(e) => return Err(e.into()),
         };
-        self.pipeline.cached(&serde_json::from_slice::<ProfileInput>(&bytes)?)
+        self.pipeline.cached(&queued_input(&bytes)?.input)
     }
 
     fn start(self: &Arc<Self>) {
@@ -619,10 +652,10 @@ impl ProfileService {
                 let Some(service) = service.upgrade() else { break };
                 if let Ok(entries) = std::fs::read_dir(service.pipeline.dir.join("inputs")) {
                     for entry in entries.flatten().filter(|e| e.path().extension().is_some_and(|e| e == "json")) {
-                        let input = std::fs::read(entry.path()).ok().and_then(|b| serde_json::from_slice::<ProfileInput>(&b).ok());
+                        let input = std::fs::read(entry.path()).ok().and_then(|b| queued_input(&b).ok());
                         if let Some(input) = input {
                             let idle = service.gate.check(Class::Low, 0, true).is_ok();
-                            if service.pipeline.process(&input, idle, now()).await.is_err() {
+                            if crate::jobs::CONTEXT.scope(input.context, service.pipeline.process(&input.input, idle, now())).await.is_err() {
                                 tracing::warn!("A profile reading failed; the profile remains queued.");
                             }
                         }
@@ -689,6 +722,27 @@ mod tests {
             "stated": {"identity": {"name": "Klein GGUF", "maker": "unsloth", "source_ids": {"hugging_face_repo": "unsloth/FLUX.2-klein-4B-GGUF"}}, "popularity": {"downloads": 369398, "likes": 235}},
             "computed": {"identity": {"format": "gguf", "precision": "Q4_K_M"}, "fit": {"size_on_disk_bytes": 2048, "gpu_placement": "partly"}}
         })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn queued_readings_preserve_caller_context_and_accept_legacy_inputs() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-augur-session", "session%2520one".parse().unwrap());
+        headers.insert("x-augur-origin", "hermes".parse().unwrap());
+        let context = crate::jobs::Context { metadata: crate::jobs::Metadata::from_headers(&headers, None), ..crate::jobs::Context::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.json");
+        save(&path, &QueuedInput { input: input(), context }).unwrap();
+        let restored = queued_input(&std::fs::read(&path).unwrap()).unwrap();
+        crate::jobs::CONTEXT.scope(restored.context, async {
+            let current = crate::jobs::current();
+            assert_eq!(current.metadata.stamp.session_id.as_deref(), Some("session%20one"));
+            assert_eq!(current.metadata.attribution.session, crate::jobs::Source::Stamped);
+            assert_eq!(current.metadata.stamp.origin.as_deref(), Some("hermes"));
+        }).await;
+        let legacy = queued_input(&serde_json::to_vec(&input()).unwrap()).unwrap();
+        assert_eq!(legacy.input.id, input().id);
+        assert!(legacy.context.metadata.stamp.session_id.is_none());
     }
 
     fn claim<T>(value: T, quote: &str) -> Claim<T> { Claim { value, confidence: 0.8, quote: quote.into() } }

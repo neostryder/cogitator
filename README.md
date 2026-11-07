@@ -31,6 +31,7 @@ Machines list each other as peers and call each other's gateways with a key. The
 ## Reading further
 
 - [Fleet](docs/fleet.md): the machines, peers, roles, and what happens when a link in a chain fails.
+- [Job ledger](docs/job-ledger.md): the durable metadata feed for requests, media jobs, model operations, installs, and downloads.
 - [Balancing](docs/balancing.md): how requests are spread and how callers are ranked.
 - [Eviction](docs/eviction.md): what gets unloaded, in what order, and the gate rules.
 - [Bench](docs/bench.md): comparing models of any type on the same inputs, and reading the results.
@@ -40,6 +41,6 @@ Machines list each other as peers and call each other's gateways with a key. The
 
 - The gate has not had a play-test on the main desktop.
 - The cabinet has no Keys or Logs tabs yet.
-- The request log lives in memory and is empty after a restart.
+- The Activity request log lives in memory; the job ledger survives a restart.
 - The tray has no macOS menu bar version.
 - Laya holds about 5.9 GB outside the gate.

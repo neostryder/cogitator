@@ -24,6 +24,7 @@ pub mod inventory;
 pub mod updater;
 pub mod installs;
 pub mod jobobject;
+pub mod jobs;
 pub mod manager;
 pub mod media;
 pub mod media_sizes;

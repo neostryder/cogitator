@@ -37,6 +37,7 @@ class Element {
   }
   replaceChildren(...children) { this.children = []; this.text = ''; this.append(...children); }
   remove() { if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this); }
+  contains(node) { return node === this || find(this, (child) => child === node).length > 0; }
   querySelectorAll(selector) {
     return find(this, (node) => selector.startsWith('.') ? node.className.split(' ').includes(selector.slice(1)) : node.localName === selector);
   }
@@ -62,6 +63,7 @@ const document = {
     element.localName = tag;
     return element;
   },
+  createElementNS: (ns, tag) => new Element(tag),
   createTextNode: (text) => new Element('#text', text),
   querySelector: (selector) => body.querySelector(selector),
 };
@@ -527,3 +529,77 @@ const civitaiRemote = await render('cab-model', '#/media/model/civitai%3A1234');
 assert.ok(links(civitaiRemote).some((node) => node.getAttribute('href') === 'https://civitai.com/models/1234'));
 
 console.log('Media fixture render checks passed: tasks, picks, ranks, merged figures, tabs, choices, source states, route fallbacks, and remote models.');
+
+const views = await load('ui/views.js');
+await views.evaluate();
+location.hash = '#/host/fixture-node?fixture=1';
+const beforePressureFixture = requests.length;
+await cabinet.namespace.refresh();
+assert.equal(requests.length, beforePressureFixture);
+assert.equal(cabinet.namespace.store.gate, fixtures.FIXTURE_GATE);
+const machine = document.createElement('cab-host');
+machine.setAttribute('name', 'fixture-node');
+machine.connectedCallback();
+const pressure = () => machine.querySelectorAll('section').find((section) => section.querySelector('h2')?.textContent === 'Pressure');
+assert.ok(machine.textContent.includes('Memory ledger'));
+assert.ok(machine.textContent.includes('Engines'));
+assert.ok(pressure().textContent.includes('Cogitator is shedding for 42s.'));
+assert.ok(pressure().textContent.includes('Fixture data.'));
+assert.ok(pressure().textContent.includes('Cogitator may use4.0 GB'));
+assert.ok(pressure().textContent.includes('Cogitator4.0 GB'));
+assert.ok(pressure().textContent.includes('Loaded engine estimate6.0 GB'));
+assert.ok(pressure().textContent.includes('fixture-chatloadedsheddingdraining'));
+assert.ok(pressure().textContent.indexOf('Game.exe') < pressure().textContent.indexOf('Browser.exe'));
+assert.equal(pressure().querySelectorAll('i').length, 3);
+const gateFixture = structuredClone(fixtures.FIXTURE_GATE);
+const setGate = (value) => { cabinet.namespace.store.gate = value; machine.tick(); };
+setGate({ ...gateFixture, pressure: { ...gateFixture.pressure, active: false, shedding: [], draining: [] } });
+assert.ok(pressure().textContent.includes('No pressure'));
+assert.ok(!pressure().textContent.includes('Cogitator is shedding'));
+setGate({ ...gateFixture, sample: { ...gateFixture.sample, vram_cogitator_mb: undefined } });
+assert.ok(pressure().textContent.includes('Cogitator (estimated)6.0 GB'));
+setGate({ ...gateFixture, sample: { vram_total_mb: null, vram_free_mb: null }, pressure: { active: false, loaded_mb: 6000, shedding: [], draining: [] } });
+assert.ok(pressure().textContent.includes('cannot read video memory'));
+assert.equal(pressure().querySelectorAll('i').length, 0);
+assert.ok(!pressure().textContent.includes('GB'));
+setGate({ enabled: false });
+assert.ok(pressure().textContent.includes('load gate is disabled'));
+setGate({ ...gateFixture, pressure: undefined });
+assert.ok(pressure().textContent.includes('does not report pressure'));
+const unsafe = '<img src=x onerror=alert(1)>';
+setGate({ ...gateFixture, vram_holders: [{ name: unsafe, mb: 100 }], loaded: [{ id: unsafe }], pressure: { ...gateFixture.pressure, shedding: [unsafe], draining: [unsafe] } });
+assert.ok(pressure().textContent.includes(unsafe));
+assert.equal(pressure().querySelectorAll('img').length, 0);
+setGate({ ...gateFixture, sample: { ...gateFixture.sample, vram_cogitator_mb: 20000 }, pressure: { ...gateFixture.pressure, external_mb: 20000 } });
+const widths = pressure().querySelectorAll('i').map((node) => Number(node.getAttribute('style').match(/width:([\d.]+)%/)[1]));
+assert.ok(widths.every((width) => width >= 0 && width <= 100));
+assert.ok(widths.reduce((total, width) => total + width, 0) <= 100);
+cabinet.namespace.store.offline = true;
+setGate(gateFixture);
+assert.ok(pressure().textContent.includes('Offline, last known pressure'));
+cabinet.namespace.store.offline = false;
+location.hash = '#/host/fixture-node';
+respond = (path) => {
+  if (path === '/api/v1/hosts') return json(fixtures.FIXTURE_PRESSURE_HOSTS);
+  if (path === '/api/v1/gate') return new Response(JSON.stringify(gateFixture), { headers: { 'x-cogitator-offline': '1' } });
+  return json({});
+};
+await cabinet.namespace.refresh();
+assert.ok(requests.some((request) => request.path === '/api/v1/gate'));
+assert.ok(pressure().textContent.includes('Offline, last known pressure'));
+assert.ok(!pressure().textContent.includes('Fixture data.'));
+respond = (path) => path === '/api/v1/gate' ? new Response('{}', { status: 503 }) : json(path === '/api/v1/hosts' ? fixtures.FIXTURE_PRESSURE_HOSTS : {});
+await cabinet.namespace.refresh();
+assert.equal(cabinet.namespace.store.failing, false);
+assert.equal(cabinet.namespace.store.gate, null);
+assert.ok(pressure().textContent.includes('gateway is not answering the pressure request'));
+respond = (path) => json(path === '/api/v1/gate' ? gateFixture : path === '/api/v1/hosts' ? fixtures.FIXTURE_PRESSURE_HOSTS : {});
+await cabinet.namespace.refresh();
+assert.equal(cabinet.namespace.store.gateFailing, false);
+assert.ok(!pressure().textContent.includes('Offline, last known pressure'));
+assert.ok(pressure().textContent.includes('Cogitator is shedding'));
+cabinet.namespace.store.hosts.peers = [{ name: 'peer', up: true, ledger: fixtures.FIXTURE_PRESSURE_HOSTS.self.ledger }];
+machine.setAttribute('name', 'peer');
+machine.tick(true);
+assert.equal(pressure(), undefined);
+console.log('Pressure fixture render checks passed: memory, states, escaping, offline readings, gate failures, and recovery.');

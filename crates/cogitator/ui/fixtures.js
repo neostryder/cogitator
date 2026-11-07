@@ -1,3 +1,30 @@
+export const FIXTURE_GATE = {
+  enabled: true,
+  open_for_background: false,
+  open_for_interactive: true,
+  reasons: ['Other programs are using video memory.'],
+  idle_secs_needed: 300,
+  vram_headroom_mb: 2000,
+  sample: { idle_secs: 600, games: [], vram_total_mb: 16000, vram_free_mb: 2000, vram_cogitator_mb: 4000, ram_free_mb: 32000 },
+  vram_holders: [{ name: 'Game.exe', mb: 8500 }, { name: 'Browser.exe', mb: 1500 }],
+  loaded: [
+    { id: 'fixture-chat', memory_mb: 4000, in_flight: 1, unloads_in_secs: 240 },
+    { id: 'fixture-picture', memory_mb: 2000, in_flight: 0, unloads_in_secs: 120 },
+  ],
+  pressure: { active: true, external_mb: 10000, budget_mb: 4000, loaded_mb: 6000, shedding: ['fixture-chat'], draining: ['fixture-chat'], since_secs: 42 },
+};
+
+export const FIXTURE_PRESSURE_HOSTS = {
+  self: {
+    name: 'fixture-node',
+    ledger: {
+      total_mb: 16000, budget_mb: 15000, used_mb: 6000, free_mb: 9000,
+      models: FIXTURE_GATE.loaded.map((m, i) => ({ ...m, state: m.in_flight ? 'busy' : 'ready', priority: i, idle_secs: 60, idle_ttl_secs: 300 })),
+    },
+  },
+  peers: [],
+};
+
 export const MEDIA_T = {
   taskLead: 'Choose a task to find a model for it.',
   tabsLabel: 'Media pages',

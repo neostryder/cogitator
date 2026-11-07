@@ -1,6 +1,6 @@
 // The Engine Cabinet's pages: fleet map, machine ledger, models and the page resolver, roles, and the install approval.
 
-import { h, icon, ICONS, api, store, onData, hostList, pendingInstalls, mb, bytes, dur, short, toast, refresh } from '/ui/cabinet.js';
+import { h, icon, ICONS, api, store, onData, hostList, pendingInstalls, mb, bytes, dur, short, toast, refresh, mediaFixture } from '/ui/cabinet.js';
 
 const EXTERNAL = { target: '_blank', rel: 'noopener noreferrer' };
 
@@ -108,6 +108,63 @@ function vramPanel(host) {
       v.per_process ? null : h('div', { class: 'note' }, 'Per-process numbers cannot be read on this machine, so only the device totals are shown.')));
 }
 
+function pressurePanel(host) {
+  const gate = store.gate;
+  const title = h('div', { class: 'plate-head' }, h('h2', null, 'Pressure'), h('span', { class: 'label' }, 'this machine'));
+  const panel = (...body) => h('section', { class: 'plate' }, title, body);
+  if (!gate) return panel(h('p', { class: 'muted' }, store.gateFailing || store.failing ? 'The gateway is not answering the pressure request.' : 'Reading pressure...'));
+  const notes = [
+    store.offline || store.gateOffline ? h('div', { class: 'note warn' }, 'Offline, last known pressure. Reconnect to read the current state.') : null,
+    mediaFixture() ? h('div', { class: 'note' }, 'Fixture data. These readings are examples.') : null,
+  ];
+  if (!gate.enabled) return panel(notes, h('p', { class: 'muted' }, 'The load gate is disabled on this machine. Pressure readings are unavailable.'));
+  const p = gate.pressure;
+  if (!p) return panel(notes, h('p', { class: 'muted' }, 'This gateway does not report pressure.'));
+  const status = h('div', { class: 'row', style: 'flex-wrap:wrap' },
+    h('span', { class: 'chip ' + (p.active ? 'warn' : 'ok') }, p.active ? 'Shedding' : 'No pressure'),
+    p.active ? h('span', null, 'Other programs are using video memory; Cogitator is shedding', p.since_secs != null ? ' for ' + dur(p.since_secs) + '.' : '.') : null);
+  const s = gate.sample;
+  const readable = s?.vram_total_mb > 0 && s.vram_free_mb != null && p.external_mb != null && p.budget_mb != null;
+  const memory = [];
+  if (readable) {
+    const held = s.vram_cogitator_mb ?? p.loaded_mb;
+    const parts = [
+      { name: 'Other programs (external)', mb: p.external_mb, color: 'var(--muted)' },
+      { name: s.vram_cogitator_mb == null ? 'Cogitator (estimated)' : 'Cogitator', mb: held, color: 'var(--brass)' },
+      { name: 'Headroom reserve (target)', mb: gate.vram_headroom_mb, color: 'var(--seg4)' },
+    ];
+    let remaining = s.vram_total_mb;
+    const bar = h('div', { class: 'segbar', role: 'img', 'aria-label': parts.map((part) => part.name + ': ' + mb(part.mb)).join(', ') + ', total: ' + mb(s.vram_total_mb) }, parts.map((part) => {
+      const width = Math.min(Math.max(part.mb, 0), remaining);
+      remaining -= width;
+      return width > 0 ? h('i', { style: 'width:' + width / s.vram_total_mb * 100 + '%;background:' + part.color + ';flex:none;min-width:0', title: part.name + ': ' + mb(part.mb) }) : null;
+    }));
+    memory.push(bar, h('dl', { class: 'facts', style: 'grid-template-columns:minmax(0,1fr) auto' },
+      h('dt', null, 'Video memory total'), h('dd', null, mb(s.vram_total_mb)),
+      parts.map((part) => [h('dt', null, h('span', { style: 'color:' + part.color }, part.name)), h('dd', null, mb(part.mb))]),
+      h('dt', null, 'Cogitator may use'), h('dd', null, mb(p.budget_mb)),
+      h('dt', null, 'Loaded engine estimate'), h('dd', null, mb(p.loaded_mb))),
+      h('p', { class: 'faint' }, 'The reserve is space kept free for other work. The bar shows as much of that target as currently fits. The budget is what Cogitator may use after other programs and the reserve.'));
+    const holders = [...(gate.vram_holders || [])].sort((a, b) => b.mb - a.mb);
+    memory.push(h('h3', null, 'Top video memory holders'), holders.length ? h('div', { class: 'legend' }, holders.map((holder) => h('div', { class: 'item' },
+      h('span', { style: 'min-width:0;overflow-wrap:anywhere;flex:1' }, holder.name), h('span', { class: 'v' }, mb(holder.mb))))) : h('p', { class: 'muted' }, 'The sensors did not report program names.'));
+  } else {
+    memory.push(h('p', { class: 'muted' }, 'The sensors on this machine cannot read video memory. Memory totals and the pressure budget are unavailable.'));
+  }
+  const loaded = new Map(loadedModels(host.ledger).map((m) => [m.id, m]));
+  for (const m of gate.loaded || []) loaded.set(m.id, m);
+  const shedding = new Set(p.shedding || []);
+  const draining = new Set(p.draining || []);
+  const ids = new Set([...loaded.keys(), ...shedding, ...draining]);
+  const engines = [...ids].map((id) => h('div', { class: 'item', style: 'flex-wrap:wrap' },
+    h('span', { class: 'mono', style: 'min-width:0;overflow-wrap:anywhere;flex:1 1 160px' }, id),
+    loaded.has(id) ? h('span', { class: 'chip quiet' }, 'loaded') : null,
+    shedding.has(id) ? h('span', { class: 'chip warn' }, 'shedding') : null,
+    draining.has(id) ? h('span', { class: 'chip warn', title: 'Cogitator is waiting for in-flight work to finish before unloading this engine.' }, 'draining') : null));
+  return panel(h('div', { class: 'stack', style: 'gap:14px' }, notes, status, memory,
+    h('h3', null, 'Engine pressure state'), engines.length ? h('div', { class: 'legend' }, engines) : h('p', { class: 'muted' }, 'No engines are loaded, shedding, or draining.')));
+}
+
 function upChip(host) {
   return host.up ? h('span', { class: 'chip ok' }, 'up') : h('span', { class: 'chip bad' }, 'down');
 }
@@ -132,7 +189,7 @@ class View extends HTMLElement {
   tick(force) {
     // Idle clocks tick every poll; only the machine page shows them, so only it redraws for them.
     // The activity record changes with every request, so only the page that shows it redraws for it.
-    const snapshot = () => JSON.stringify([store.hosts, store.installs, store.catalog, store.failing, this.showsActivity ? store.activity : null], (k, v) => (k === 'checked_secs_ago' || k === 'server_now_ms' || (!this.ticking && (k === 'idle_secs' || k === 'unloads_in_secs')) ? undefined : v));
+    const snapshot = () => JSON.stringify([store.hosts, store.installs, store.catalog, store.failing, this.showsPressure ? [store.gate, store.gateFailing, store.gateOffline, store.offline] : null, this.showsActivity ? store.activity : null], (k, v) => (k === 'checked_secs_ago' || k === 'server_now_ms' || (!this.ticking && (k === 'idle_secs' || k === 'unloads_in_secs')) ? undefined : v));
     if (!force) {
       // Never redraw under a click in progress, or under a field or control the owner is using.
       const a = document.activeElement;
@@ -178,7 +235,7 @@ customElements.define('cab-fleet', CabFleet);
 
 // ---- one machine ----
 class CabHost extends View {
-  build() { this.pick = null; this.ticking = true; }
+  build() { this.pick = null; this.ticking = true; this.showsPressure = true; }
   get hostName() { return this.getAttribute('name'); }
   live() {
     const host = hostList().find((x) => x.name === this.hostName);
@@ -189,6 +246,7 @@ class CabHost extends View {
       h('div', { class: 'row' }, h('h1', null, host.name), upChip(host)))];
     if (!host.up) parts.push(h('div', { class: 'note bad' }, host.error || 'No answer.'));
     if (!host.self && host.url) parts.push(h('p', { class: 'muted' }, 'Its own cabinet: ', h('a', { href: host.url.replace(/\/$/, '') + '/', ...EXTERNAL }, host.url.replace(/\/$/, ''))));
+    if (host.self) parts.push(pressurePanel(host));
     if (l) {
       const next = nextToUnload(l);
       parts.push(h('section', { class: 'plate' },

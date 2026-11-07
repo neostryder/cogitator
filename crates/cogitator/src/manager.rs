@@ -1188,6 +1188,7 @@ pub fn spawn_warm_keeper(manager: Arc<Manager>) {
     tokio::spawn(async move {
         let mut wait: HashMap<String, u64> = HashMap::new();
         let mut next_try: HashMap<String, Instant> = HashMap::new();
+        let mut waiting: HashSet<String> = HashSet::new();
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
             tick.tick().await;
@@ -1195,6 +1196,7 @@ pub fn spawn_warm_keeper(manager: Arc<Manager>) {
                 manager.reap_if_exited(&id).await;
                 if manager.is_loaded(&id) {
                     wait.remove(&id);
+                    waiting.remove(&id);
                     continue;
                 }
                 if manager.warm_held(&id) || next_try.get(&id).is_some_and(|t| Instant::now() < *t) {
@@ -1205,9 +1207,15 @@ pub fn spawn_warm_keeper(manager: Arc<Manager>) {
                         drop(lease);
                         tracing::info!(model = %id, "warm engine is back");
                         wait.remove(&id);
+                        waiting.remove(&id);
                     }
                     // Not enough free memory, or the gate is closed: not a fault, try again on the next tick.
-                    Err(LoadError::NoCapacity | LoadError::Deferred | LoadError::GateClosed(_) | LoadError::Preempted(_)) => {}
+                    Err(LoadError::NoCapacity) => {
+                        if waiting.insert(id.clone()) {
+                            tracing::info!(model = %id, "warm engine waits for memory; the keeper never evicts another engine to make room");
+                        }
+                    }
+                    Err(LoadError::Deferred | LoadError::GateClosed(_) | LoadError::Preempted(_)) => {}
                     Err(e) => {
                         let secs = wait.entry(id.clone()).or_insert(5);
                         tracing::warn!(model = %id, error = %e, retry_in_secs = *secs, "warm engine did not start");
@@ -1281,6 +1289,9 @@ pub fn spawn_gate_watch(manager: Arc<Manager>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         let mut present = false;
+        let mut told: HashSet<String> = HashSet::new();
+        let mut pressure_was_active = false;
+        let mut last_pressure_toast: Option<Instant> = None;
         loop {
             tick.tick().await;
             // A pause, a game, or free memory under the headroom still unloads idle gated engines at once; pressure
@@ -1293,6 +1304,16 @@ pub fn spawn_gate_watch(manager: Arc<Manager>) {
             }
             if gate.config().pressure_shed {
                 manager.shed_pressure().await;
+                if gate.config().notify {
+                    if let Some(status) = manager.pressure_status() {
+                        if let Some((title, body)) = pressure_notice(&status, &mut told, &mut pressure_was_active) {
+                            if last_pressure_toast.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                                crate::notify::toast(title, &body);
+                                last_pressure_toast = Some(Instant::now());
+                            }
+                        }
+                    }
+                }
             }
             let now_present = gate.sample().idle_secs < gate.config().idle_secs;
             if now_present && !present && gate.config().notify {
@@ -1304,6 +1325,28 @@ pub fn spawn_gate_watch(manager: Arc<Manager>) {
             present = now_present;
         }
     });
+}
+
+/// The notice for a change in memory pressure: engines newly shed, or the pressure ending. `told` holds the engines
+/// already announced during this spell of pressure and `was_active` the last state seen; both are updated here.
+fn pressure_notice(status: &crate::gate::PressureStatus, told: &mut HashSet<String>, was_active: &mut bool) -> Option<(&'static str, String)> {
+    let fresh: Vec<&String> = status.shedding.iter().filter(|id| !told.contains(*id)).collect();
+    let notice = if !fresh.is_empty() {
+        let names = fresh.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ");
+        let held = status.external_mb.map(|mb| format!(" Other programs hold {:.1} GB.", mb as f64 / 1024.0)).unwrap_or_default();
+        told.extend(fresh.into_iter().cloned());
+        Some(("Cogitator is freeing video memory", format!("{names} is being unloaded so your other programs keep their memory.{held} Requests go to another machine when a backup is set up.")))
+    } else if *was_active && !status.active && status.shedding.is_empty() {
+        told.clear();
+        Some(("Cogitator has its video memory back", "The pressure is over. Engines load again on demand.".to_string()))
+    } else {
+        None
+    };
+    if !status.active && status.shedding.is_empty() {
+        told.clear();
+    }
+    *was_active = status.active;
+    notice
 }
 
 /// What is still loaded and when it lets go, for the notice shown on return.
@@ -1324,5 +1367,36 @@ fn duration_words(secs: u64) -> String {
         (0, s) => format!("{s} s"),
         (m, 0) => format!("{m} min"),
         (m, s) => format!("{m} min {s} s"),
+    }
+}
+
+#[cfg(test)]
+mod pressure_notice_tests {
+    use super::*;
+    use crate::gate::PressureStatus;
+
+    fn status(active: bool, shedding: &[&str]) -> PressureStatus {
+        PressureStatus { active, external_mb: Some(6144), budget_mb: Some(8000), loaded_mb: 9000, shedding: shedding.iter().map(|s| s.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn announces_each_shed_engine_once_and_the_end_of_the_pressure() {
+        let (mut told, mut was_active) = (HashSet::new(), false);
+        let (title, body) = pressure_notice(&status(true, &["gemma-4-12b"]), &mut told, &mut was_active).expect("a notice for the first shed engine");
+        assert_eq!(title, "Cogitator is freeing video memory");
+        assert!(body.contains("gemma-4-12b") && body.contains("6.0 GB"), "{body}");
+        assert!(pressure_notice(&status(true, &["gemma-4-12b"]), &mut told, &mut was_active).is_none(), "the same engine is not announced twice");
+        let (_, body) = pressure_notice(&status(true, &["gemma-4-12b", "humanizer"]), &mut told, &mut was_active).expect("a second engine is new");
+        assert!(body.contains("humanizer") && !body.contains("gemma-4-12b"), "{body}");
+        let (title, _) = pressure_notice(&status(false, &[]), &mut told, &mut was_active).expect("a notice when the pressure ends");
+        assert_eq!(title, "Cogitator has its video memory back");
+        assert!(pressure_notice(&status(false, &[]), &mut told, &mut was_active).is_none());
+        assert!(told.is_empty());
+    }
+
+    #[test]
+    fn stays_quiet_when_nothing_was_ever_shed() {
+        let (mut told, mut was_active) = (HashSet::new(), false);
+        assert!(pressure_notice(&status(false, &[]), &mut told, &mut was_active).is_none());
     }
 }

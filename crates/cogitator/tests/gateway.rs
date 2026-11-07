@@ -2663,3 +2663,67 @@ async fn forwarded_jobs_keep_encoded_stamps_and_link_the_originating_request() {
     far.manager.shutdown().await;
     near.manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn backups_suggest_reads_peer_catalogs_skips_failed_peers_and_writes_valid_config() {
+    use cogitator_core::config::PeerConfig;
+
+    let remote = start_node("suggest-remote", "remote", vec![engine("model", 100, 1, 600)], Vec::new(), Default::default(), Vec::new()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let key_file = dir.path().join("peer.key");
+    std::fs::write(&key_file, &remote.manage).unwrap();
+    let infer_file = dir.path().join("infer.key");
+    std::fs::write(&infer_file, &remote.infer).unwrap();
+    let peers = vec![
+        PeerConfig { name: "remote".into(), url: "http://127.0.0.1:9".into(), urls: vec![remote.base.clone()], key: None, key_file: Some(key_file) },
+        PeerConfig { name: "infer-only".into(), url: remote.base.clone(), urls: Vec::new(), key: None, key_file: Some(infer_file) },
+        PeerConfig { name: "offline".into(), url: "http://127.0.0.1:9".into(), urls: Vec::new(), key: None, key_file: None },
+        PeerConfig { name: "missing-key".into(), url: remote.base.clone(), urls: Vec::new(), key: None, key_file: Some(dir.path().join("missing.key")) },
+    ];
+    let cfg = Config {
+        listen: "127.0.0.1:0".into(), name: Some("local".into()), peers, data_dir: dir.path().to_path_buf(),
+        ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000, preempt_drain_secs: 1, cap_percent: None, warm: Vec::new() },
+        engines: vec![engine("model", 100, 1, 600), engine("different", 110, 1, 600)], roles: Vec::new(),
+        register: Default::default(), register_port_base: free_port(), gate: None, media: None, sd: None, access: None,
+    };
+    cfg.validate().unwrap();
+    let original = toml::to_string(&cfg).unwrap().replace('\n', "\r\n");
+    std::fs::write(&path, &original).unwrap();
+    let command = || {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cogitator"));
+        command.arg("--config").arg(&path).args(["backups", "suggest"]);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        command
+    };
+    let output = command().output().await.unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.contains("backups = [\"model@remote\"]"), "{stdout}");
+    assert!(stdout.contains("same model"));
+    assert!(stdout.contains("different model, same kind text, shared use chat"));
+    assert!(stdout.contains("catalog has no ledger budget; capacity is not filtered"));
+    assert!(stdout.contains("summary: 2 engine(s) with suggestions"));
+    for name in ["infer-only", "offline", "missing-key"] {
+        assert_eq!(stderr.lines().filter(|line| line.contains(&format!("peer {name:?}:"))).count(), 1);
+    }
+    assert_eq!(stderr.lines().filter(|line| line.starts_with("warning:")).count(), 3);
+    for secret in [&remote.manage, &remote.infer] {
+        assert!(!stdout.contains(secret));
+        assert!(!stderr.contains(secret));
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+    assert!(!dir.path().join("config.toml.pre-suggest").exists());
+    let output = command().arg("--write").output().await.unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let loaded = Config::load(&path).unwrap();
+    assert!(loaded.engines.iter().all(|e| e.backups == ["model@remote"]));
+    assert_eq!(std::fs::read(dir.path().join("config.toml.pre-suggest")).unwrap(), original.as_bytes());
+    let next = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(next.replace("backups = [\"model@remote\"]\r\n", ""), original.replace("backups = []", ""));
+    let output = command().args(["--max", "3"]).output().await.unwrap();
+    assert!(!output.status.success());
+    remote.finish().await;
+}

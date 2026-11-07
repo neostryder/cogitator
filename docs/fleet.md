@@ -43,6 +43,22 @@ spread = false
 
 The first member that can serve the request wins. A local member loads through the ledger, evicting if it has to, and a `model@peer` member is forwarded to the peer, which answers using its own name for the model. With `degrade = "ok"` a later member may answer, and the response carries `x-cogitator-degraded: true`. With `degrade = "refuse"` only the first model may answer, on any host that has it, and the request fails otherwise.
 
+## Backups for a single model
+
+```toml
+[[engines]]
+id = "gemma-4-12b"
+backups = ["gemma-4-12b@bilbo", "gemma-4-e4b-it-qat@bazzite"]
+```
+
+The engine key `backups` (default empty) lists `model@peer` members that serve a request naming this engine directly when the engine cannot. Each entry uses the peer's own name for the model, which can be a different, smaller model. The request tries the engine on this node, then each backup in order, and the first member that can serve wins. Fall-through happens on the same events as in a role chain: a closed gate, a full ledger, a draining or shed engine, a crash or 5xx while a later member remains, a stepped-aside elastic engine, or a down peer.
+
+The response carries the usual `x-cogitator-host`, `x-cogitator-model`, and `x-cogitator-chain-position` (for example `2/2`). A backup whose model name differs from the one requested adds `x-cogitator-degraded: true`. A backup running the same model name on another peer is not marked degraded.
+
+Backups apply only to direct requests. When the engine is a member of a role, the role's chain stays as written and the engine's backups are not added to it. A request for `model@peer` stays on that peer. A request that another Cogitator already forwarded is served from local models only, so two nodes that list each other as backups cannot loop.
+
+Config load, and so `cogitator check`, rejects an entry unless it is `model@peer` with exactly one peer, the peer is defined in `[[peers]]`, and the peer is not this node. A list longer than two entries loads, and `cogitator check` prints a warning for it. One config cannot show a cycle across nodes, so the forwarded-request rule is what stops one. `GET /api/v1/catalog` lists each engine's `backups`.
+
 ## When a link fails
 
 The chain moves on when a member cannot load (no capacity, a failed start, a closed gate, or a deferral of low-class work), when an interactive load preempts it, when its peer is down or answers 401, 403, 404, 502, 503, or 504, when an elastic engine has stepped aside, and when a local engine crashes or answers with a 5xx while a later member remains. If the last member answers 5xx, that answer goes to the client unchanged. If the chain runs out, the client gets `503 chain_exhausted`, and the message lists every member tried and why it was passed over.

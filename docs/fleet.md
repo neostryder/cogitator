@@ -107,4 +107,4 @@ The cabinet's Activity page and `/api/v1/activity` cover the last 5000 requests.
 
 ## Job events
 
-Each node serves its own [job ledger](job-ledger.md) at `GET /api/v1/jobs?since=<cursor>` with manage scope. The feed covers local requests, media jobs, model loads and evictions, installs, and downloads. Its node identity and event sequence survive a restart. Collectors poll every node directly, keep a separate cursor per node, and treat HTTP 410 as an expired cursor. A node never republishes its peers' events.
+Each node serves its own [job ledger](job-ledger.md) at `GET /api/v1/jobs?since=<cursor>`, which requires manage scope. The feed covers local requests, media jobs, model loads and evictions, installs, and downloads, and its node identity and event sequence survive a restart. A node never republishes its peers' events. Collectors poll every node directly, keep a separate cursor for each one, and treat HTTP 410 as an expired cursor.

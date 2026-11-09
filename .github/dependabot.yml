@@ -1,9 +1,43 @@
 version: 2
 updates:
-  - package-ecosystem: cargo
-    directory: /
-    schedule:
-      interval: weekly
-    groups:
-      minor-and-patch:
-        update-types: [minor, patch]
+- package-ecosystem: cargo
+  directory: /
+  schedule:
+    interval: daily
+  cooldown:
+    default-days: 3
+  open-pull-requests-limit: 20
+  versioning-strategy: increase
+  groups:
+    minor-and-patch:
+      update-types:
+      - minor
+      - patch
+- package-ecosystem: pip
+  directories:
+  - /engines/audio8
+  - /engines/paradee
+  - /engines/unlimited-ocr-2
+  schedule:
+    interval: daily
+  cooldown:
+    default-days: 3
+  open-pull-requests-limit: 20
+  versioning-strategy: increase
+  groups:
+    minor-and-patch:
+      update-types:
+      - minor
+      - patch
+- package-ecosystem: github-actions
+  directory: /
+  schedule:
+    interval: daily
+  cooldown:
+    default-days: 3
+  open-pull-requests-limit: 20
+  groups:
+    minor-and-patch:
+      update-types:
+      - minor
+      - patch

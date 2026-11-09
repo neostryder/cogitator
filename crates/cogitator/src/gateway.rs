@@ -1367,37 +1367,75 @@ async fn app_proxy(State(state): State<AppState>, Extension(class): Extension<Cl
 }
 
 async fn app_proxy_run(state: &AppState, class: Class, id: String, rest: String, req: Request, note: &mut Note) -> Response {
-    if !state.manager.engine_config(&id).is_some_and(|c| c.passthrough) {
+    let Some(cfg) = state.manager.engine_config(&id).filter(|c| c.passthrough) else {
         return error(StatusCode::NOT_FOUND, "model_not_found", "no such service");
-    }
+    };
     let (parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, MAX_BODY).await {
         Ok(b) => b,
         Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", "request body too large"),
     };
-    let was_loaded = state.manager.is_loaded(&id);
-    let lease = match state.manager.ensure_loaded(&id, class).await {
-        Ok(l) => l,
-        Err(e) => return load_error(e, &id),
-    };
-    note.woke = !was_loaded;
+    let headers = fleet::app_headers(&parts.headers);
+    let raw_rest = parts.uri.path().strip_prefix("/v1/cogitator/app/").and_then(|path| path.split_once('/')).map_or(rest.as_str(), |(_, rest)| rest);
     let query = parts.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
     let path = format!("/{rest}{query}");
-    match send_local(state, &parts, &bytes, &path, &lease).await {
-        Ok(resp) => {
-            let served = Served { host: state.fleet.name().to_string(), model: id, position: 1, of: 1, degraded: false };
-            relay(resp, Some(lease), served)
-        }
-        Err(e) => {
-            tracing::error!(model = %id, error = %e, "service request failed");
-            if lease.is_preempted() {
-                return preempted(lease.retry_after());
+    let of = cfg.backups.len() + 1;
+    let was_loaded = state.manager.is_loaded(&id);
+    let failure = match state.manager.ensure_loaded(&id, class).await {
+        Ok(lease) => {
+            note.woke = !was_loaded;
+            let response = if cfg.backups.is_empty() && !parts.headers.contains_key(fleet::VIA_HEADER) {
+                send_local(state, &parts, &bytes, &path, &lease).await
+            } else {
+                let upstream = state.manager.http().request(parts.method.clone(), format!("http://127.0.0.1:{}/{raw_rest}{query}", lease.port))
+                    .headers(headers.clone()).body(bytes.clone());
+                tokio::select! {
+                    biased;
+                    _ = lease.preempted() => Err(LoadError::Preempted(lease.retry_after())),
+                    response = upstream.send() => response.map_err(|e| LoadError::StartFailed(e.to_string())),
+                }
+            };
+            match response {
+                Ok(resp) => {
+                    let served = Served { host: state.fleet.name().to_string(), model: id, position: 1, of, degraded: false };
+                    return relay(resp, Some(lease), served);
+                }
+                Err(e) => {
+                    tracing::error!(model = %id, error = %e, "service request failed");
+                    if lease.is_preempted() {
+                        preempted(lease.retry_after())
+                    } else {
+                        drop(lease);
+                        state.manager.report_dead(&id).await;
+                        error(StatusCode::BAD_GATEWAY, "engine_error", "service did not answer")
+                    }
+                }
             }
-            drop(lease);
-            state.manager.report_dead(&id).await;
-            error(StatusCode::BAD_GATEWAY, "engine_error", "service did not answer")
+        }
+        Err(e) => load_error(e, &id),
+    };
+    if parts.headers.contains_key(fleet::VIA_HEADER) {
+        return failure;
+    }
+    for (i, member) in cfg.backups.iter().enumerate() {
+        let (name, Some(peer_name)) = split_member(member) else { continue };
+        let Some(peer) = state.fleet.peer(peer_name).filter(|peer| peer.is_up()) else { continue };
+        let path = format!("/v1/cogitator/app/{name}/{raw_rest}{query}");
+        let hold = state.manager.hold(member);
+        let gone = peer.watch_down();
+        match state.fleet.forward_stamped(peer, parts.method.clone(), &path, headers.get(header::CONTENT_TYPE), bytes.clone(), class, &headers).await {
+            Ok(resp) if !resp.status().is_server_error() => {
+                let served = Served { host: peer_name.to_string(), model: name.to_string(), position: i + 2, of, degraded: true };
+                return relay_until(resp, hold, served, Some(gone));
+            }
+            Ok(resp) => note.tried.push(format!("{peer_name}/{name}: answered {}", resp.status().as_u16())),
+            Err(e) => {
+                note.tried.push(format!("{peer_name}/{name}: {e}"));
+                state.fleet.mark_down(peer, "service request could not reach the peer");
+            }
         }
     }
+    failure
 }
 
 async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>, Extension(Caller(caller)): Extension<Caller>, req: Request) -> Response {

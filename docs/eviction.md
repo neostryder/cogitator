@@ -8,6 +8,12 @@ Among the idle ones, engines that are not warm go first. Inside each group the l
 
 Who may evict depends on the caller class. A low-class caller never evicts, so when its model does not fit, the request is deferred and the chain tries the next member. A normal caller can unload idle engines but never a busy one. An interactive caller can unload idle engines and then displace busy automated ones.
 
+## Essential services
+
+Residents are the node's essential services. A node with essential services should mark each one with `resident = true`. The ledger reserves each resident's memory while it is starting, down, or restarting, so other engines cannot take that memory at any caller class. A resident's admission excludes its own reservation, and a loaded resident takes its place on the ledger without being counted twice.
+
+At startup and after registration changes the engine set, Cogitator logs an error naming the residents and their memory costs when they and the floor exceed total memory or the configured budget. It warns which warm engines cannot fit beside the residents and must wait. The ledger API includes `residents_mb`, `reserved_mb`, and `warm_unfit`; an unloaded warm engine's status also includes `waiting_reason` while the keeper waits. The keeper logs a changed wait reason once, including a needed eviction, a closed gate, or preemption, and clears the reason when the engine loads.
+
 ## Preemption
 
 An interactive load that needs memory held by automated work gives that work `preempt_drain_secs` to finish. The default is 20 seconds, and 0 cuts at once. A request that is still running afterward is answered with `503 preempted` and an `x-cogitator-retry: elsewhere` header, so the client or the rest of the chain can retry on another machine. The evicted model reloads when someone asks for it again, or when the warm keeper brings it back.

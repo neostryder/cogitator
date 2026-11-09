@@ -29,6 +29,8 @@ key_file = "D:/Cogitator/peer-bazzite.key"
 
 A peer that answers 401 or 403 is marked down, and so is one that cannot be reached. It stays out of the way until it answers again, and a peer whose gate is closed leaves the roster for as long as the gate holds. A request that another Cogitator already forwarded is served from local models only, so two machines never pass one request back and forth.
 
+Services marked `passthrough = true` with `backups` fail over to peers in order when the local engine cannot load or its connection fails. Client errors are returned directly, peers marked down are skipped, and a forwarded request cannot forward again. Callers should use the gateway's `/v1/cogitator/app/<id>/<rest>` URL on any node instead of an engine's own port.
+
 ## Roles and chains
 
 A role is a name and a chain in the config:

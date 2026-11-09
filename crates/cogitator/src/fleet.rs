@@ -21,6 +21,21 @@ pub const VIA_HEADER: &str = "x-cogitator-via";
 /// The peer honors interactive work only when its configured key already permits that class; any key may lower its class.
 pub const CLASS_HEADER: &str = "x-cogitator-class";
 
+pub(crate) fn app_headers(headers: &axum::http::HeaderMap) -> axum::http::HeaderMap {
+    let mut forwarded = headers.clone();
+    for value in headers.get_all(header::CONNECTION) {
+        if let Ok(value) = value.to_str() {
+            for name in value.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+                forwarded.remove(name);
+            }
+        }
+    }
+    for name in ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "authorization", "host", "content-length"] {
+        forwarded.remove(name);
+    }
+    forwarded
+}
+
 const POLL_EVERY: Duration = Duration::from_secs(5);
 const POLL_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -327,7 +342,18 @@ impl Fleet {
         let order: Vec<usize> = std::iter::once(first).chain((0..peer.urls.len()).filter(|i| *i != first)).collect();
         let mut last = None;
         for i in order {
-            let mut req = self.http.request(method.clone(), format!("{}{path}", peer.urls[i])).header(VIA_HEADER, &self.name).body(body.clone());
+            let mut req = self.http.request(method.clone(), format!("{}{path}", peer.urls[i])).body(body.clone());
+            if path.starts_with("/v1/cogitator/app/") {
+                let mut forwarded = app_headers(headers);
+                for name in [VIA_HEADER, CLASS_HEADER, "x-cogitator-job-parent", "content-type"] {
+                    forwarded.remove(name);
+                }
+                for (_, name) in &crate::jobs::STAMP_HEADERS {
+                    forwarded.remove(*name);
+                }
+                req = req.headers(forwarded);
+            }
+            req = req.header(VIA_HEADER, &self.name);
             if let Some(parent) = crate::jobs::current().parent_id {
                 req = req.header("x-cogitator-job-parent", parent);
             }

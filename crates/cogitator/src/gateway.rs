@@ -1541,9 +1541,7 @@ fn relay<H: Send + 'static>(resp: reqwest::Response, held: H, served: Served) ->
     relay_until(resp, held, served, None)
 }
 
-/// Like `relay`, and the stream ends cleanly when `gone` fires (the peer it comes from was marked down), so a client is not
-/// left hanging on a machine that has vanished mid-answer.
-fn relay_until<H: Send + 'static>(resp: reqwest::Response, held: H, served: Served, gone: Option<tokio::sync::watch::Receiver<u64>>) -> Response {
+fn relay_head(resp: &reqwest::Response, served: Served) -> axum::http::response::Builder {
     let mut out = Response::builder().status(resp.status());
     if let Ok(v) = HeaderValue::from_str(&served.model) {
         out = out.header("x-cogitator-model", v);
@@ -1563,6 +1561,13 @@ fn relay_until<H: Send + 'static>(resp: reqwest::Response, held: H, served: Serv
             out = out.header(name, value);
         }
     }
+    out
+}
+
+/// Like `relay`, and the stream ends cleanly when `gone` fires (the peer it comes from was marked down), so a client is not
+/// left hanging on a machine that has vanished mid-answer.
+fn relay_until<H: Send + 'static>(resp: reqwest::Response, held: H, served: Served, gone: Option<tokio::sync::watch::Receiver<u64>>) -> Response {
+    let out = relay_head(&resp, served);
     let failure = StreamFailure::default();
     let gone_failure = failure.clone();
     let ended = async move {

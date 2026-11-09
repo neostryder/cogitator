@@ -627,6 +627,13 @@ pub struct RoleConfig {
     /// Embedding requests use recent latency and split arrays of at least eight strings across matching fingerprints.
     #[serde(default)]
     pub spread: bool,
+    /// A chunk must finish within this limit so another member can retry stalled work.
+    #[serde(default = "default_spread_timeout")]
+    pub spread_timeout_secs: u64,
+}
+
+fn default_spread_timeout() -> u64 {
+    120
 }
 
 /// Splits a chain member into its model and the peer it lives on, if any.
@@ -943,6 +950,9 @@ impl Config {
         let catalog = crate::catalog::Catalog::bundled();
         let mut names = std::collections::HashSet::new();
         for r in &self.roles {
+            if !(1..=3600).contains(&r.spread_timeout_secs) {
+                return Err(ConfigError::Invalid(format!("role {} spread_timeout_secs must be between 1 and 3600", r.name)));
+            }
             if r.name.trim().is_empty() || r.chain.is_empty() {
                 return Err(ConfigError::Invalid("a role needs a name and at least one model".into()));
             }
@@ -1029,6 +1039,22 @@ memory_mb = 100
             let error = cfg.validate().unwrap_err().to_string();
             assert!(error.contains(message), "{member}: {error}");
         }
+    }
+
+    #[test]
+    fn spread_timeout_defaults_to_120_and_validates_its_bounds() {
+        let mut cfg: Config = toml::from_str(&format!("data_dir = \"d\"\n{BILBO}\n[[roles]]\nname = \"embed\"\nchain = [\"vectors@bilbo\"]\nspread = true\n")).unwrap();
+        assert_eq!(cfg.roles[0].spread_timeout_secs, 120);
+        for seconds in [1, 120, 3600] {
+            cfg.roles[0].spread_timeout_secs = seconds;
+            cfg.validate().unwrap();
+        }
+        for seconds in [0, 3601, u64::MAX] {
+            cfg.roles[0].spread_timeout_secs = seconds;
+            assert!(cfg.validate().unwrap_err().to_string().contains("spread_timeout_secs must be between 1 and 3600"));
+        }
+        let role: RoleConfig = toml::from_str("name = 'embed'\nchain = ['vectors@bilbo']\nspread_timeout_secs = 7").unwrap();
+        assert_eq!(role.spread_timeout_secs, 7);
     }
 
     #[test]

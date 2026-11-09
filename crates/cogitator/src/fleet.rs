@@ -32,6 +32,7 @@ struct PeerState {
     models: Vec<Value>,
     ledger: Option<Value>,
     checked: Option<Instant>,
+    capabilities: Option<Value>,
 }
 
 pub struct Peer {
@@ -54,6 +55,10 @@ impl Peer {
 
     pub fn is_up(&self) -> bool {
         !self.state.lock().unwrap().down
+    }
+
+    pub(crate) fn capabilities(&self) -> Option<Value> {
+        self.state.lock().unwrap().capabilities.clone()
     }
 
     /// Fires each time the peer is marked down. A request in flight to a machine that vanished (power cut, cable pulled) gets
@@ -240,7 +245,15 @@ impl Fleet {
             },
             Err(_) => None,
         };
+        let capabilities = match &result {
+            Ok(_) => match self.get(peer, &base, "/v1/cogitator/capabilities").send().await {
+                Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+                _ => None,
+            },
+            Err(_) => None,
+        };
         let mut s = peer.state.lock().unwrap();
+        s.capabilities = capabilities;
         let was_down = s.down;
         s.checked = Some(Instant::now());
         match result {
@@ -310,9 +323,7 @@ impl Fleet {
                     req = req.header(*name, value);
                 }
             }
-            if class != Class::Normal {
-                req = req.header(CLASS_HEADER, if class == Class::Low { "low" } else { "interactive" });
-            }
+            req = req.header(CLASS_HEADER, match class { Class::Low => "low", Class::Normal => "normal", Class::Interactive => "interactive" });
             if let Some(k) = &peer.key {
                 req = req.bearer_auth(k);
             }

@@ -43,6 +43,27 @@ spread = false
 
 The first member that can serve the request wins. A local member loads through the ledger, evicting if it has to, and a `model@peer` member is forwarded to the peer, which answers using its own name for the model. With `degrade = "ok"` a later member may answer, and the response carries `x-cogitator-degraded: true`. With `degrade = "refuse"` only the first model may answer, on any host that has it, and the request fails otherwise.
 
+### Embedding spread
+
+An embedding role can distribute requests across nodes:
+
+```toml
+[[roles]]
+name = "embed-gemma2"
+chain = ["embeddinggemma-2", "embeddinggemma-2@bilbo", "embeddinggemma-2@bazzite"]
+spread = true
+```
+
+For `POST /v1/embeddings`, `spread = true` selects the healthy member with the lowest recent full-response latency. The gateway keeps an exponentially weighted moving average per engine and node, with weight 0.3 for each new measurement. An unmeasured member starts at half the lowest measured latency, so it gets a turn soon; ties keep chain order. A failed member stays out for 30 seconds, and a single request tries the next healthy member. Other endpoints retain the existing behavior of choosing the member with the fewest requests in flight. Roles default to `spread = false`.
+
+The gateway reads local capabilities and each peer's capabilities from the five-second fleet poll. The first member in chain order with a known weights hash establishes the role's fingerprint for this gateway process. Members must report the same weights hash, revision, source, dimension, and query and document prefixes; their model aliases can differ. A member with a different fingerprint is excluded from both single and bulk spread, with one warning per role and member. A member without a weights hash is also excluded. A peer role is eligible only when all its local chain members report the same fingerprint. A role with no eligible healthy members returns `503 embedding_unavailable`.
+
+An input array of eight or more strings splits into contiguous chunks when at least two matching members are healthy. Each selected member gets at least one input. The remaining inputs are divided in proportion to inverse seconds per input, measured with the same moving average, with fractional remainders assigned in chain order on ties. Chunks run concurrently, keep the caller's key class, and enter each node's normal admission and gate checks. Forwarding sends the caller's class explicitly, so an interactive peer key cannot raise normal work to interactive. A peer key can only lower the caller's class. A failed chunk retries once on another healthy matching member. A request that another node forwarded uses local members only.
+
+The answer keeps the normal embedding JSON shape: `object`, `model`, `data`, and `usage`. The `model` field remains the requested role name. The gateway puts every vector back in input order, rewrites `data[].index` from zero, and sums each numeric usage counter across successful chunks. It rejects missing or duplicate rows. If a chunk and its retry fail, the entire request returns `503 embedding_chunk_failed`; the gateway returns no partial vectors.
+
+The existing `x-cogitator-host` header lists the nodes that supplied successful chunks, separated by commas, for example `eru,bilbo`. The `x-cogitator-model` and `x-cogitator-chain-position` headers likewise list distinct engine names and positions, for example `embeddinggemma-2` and `1/3,2/3`. Matching fingerprints represent the same vector space, so selecting a later member does not mark an embedding spread answer degraded.
+
 ## Backups for a single model
 
 ```toml

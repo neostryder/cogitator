@@ -19,5 +19,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - run: cargo build --workspace --locked
-      # These two assume a GPU on the machine, which a hosted runner lacks.
-      - run: cargo test --workspace --locked --no-fail-fast -- --skip search_hides_what_this_fleet_cannot_run_and_pages_on --skip the_model_page_ranks_quants_from_the_real_header
+      # These three assume this machine's GPU and folders, which a hosted runner lacks.
+      - run: cargo test --workspace --locked --no-fail-fast -- --skip search_hides_what_this_fleet_cannot_run_and_pages_on --skip the_model_page_ranks_quants_from_the_real_header --skip model_folders_come_from_the_config_and_the_model_paths_file

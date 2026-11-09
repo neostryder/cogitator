@@ -74,6 +74,7 @@ pub struct Manager {
     /// Roles whose requests go to the least busy member rather than the first.
     spread: HashSet<String>,
     spread_timeouts: HashMap<String, u64>,
+    trust_unhashed: HashSet<String>,
     /// Why an elastic engine has stepped aside right now (its own status answer), by engine id.
     yielded: Mutex<HashMap<String, Vec<String>>>,
     /// Requests this host has in flight per chain member (`model` or `model@peer`), for spreading.
@@ -238,6 +239,7 @@ impl Manager {
             roles: cfg.roles.iter().map(|r| (r.name.clone(), r.chain.clone())).collect(),
             spread: cfg.roles.iter().filter(|r| r.spread).map(|r| r.name.clone()).collect(),
             spread_timeouts: cfg.roles.iter().map(|r| (r.name.clone(), r.spread_timeout_secs)).collect(),
+            trust_unhashed: cfg.roles.iter().filter(|r| r.trust_unhashed).map(|r| r.name.clone()).collect(),
             yielded: Mutex::new(HashMap::new()),
             member_load: Mutex::new(HashMap::new()),
             gate,
@@ -331,6 +333,10 @@ impl Manager {
     /// True when requests for `name` should go to the least busy member of its chain.
     pub fn is_spread(&self, name: &str) -> bool {
         self.spread.contains(name) || self.engine_serving(name).is_some_and(|id| self.spread.contains(&id))
+    }
+
+    pub fn trust_unhashed(&self, name: &str) -> bool {
+        self.trust_unhashed.contains(name)
     }
 
     pub fn spread_timeout_secs(&self, name: &str) -> u64 {

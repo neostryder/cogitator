@@ -11,7 +11,7 @@ export const FIXTURE_GATE = {
     { id: 'fixture-chat', memory_mb: 4000, in_flight: 1, unloads_in_secs: 240 },
     { id: 'fixture-picture', memory_mb: 2000, in_flight: 0, unloads_in_secs: 120 },
   ],
-  pressure: { active: true, external_mb: 10000, budget_mb: 4000, loaded_mb: 6000, shedding: ['fixture-chat'], draining: ['fixture-chat'], since_secs: 42 },
+  pressure: { active: true, over_budget: true, shedding_enabled: true, external_mb: 10000, budget_mb: 4000, loaded_mb: 6000, shedding: ['fixture-chat'], draining: ['fixture-chat'], since_secs: 42 },
 };
 
 export const FIXTURE_PRESSURE_HOSTS = {

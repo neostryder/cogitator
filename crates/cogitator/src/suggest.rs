@@ -101,11 +101,14 @@ pub fn rank(local: &[LocalEngine], peers: &[PeerCatalog], max: usize) -> Vec<Sug
                 if !selected.insert(&peer.name) {
                     continue;
                 }
-                let reason = if same {
+                let mut reason = if same {
                     "same model".to_string()
                 } else {
                     format!("different model, same kind {}, shared use {}, memory {} MB versus {} MB (distance {} MB)", c.kind, shared.unwrap(), c.memory_mb, e.memory_mb, c.memory_mb.abs_diff(e.memory_mb))
                 };
+                if peer.ledger.is_none() {
+                    reason.push_str("; capacity unchecked");
+                }
                 entries.push(Entry { model: c.id.clone(), peer: peer.name.clone(), reason });
                 if entries.len() == max.min(2) {
                     break;
@@ -215,7 +218,7 @@ pub async fn run(path: &Path, cfg: &Config, write: bool, max: usize) -> Result<(
         match result {
             Ok(mut catalog) => {
                 if catalog.ledger.is_none() {
-                    println!("peer {name:?}: catalog has no ledger budget; capacity is not filtered");
+                    println!("peer {name:?}: memory budget unavailable; suggestions are capacity unchecked");
                 }
                 catalog.name = name;
                 peers.push(catalog);
@@ -270,7 +273,7 @@ mod tests {
         let peers = [peer("z", vec![chat("model", 8000)]), peer("a", vec![chat("model", 1)]), peer("first", vec![chat("other", 100)])];
         let result = rank(&[local("model", 100)], &peers, 2);
         assert_eq!(result[0].entries.iter().map(|e| e.peer.as_str()).collect::<Vec<_>>(), ["a", "z"]);
-        assert!(result[0].entries.iter().all(|e| e.reason == "same model"));
+        assert!(result[0].entries.iter().all(|e| e.reason == "same model; capacity unchecked"));
     }
 
     #[test]
@@ -325,6 +328,19 @@ mod tests {
         assert!(result[0].none.as_ref().unwrap().contains("reported budgets"));
         let result = rank(&[local("model", 100)], &[peer("unknown-budget", vec![chat("model", 9999)])], 2);
         assert_eq!(result[0].entries.len(), 1);
+        assert_eq!(result[0].entries[0].reason, "same model; capacity unchecked");
+    }
+
+    #[test]
+    fn budgets_allow_exact_fits_and_zero_memory_but_reject_larger_models() {
+        for budget_mb in [0, 4000] {
+            let mut p = peer("small", vec![chat("model", 12000), chat("fit", budget_mb)]);
+            p.ledger = Some(Budget { budget_mb });
+            let result = rank(&[local("model", 12000)], &[p], 2);
+            assert_eq!(result[0].entries.len(), 1);
+            assert_eq!(result[0].entries[0].model, "fit");
+            assert!(!result[0].entries[0].reason.contains("capacity unchecked"));
+        }
     }
 
     #[test]

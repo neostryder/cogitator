@@ -134,7 +134,17 @@ impl Fleet {
         let mut out = Vec::new();
         for p in &cfg.peers {
             let result = match Self::configured_peer(p) {
-                Ok(peer) => fleet.read_preferred(&peer, "/api/v1/catalog").await.map(|(_, doc)| doc),
+                Ok(peer) => match fleet.read_preferred(&peer, "/api/v1/catalog").await {
+                    Ok((_, mut doc)) => {
+                        if doc.is_object() && doc["ledger"]["budget_mb"].as_u64().is_none() {
+                            let budget = fleet.read_preferred(&peer, "/api/v1/ledger").await.ok()
+                                .and_then(|(_, ledger)| ledger["budget_mb"].as_u64());
+                            doc["ledger"] = budget.map(|budget_mb| json!({"budget_mb": budget_mb})).unwrap_or(Value::Null);
+                        }
+                        Ok(doc)
+                    }
+                    Err(why) => Err(why),
+                },
                 Err(why) => Err(why),
             };
             out.push((p.name.clone(), result));

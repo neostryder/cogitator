@@ -119,7 +119,11 @@ pub struct Sample<'a> {
 
 /// The request body for an image job.
 pub fn image_request(s: &Sample) -> Value {
-    json!({
+    image_request_with_refs(s, None)
+}
+
+pub fn image_request_with_refs(s: &Sample, ref_images: Option<&[String]>) -> Value {
+    let mut body = json!({
         "prompt": s.prompt,
         "width": s.width,
         "height": s.height,
@@ -127,7 +131,16 @@ pub fn image_request(s: &Sample) -> Value {
         "batch_count": 1,
         "sample_params": sample_params(s.steps, s.cfg, s.sampler),
         "output_format": "png",
-    })
+    });
+    if let Some(images) = ref_images {
+        body["ref_images"] = json!(images);
+    }
+    body
+}
+
+pub fn sampling_extras(body: &mut Value, sigmas: Option<&[f32]>, scheduler: Option<&str>) {
+    if let Some(sigmas) = sigmas { body["sample_params"]["custom_sigmas"] = json!(sigmas); }
+    if let Some(scheduler) = scheduler { body["sample_params"]["scheduler"] = json!(scheduler); }
 }
 
 /// The request body for a video job.
@@ -186,6 +199,26 @@ fn explain(body: &Value, status: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_references_and_sampling_extras_are_optional() {
+        let sample = Sample { prompt: "a fox", width: 512, height: 768, steps: 8, seed: 7, cfg: None, sampler: None };
+        let mut plain = image_request(&sample);
+        sampling_extras(&mut plain, None, None);
+        assert_eq!(plain, json!({"prompt": "a fox", "width": 512, "height": 768, "seed": 7, "batch_count": 1, "sample_params": {"sample_steps": 8}, "output_format": "png"}));
+        assert_eq!(plain, image_request_with_refs(&sample, None));
+        let mut edit = image_request_with_refs(&sample, Some(&["aGk=".into(), "eW8=".into()]));
+        sampling_extras(&mut edit, Some(&[1.0, 0.5, 0.0]), Some("discrete"));
+        assert_eq!(edit["ref_images"], json!(["aGk=", "eW8="]));
+        assert_eq!(edit["sample_params"], json!({"sample_steps": 8, "custom_sigmas": [1.0, 0.5, 0.0], "scheduler": "discrete"}));
+        let mut tuned_create = image_request(&sample);
+        sampling_extras(&mut tuned_create, Some(&[1.0, 0.0]), None);
+        assert!(tuned_create.get("ref_images").is_none());
+        assert_eq!(tuned_create["sample_params"]["custom_sigmas"], json!([1.0, 0.0]));
+        assert!(tuned_create["sample_params"].get("scheduler").is_none());
+        sampling_extras(&mut plain, None, Some("discrete"));
+        assert_eq!(plain["sample_params"], json!({"sample_steps": 8, "scheduler": "discrete"}));
+    }
 
     #[test]
     fn an_image_request_carries_steps_and_only_the_settings_it_was_given() {

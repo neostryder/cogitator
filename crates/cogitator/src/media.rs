@@ -12,6 +12,7 @@ use crate::manager::{LoadError, Manager, Unload};
 use crate::modelstore::{self, ModelEntry};
 use crate::recipes::{self, CREATE_MODELS, CREATE_RECIPE, CREATE_VERSION, CreateParams};
 use crate::sdcpp::{self, SdClient, SdError};
+use base64::Engine as _;
 use cogitator_core::config::{MEDIA_ENGINE_ID, MediaConfig, MediaMode, SdConfig, SdKind, SdModel};
 use cogitator_core::keys::Class;
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,8 @@ struct Job {
     seq: u64,
     task: String,
     params: CreateParams,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<String>,
     state: JobState,
     held: Option<String>,
     error: Option<String>,
@@ -84,6 +87,7 @@ struct Job {
 pub struct JobView {
     pub id: String,
     pub task: String,
+    pub inputs: usize,
     pub state: JobState,
     /// Why the job is waiting, while it is `held`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,6 +183,71 @@ impl Backend {
 const SD_RAM_FLOOR_MB: u64 = 4096;
 /// The picture size a video model makes when a job names none.
 const VIDEO_SIZE: (u32, u32) = (832, 480);
+const MAX_INPUT_BYTES: usize = 12 * 1024 * 1024;
+
+fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let size = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(8..16)? == b"\0\0\0\rIHDR" {
+        (u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?), u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?))
+    } else if bytes.starts_with(b"\xff\xd8") {
+        let mut at = 2;
+        loop {
+            if *bytes.get(at)? != 0xff { return None; }
+            while *bytes.get(at)? == 0xff { at += 1; }
+            let marker = *bytes.get(at)?;
+            at += 1;
+            if matches!(marker, 0xd9 | 0xda | 0x00) { return None; }
+            if matches!(marker, 0x01 | 0xd0..=0xd8) { continue; }
+            let len = u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as usize;
+            if len < 2 { return None; }
+            let segment = bytes.get(at..at + len)?;
+            if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+                if len < 8 { return None; }
+                break (u16::from_be_bytes(segment[5..7].try_into().ok()?) as u32, u16::from_be_bytes(segment[3..5].try_into().ok()?) as u32);
+            }
+            at += len;
+        }
+    } else {
+        return None;
+    };
+    (size.0 > 0 && size.1 > 0).then_some(size)
+}
+
+fn task_params(request: &Value) -> Result<(&str, CreateParams, Vec<String>), String> {
+    let task = request["task"].as_str().unwrap_or("create");
+    if !matches!(task, "create" | "edit") {
+        return Err(format!("unknown task {task:?}; this build offers: create, edit"));
+    }
+    let mut images = Vec::new();
+    let mut size = (1024, 1024);
+    if task == "create" {
+        if request.get("images").is_some() { return Err("create jobs do not accept images".into()); }
+    } else {
+        let inputs = request["images"].as_array().filter(|v| !v.is_empty()).ok_or("an edit job needs 1 to 4 images")?;
+        if inputs.len() > 4 { return Err("an edit job needs 1 to 4 images".into()); }
+        for (i, input) in inputs.iter().enumerate() {
+            let invalid = || format!("images[{i}] must be valid base64 or a base64 data URL");
+            let text = input.as_str().ok_or_else(invalid)?;
+            let text = if text.starts_with("data:") {
+                let (_, data) = text.split_once(',').filter(|(h, _)| h.ends_with(";base64")).ok_or_else(invalid)?;
+                data
+            } else { text };
+            if text.len() > MAX_INPUT_BYTES.div_ceil(3) * 4 { return Err(format!("images[{i}] must be at most 12 MB decoded")); }
+            let bytes = base64::engine::general_purpose::STANDARD.decode(text).map_err(|_| invalid())?;
+            if bytes.len() > MAX_INPUT_BYTES { return Err(format!("images[{i}] must be at most 12 MB decoded")); }
+            if i == 0 { size = image_size(&bytes).unwrap_or(size); }
+            images.push(text.to_string());
+        }
+    }
+    let mut params = CreateParams::from_request(request).map_err(|e| if task == "edit" && e == "a create job needs a prompt" { "an edit job needs a prompt".into() } else { e })?;
+    if task == "edit" {
+        for (key, value, target) in [("width", size.0, &mut params.width), ("height", size.1, &mut params.height)] {
+            if matches!(request.get(key), None | Some(Value::Null)) {
+                *target = (value.saturating_add(8) / 16 * 16).clamp(256, 2048);
+            }
+        }
+    }
+    Ok((task, params, images))
+}
 
 /// Fills what a job left open from the model's own settings: its steps, and for a video model the size, frame count and rate.
 fn apply_sd_defaults(params: &mut CreateParams, model: &SdModel, request: &Value) {
@@ -273,12 +342,18 @@ impl MediaQueue {
 
     /// Accepts a request. The job starts as soon as the engine can take it.
     pub fn submit(&self, caller: &str, class: Class, request: &Value) -> Result<JobView, SubmitError> {
-        let task = request["task"].as_str().unwrap_or("create");
-        if task != "create" {
-            return Err(SubmitError::Invalid(format!("unknown task {task:?}; this build offers: create")));
-        }
-        let mut params = CreateParams::from_request(request).map_err(SubmitError::Invalid)?;
-        if let Backend::Sd(model) = self.inner.backend_for(params.model.as_deref()).map_err(SubmitError::Invalid)? {
+        let (task, mut params, images) = task_params(request).map_err(SubmitError::Invalid)?;
+        let backend = if task == "edit" {
+            let model = params.model.as_deref().and_then(|name| self.inner.sd.as_ref()?.model(name))
+                .ok_or_else(|| SubmitError::Invalid("edit jobs need an image-edit model; pick one with \"model\"".into()))?;
+            if !model.edit || model.kind != SdKind::Image {
+                return Err(SubmitError::Invalid(format!("model {} cannot edit images", model.name)));
+            }
+            Backend::Sd(model.clone())
+        } else {
+            self.inner.backend_for(params.model.as_deref()).map_err(SubmitError::Invalid)?
+        };
+        if let Backend::Sd(model) = backend {
             apply_sd_defaults(&mut params, &model, request);
             params.validate().map_err(SubmitError::Invalid)?;
         }
@@ -291,6 +366,7 @@ impl MediaQueue {
             seq: self.inner.seq.fetch_add(1, Ordering::SeqCst),
             task: task.to_string(),
             params,
+            images,
             state: JobState::Queued,
             held: None,
             error: None,
@@ -375,6 +451,7 @@ impl Inner {
         JobView {
             id: j.id.clone(),
             task: j.task.clone(),
+            inputs: j.images.len(),
             state: j.state,
             held_reason: if j.state == JobState::Held { j.held.clone() } else { None },
             error: j.error.clone(),
@@ -765,10 +842,13 @@ impl Inner {
 
     async fn generate_sd(&self, client: &SdClient, model: &SdModel, id: &str, params: &CreateParams, cancel: &Arc<AtomicBool>, preempted: &Arc<AtomicBool>) -> Result<(Vec<StoredFile>, Value), ComfyError> {
         let sample = sdcpp::Sample { prompt: &params.prompt, width: params.width, height: params.height, steps: params.steps, seed: params.seed, cfg: model.cfg, sampler: model.sampler.as_deref() };
-        let body = match model.kind {
+        let images = self.jobs.lock().unwrap().get(id).map(|j| j.images.clone()).unwrap_or_default();
+        let mut body = match model.kind {
+            SdKind::Image if !images.is_empty() => sdcpp::image_request_with_refs(&sample, Some(&images)),
             SdKind::Image => sdcpp::image_request(&sample),
             SdKind::Video => sdcpp::video_request(&sample, params.frames.unwrap_or(33), params.fps.unwrap_or(16)),
         };
+        sdcpp::sampling_extras(&mut body, model.sigmas.as_deref(), model.scheduler.as_deref());
         let job = client.submit(model.kind, &body).await?;
         let made = client.wait(&job, JOB_DEADLINE, self.stop_check(cancel, preempted)).await?;
         let job_dir = self.dir.join(id);
@@ -794,6 +874,8 @@ impl Inner {
         let mut parameters = params.as_json();
         parameters["cfg"] = json!(model.cfg);
         parameters["sampler"] = json!(model.sampler);
+        if let Some(sigmas) = &model.sigmas { parameters["sigmas"] = json!(sigmas); }
+        if let Some(scheduler) = &model.scheduler { parameters["scheduler"] = json!(scheduler); }
         json!({
             "recipe": format!("sd-{}", model.name),
             "recipe_version": 1,
@@ -978,6 +1060,121 @@ async fn run_worker(inner: Arc<Inner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn png(width: u32, height: u32) -> String {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn edit_queue(dir: &Path) -> MediaQueue {
+        let mut cfg: cogitator_core::config::Config = toml::from_str("data_dir = 'unused'\n[sd]\ncommand = 'unused'\n[[sd.models]]\nname = 'editor'\nmemory_mb = 1\nedit = true\nsteps = 8\n[[sd.models]]\nname = 'creator'\nmemory_mb = 1\n[[sd.models]]\nname = 'video'\nmemory_mb = 1\nkind = 'video'\nedit = true\n").unwrap();
+        cfg.data_dir = dir.to_path_buf();
+        MediaQueue::open(Manager::new(&cfg)).unwrap()
+    }
+
+    #[test]
+    fn edit_inputs_reject_missing_empty_excessive_large_or_invalid_images() {
+        for images in [Value::Null, json!([]), json!("aGk="), json!([1]), json!(["!!!"]), json!(["data:image/png,aGk="]), json!(vec!["aGk="; 5])] {
+            assert!(task_params(&json!({"task": "edit", "prompt": "x", "images": images})).unwrap_err().contains("images"));
+        }
+        assert!(task_params(&json!({"task": "edit", "prompt": "x"})).unwrap_err().contains("images"));
+        let large = base64::engine::general_purpose::STANDARD.encode(vec![0; MAX_INPUT_BYTES + 1]);
+        assert!(task_params(&json!({"task": "edit", "prompt": "x", "images": [large]})).unwrap_err().contains("12 MB"));
+        for images in [Value::Null, json!([]), json!(["aGk="])] {
+            assert_eq!(task_params(&json!({"prompt": "x", "images": images})).unwrap_err(), "create jobs do not accept images");
+        }
+        assert!(task_params(&json!({"task": "other", "prompt": "x"})).unwrap_err().contains("create, edit"));
+        assert_eq!(task_params(&json!({"task": "edit", "images": ["aGk="]})).unwrap_err(), "an edit job needs a prompt");
+    }
+
+    #[test]
+    fn edit_inputs_strip_data_urls_and_use_only_the_first_images_size() {
+        let image = png(777, 519);
+        let request = json!({"task": "edit", "prompt": "  a fox ", "images": [format!("data:image/png;base64,{image}"), png(256, 256), image, "aGk="], "seed": 7, "steps": 8});
+        let (task, params, images) = task_params(&request).unwrap();
+        assert_eq!(task, "edit");
+        assert_eq!((params.prompt.as_str(), params.width, params.height, params.steps, params.seed), ("a fox", 784, 512, 8, 7));
+        assert_eq!(images, [image.clone(), png(256, 256), image.clone(), "aGk=".into()]);
+        let (_, params, _) = task_params(&json!({"task": "edit", "prompt": "x", "images": [png(1, u32::MAX)], "width": null})).unwrap();
+        assert_eq!((params.width, params.height), (256, 2048));
+        let (_, params, _) = task_params(&json!({"task": "edit", "prompt": "x", "images": [png(777, 519)], "width": 768})).unwrap();
+        assert_eq!((params.width, params.height), (768, 512));
+        let (_, params, _) = task_params(&json!({"task": "edit", "prompt": "x", "images": ["aGk="]})).unwrap();
+        assert_eq!((params.width, params.height), (1024, 1024));
+        assert!(task_params(&json!({"task": "edit", "prompt": "x", "images": [image], "height": 519})).unwrap_err().contains("height"));
+    }
+
+    #[test]
+    fn jpeg_headers_supply_dimensions_and_truncated_headers_have_no_size() {
+        let jpeg = b"\xff\xd8\xff\xe0\0\x04ab\xff\xc2\0\x0b\x08\x02\x00\x03\x00\x01\x01\x11\0";
+        assert_eq!(image_size(jpeg), Some((768, 512)));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        let (_, params, _) = task_params(&json!({"task": "edit", "prompt": "x", "images": [encoded]})).unwrap();
+        assert_eq!((params.width, params.height), (768, 512));
+        for end in 0..jpeg.len() { assert_eq!(image_size(&jpeg[..end]), None); }
+        assert_eq!(image_size(b"\xff\xd8\xff\xe0\0\x01"), None);
+        assert_eq!(image_size(b"\xff\xd8\xff\xda"), None);
+        let bytes = base64::engine::general_purpose::STANDARD.decode(png(0, 512)).unwrap();
+        assert_eq!(image_size(&bytes), None);
+        let bytes = base64::engine::general_purpose::STANDARD.decode(png(512, 768)).unwrap();
+        for end in 0..bytes.len() { assert_eq!(image_size(&bytes[..end]), None); }
+    }
+
+    #[test]
+    fn create_parameters_keep_the_existing_defaults_and_validation() {
+        let request = json!({"prompt": "a fox", "seed": 7});
+        let (task, params, images) = task_params(&request).unwrap();
+        assert_eq!(task, "create");
+        assert_eq!(params, CreateParams::from_request(&request).unwrap());
+        assert!(images.is_empty());
+        assert!(task_params(&json!({"prompt": "x", "width": 777})).unwrap_err().contains("width"));
+    }
+
+    #[tokio::test]
+    async fn edit_jobs_require_an_explicit_image_model_that_can_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = edit_queue(dir.path());
+        for model in [Value::Null, json!("comfyui"), json!("missing")] {
+            let error = queue.submit("test", Class::Normal, &json!({"task": "edit", "prompt": "x", "images": ["aGk="], "model": model})).unwrap_err();
+            assert_eq!(error.to_string(), "edit jobs need an image-edit model; pick one with \"model\"");
+        }
+        for model in ["creator", "video"] {
+            let error = queue.submit("test", Class::Normal, &json!({"task": "edit", "prompt": "x", "images": ["aGk="], "model": model})).unwrap_err();
+            assert_eq!(error.to_string(), format!("model {model} cannot edit images"));
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_inputs_survive_reload_stay_out_of_views_and_expire_with_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = edit_queue(dir.path());
+        let view = queue.submit("test", Class::Normal, &json!({"task": "edit", "prompt": "x", "model": "editor", "images": [png(768, 512)]})).unwrap();
+        assert_eq!(view.inputs, 1);
+        let public = serde_json::to_value(&view).unwrap();
+        assert!(public.get("images").is_none());
+        let path = queue.inner.dir.join(&view.id);
+        let stored: Job = serde_json::from_slice(&std::fs::read(path.join("job.json")).unwrap()).unwrap();
+        assert_eq!(stored.images, [png(768, 512)]);
+        assert_eq!((stored.params.width, stored.params.height, stored.params.steps), (768, 512, 8));
+        let reloaded = edit_queue(dir.path());
+        assert_eq!(reloaded.view("test", &view.id).unwrap().inputs, 1);
+        assert_eq!(reloaded.inner.jobs.lock().unwrap()[&view.id].images, stored.images);
+        assert!(reloaded.view("other", &view.id).is_none());
+        let mut legacy = serde_json::to_value(&stored).unwrap();
+        legacy.as_object_mut().unwrap().remove("images");
+        assert!(serde_json::from_value::<Job>(legacy).unwrap().images.is_empty());
+        {
+            let mut jobs = reloaded.inner.jobs.lock().unwrap();
+            let job = jobs.get_mut(&view.id).unwrap();
+            job.state = JobState::Done;
+            job.updated = 0;
+        }
+        reloaded.sweep_now();
+        assert!(!path.exists());
+        assert!(reloaded.view("test", &view.id).is_none());
+    }
 
     #[test]
     fn a_held_job_waits_longer_each_time_up_to_a_minute() {

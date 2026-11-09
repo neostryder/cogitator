@@ -28,6 +28,22 @@ Machines list each other as peers and call each other's gateways with a key. The
 
 `cogitator init` writes a config for the machine, including a launchd file on macOS. `cogitator check` validates it, `cogitator serve` runs the agent and gateway, and `cogitator service` installs it to start with the machine. Keys are made with `cogitator keys`. Roles and peers can be given to `init` or written in the config file.
 
+## Image edits
+
+`POST /api/v1/media/jobs` accepts a prompt and 1 to 4 input images for an image model configured with `[[sd.models]] edit = true`:
+
+```json
+{"task":"edit","prompt":"Change the sky to sunset","model":"qwen-edit","images":["<base64 or data URL>"],"steps":8,"seed":42}
+```
+
+Each image must contain valid base64, either by itself or after a `data:image/png;base64,` or `data:image/jpeg;base64,` prefix, and decode to at most 12 MiB. Optional `width` and `height` must be multiples of 16 from 256 to 2048. Each omitted dimension comes from the first input's PNG or JPEG header, rounded to the nearest multiple of 16 (ties round up) and clamped to that range. Unreadable headers default to 1024 square. Optional `steps` must be from 1 to 50; an omitted value uses the model's setting or 4. Optional `seed` is a non-negative integer; an omitted value gets a random seed.
+
+The response is HTTP 202 with a `Location: /api/v1/media/jobs/<id>` header and a job object: `{"id":"mj_<id>","task":"edit","inputs":1,"state":"queued","created":<unix_seconds>,"updated":<unix_seconds>,"files":[]}`. Job views report the input count without the input bytes. Callers poll that location; completed jobs list files with `index`, `name`, `bytes`, `content_type`, and `url`, and include `provenance`. Callers download each file from its `url`. Input images persist with the job across restarts and are deleted with its expired results.
+
+Invalid images, empty or missing `images`, more than 4 inputs, and `images` on a `create` job return HTTP 400 with `{"error":{"code":"invalid_request","type":"cogitator_error","message":"..."}}`. An edit without a named sd model returns `edit jobs need an image-edit model; pick one with "model"`. A model without edit support returns `model <name> cannot edit images`. ComfyUI has no edit recipe.
+
+`GET /api/v1/media/models` includes configured sd models as `{"name":"qwen-edit","kind":"image","engine":"sd","edit":true}` alongside the existing scanned files. Each `[[sd.models]]` entry can also set `scheduler = "discrete"` and `sigmas = [1.0, 0.5, 0.0]`; these become `sample_params.scheduler` and `sample_params.custom_sigmas` in the sd-server request. A custom sigma schedule must contain 2 to 1001 finite non-negative values. The `edit` setting defaults to false; the two sampling settings default to the server's values.
+
 ## Reading further
 
 - [Fleet](docs/fleet.md): the machines, peers, roles, and what happens when a link in a chain fails.

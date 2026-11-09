@@ -48,6 +48,9 @@ fn sd_model(name: &str, kind: SdKind, file: &std::path::Path) -> SdModel {
         steps: (kind == SdKind::Image).then_some(8),
         cfg: Some(3.0),
         sampler: None,
+        sigmas: None,
+        scheduler: None,
+        edit: false,
         frames: None,
         fps: None,
     }

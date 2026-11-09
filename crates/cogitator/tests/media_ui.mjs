@@ -553,9 +553,16 @@ assert.ok(pressure().textContent.indexOf('Game.exe') < pressure().textContent.in
 assert.equal(pressure().querySelectorAll('i').length, 3);
 const gateFixture = structuredClone(fixtures.FIXTURE_GATE);
 const setGate = (value) => { cabinet.namespace.store.gate = value; machine.tick(); };
-setGate({ ...gateFixture, pressure: { ...gateFixture.pressure, active: false, shedding: [], draining: [] } });
+setGate({ ...gateFixture, pressure: { ...gateFixture.pressure, active: false, over_budget: false, loaded_mb: 4000, shedding: [], draining: [] } });
 assert.ok(pressure().textContent.includes('No pressure'));
 assert.ok(!pressure().textContent.includes('Cogitator is shedding'));
+setGate({ ...gateFixture, pressure: { ...gateFixture.pressure, active: false, shedding_enabled: false, shedding: [], draining: [] } });
+assert.ok(pressure().textContent.includes('Over budget, shedding off'));
+assert.ok(!pressure().textContent.includes('No pressure'));
+assert.ok(pressure().querySelector('.chip').className.includes('warn'));
+setGate({ ...gateFixture, pressure: { ...gateFixture.pressure, active: false, shedding: [], draining: [] } });
+assert.equal(pressure().querySelector('.chip').textContent, 'Over budget');
+assert.ok(pressure().querySelector('.chip').className.includes('warn'));
 setGate({ ...gateFixture, sample: { ...gateFixture.sample, vram_cogitator_mb: undefined } });
 assert.ok(pressure().textContent.includes('Cogitator (estimated)6.0 GB'));
 setGate({ ...gateFixture, sample: { vram_total_mb: null, vram_free_mb: null }, pressure: { active: false, loaded_mb: 6000, shedding: [], draining: [] } });

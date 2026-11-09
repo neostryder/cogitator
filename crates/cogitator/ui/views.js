@@ -121,7 +121,7 @@ function pressurePanel(host) {
   const p = gate.pressure;
   if (!p) return panel(notes, h('p', { class: 'muted' }, 'This gateway does not report pressure.'));
   const status = h('div', { class: 'row', style: 'flex-wrap:wrap' },
-    h('span', { class: 'chip ' + (p.active ? 'warn' : 'ok') }, p.active ? 'Shedding' : 'No pressure'),
+    h('span', { class: 'chip ' + (p.active || p.over_budget ? 'warn' : 'ok') }, p.active ? 'Shedding' : p.over_budget ? (p.shedding_enabled ? 'Over budget' : 'Over budget, shedding off') : 'No pressure'),
     p.active ? h('span', null, 'Other programs are using video memory; Cogitator is shedding', p.since_secs != null ? ' for ' + dur(p.since_secs) + '.' : '.') : null);
   const s = gate.sample;
   const readable = s?.vram_total_mb > 0 && s.vram_free_mb != null && p.external_mb != null && p.budget_mb != null;

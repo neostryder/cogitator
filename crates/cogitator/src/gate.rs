@@ -151,6 +151,8 @@ pub fn pressure_budget(memory: PressureMemory) -> Option<PressureBudget> {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PressureStatus {
     pub active: bool,
+    pub over_budget: bool,
+    pub shedding_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_mb: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -260,6 +262,8 @@ impl Gate {
         }
         PressureStatus {
             active: pressure.active,
+            over_budget: memory.is_some_and(|m| m.over_budget),
+            shedding_enabled: self.cfg.pressure_shed,
             external_mb: memory.map(|m| m.external_mb),
             budget_mb: memory.map(|m| m.budget_mb),
             loaded_mb,
@@ -879,12 +883,36 @@ mod tests {
     }
 
     #[test]
+    fn pressure_status_reports_budget_independently_of_shedding() {
+        for pressure_shed in [false, true] {
+            for (loaded_mb, over_budget) in [(6000, true), (4000, false), (3000, false)] {
+                let sample = Sample { idle_secs: 900, vram_free_mb: Some(3000), vram_total_mb: Some(16000), vram_cogitator_mb: Some(2000), ..Default::default() };
+                let cfg = GateConfig { pressure_shed, vram_headroom_mb: 1000, ..Default::default() };
+                let gate = Gate::with_sensors(cfg, Box::new(Fixed(Arc::new(Mutex::new(sample)))));
+                let status = serde_json::to_value(gate.pressure_status(loaded_mb)).unwrap();
+                assert_eq!(status["active"], false);
+                assert_eq!(status["over_budget"], over_budget);
+                assert_eq!(status["shedding_enabled"], pressure_shed);
+                assert_eq!(status["loaded_mb"], loaded_mb);
+                assert_eq!(status["budget_mb"], 4000);
+                assert_eq!(status["external_mb"], 11000);
+                if !pressure_shed {
+                    assert!(status.get("since_secs").is_none());
+                    assert!(gate.pressure_refusal(loaded_mb, 4000, 0, true).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pressure_without_a_sensor_never_holds_a_load_and_omits_unknown_figures() {
         let sample = Sample { idle_secs: 900, ..Default::default() };
         let gate = Gate::with_sensors(GateConfig::default(), Box::new(Fixed(Arc::new(Mutex::new(sample)))));
         assert!(gate.pressure_refusal(6000, 4000, 0, true).is_none());
         let status = serde_json::to_value(gate.pressure_status(6000)).unwrap();
         assert_eq!(status["active"], false);
+        assert_eq!(status["over_budget"], false);
+        assert_eq!(status["shedding_enabled"], true);
         for field in ["external_mb", "budget_mb", "since_secs"] {
             assert!(status.get(field).is_none());
         }

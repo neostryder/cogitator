@@ -3337,3 +3337,217 @@ async fn backups_suggest_checks_peer_ledger_budgets_and_labels_unknown_capacity(
         server.abort();
     }
 }
+
+struct AppPeer {
+    config: cogitator_core::config::PeerConfig,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+async fn app_peer(name: &str, status: u16, models_up: bool) -> AppPeer {
+    use axum::routing::{any, get};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let called = calls.clone();
+    let router = axum::Router::new()
+        .route("/v1/models", get(move || async move { (if models_up { axum::http::StatusCode::OK } else { axum::http::StatusCode::SERVICE_UNAVAILABLE }, axum::Json(json!({"data": [{"id": "guard"}]}))) }))
+        .route("/v1/cogitator/app/{id}/{*path}", any(move |req: axum::extract::Request| {
+            let called = called.clone();
+            async move {
+                called.fetch_add(1, Ordering::SeqCst);
+                let (parts, body) = req.into_parts();
+                let body = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                let answer = json!({
+                    "method": parts.method.as_str(), "path": parts.uri.path(), "query": parts.uri.query(),
+                    "body": String::from_utf8(body.to_vec()).unwrap(),
+                    "custom": parts.headers.get("x-service-option").and_then(|v| v.to_str().ok()),
+                    "via": parts.headers.get("x-cogitator-via").and_then(|v| v.to_str().ok()),
+                    "class": parts.headers.get("x-cogitator-class").and_then(|v| v.to_str().ok()),
+                    "peer_auth": parts.headers.get("authorization").is_some_and(|v| v == "Bearer service-peer-key"),
+                    "hop_present": parts.headers.contains_key("x-hop-only"),
+                });
+                (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(answer))
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    AppPeer { config: cogitator_core::config::PeerConfig { name: name.into(), url, urls: Vec::new(), key: Some("service-peer-key".into()), key_file: None }, calls, server }
+}
+
+#[tokio::test]
+async fn app_failover_preserves_the_request_and_reports_the_peer() {
+    let first = app_peer("first", 503, true).await;
+    let second = app_peer("second", 200, true).await;
+    let mut local = broken("local");
+    local.passthrough = true;
+    local.backups = vec!["guard@first".into(), "guard@second".into()];
+    let h = node("app-failover", "near", vec![local], vec![], vec![first.config.clone(), second.config.clone()]).await;
+    let r = h.client.patch(format!("{}/v1/cogitator/app/local/check/deep%2Fpart?mode=fast&x=1", h.base)).bearer_auth(&h.low)
+        .header("content-type", "application/octet-stream").header("x-service-option", "strict")
+        .header("connection", "x-hop-only").header("x-hop-only", "remove").body("original body").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-cogitator-host"], "second");
+    assert_eq!(r.headers()["x-cogitator-model"], "guard");
+    assert_eq!(r.headers()["x-cogitator-chain-position"], "3/3");
+    assert_eq!(r.headers()["x-cogitator-degraded"], "true");
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["method"], "PATCH");
+    assert_eq!(body["path"], "/v1/cogitator/app/guard/check/deep%2Fpart");
+    assert_eq!(body["query"], "mode=fast&x=1");
+    assert_eq!(body["body"], "original body");
+    assert_eq!(body["custom"], "strict");
+    assert_eq!(body["via"], "near");
+    assert_eq!(body["class"], "low");
+    assert_eq!(body["peer_auth"], true);
+    assert_eq!(body["hop_present"], false);
+    assert_eq!(first.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(second.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    h.finish().await;
+    first.server.abort();
+    second.server.abort();
+}
+
+#[tokio::test]
+async fn app_local_answers_and_client_errors_never_call_the_peer() {
+    let peer = app_peer("remote", 200, true).await;
+    let mut local = engine("local", 100, 1, 600);
+    local.passthrough = true;
+    local.backups = vec!["guard@remote".into()];
+    let h = node("app-local", "near", vec![local], vec![], vec![peer.config.clone()]).await;
+    for (path, status) in [("health", 200), ("missing", 404)] {
+        let r = h.client.get(format!("{}/v1/cogitator/app/local/{path}", h.base)).bearer_auth(&h.infer).send().await.unwrap();
+        assert_eq!(r.status(), status);
+        assert_eq!(r.headers()["x-cogitator-host"], "near");
+        assert_eq!(r.headers()["x-cogitator-chain-position"], "1/2");
+        assert!(!r.headers().contains_key("x-cogitator-degraded"));
+        let _ = r.bytes().await.unwrap();
+    }
+    assert_eq!(peer.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    h.finish().await;
+    peer.server.abort();
+}
+
+#[tokio::test]
+async fn app_peer_client_errors_do_not_try_the_next_backup() {
+    let first = app_peer("first", 422, true).await;
+    let second = app_peer("second", 200, true).await;
+    let mut local = broken("local");
+    local.passthrough = true;
+    local.backups = vec!["guard@first".into(), "guard@second".into()];
+    let h = node("app-peer-client-error", "near", vec![local], vec![], vec![first.config.clone(), second.config.clone()]).await;
+    let r = h.client.post(format!("{}/v1/cogitator/app/local/check", h.base)).bearer_auth(&h.infer).body("bad input").send().await.unwrap();
+    assert_eq!(r.status(), 422);
+    assert_eq!(r.json::<Value>().await.unwrap()["body"], "bad input");
+    assert_eq!(first.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(second.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    h.finish().await;
+    first.server.abort();
+    second.server.abort();
+}
+
+#[tokio::test]
+async fn app_failover_keeps_the_local_error_when_every_backup_fails() {
+    let peer = app_peer("remote", 503, true).await;
+    let mut local = broken("local");
+    local.passthrough = true;
+    local.backups = vec!["guard@remote".into()];
+    let h = node("app-all-down", "near", vec![local], vec![], vec![peer.config.clone()]).await;
+    let r = h.client.get(format!("{}/v1/cogitator/app/local/check", h.base)).bearer_auth(&h.infer).send().await.unwrap();
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "engine_unavailable");
+    assert_eq!(peer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    h.finish().await;
+    peer.server.abort();
+}
+
+#[tokio::test]
+async fn app_forwarded_requests_do_not_fail_over_again() {
+    let peer = app_peer("remote", 200, true).await;
+    let mut local = broken("local");
+    local.passthrough = true;
+    local.backups = vec!["guard@remote".into()];
+    let h = node("app-loop-guard", "near", vec![local], vec![], vec![peer.config.clone()]).await;
+    let r = h.client.get(format!("{}/v1/cogitator/app/local/check", h.base)).bearer_auth(&h.infer).header("x-cogitator-via", "other").send().await.unwrap();
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "engine_unavailable");
+    assert_eq!(peer.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    h.finish().await;
+    peer.server.abort();
+}
+
+#[tokio::test]
+async fn app_transport_failure_tries_a_peer() {
+    let peer = app_peer("remote", 200, true).await;
+    let mut local = engine("local", 100, 1, 600);
+    local.args.push("--crash-on-chat".into());
+    local.passthrough = true;
+    local.backups = vec!["guard@remote".into()];
+    let h = node("app-transport", "near", vec![local], vec![], vec![peer.config.clone()]).await;
+    let r = h.client.post(format!("{}/v1/cogitator/app/local/v1/chat/completions", h.base)).bearer_auth(&h.infer).json(&json!({"text": "hello"})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-cogitator-host"], "remote");
+    assert_eq!(r.json::<Value>().await.unwrap()["method"], "POST");
+    assert_eq!(peer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    h.finish().await;
+    peer.server.abort();
+}
+
+#[tokio::test]
+async fn app_failover_reaches_the_peer_gateway_service() {
+    let mut guard = engine("guard", 100, 1, 600);
+    guard.passthrough = true;
+    let far = node("app-real-far", "far", vec![guard], vec![], vec![]).await;
+    let mut local = broken("local");
+    local.passthrough = true;
+    local.backups = vec!["guard@far".into()];
+    let near = node("app-real-near", "near", vec![local], vec![], vec![peer_of("far", &far)]).await;
+    let r = near.client.post(format!("{}/v1/cogitator/app/local/classify?mode=fast", near.base)).bearer_auth(&near.infer).json(&json!({"text": "hello"})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-cogitator-host"], "far");
+    assert_eq!(r.headers()["x-cogitator-chain-position"], "2/2");
+    assert_eq!(r.headers()["x-cogitator-degraded"], "true");
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["text"], "hello");
+    assert_eq!(body["query"], "mode=fast");
+    near.finish().await;
+    far.finish().await;
+}
+
+#[tokio::test]
+async fn app_failover_skips_a_peer_marked_down_by_the_poll() {
+    let peer = app_peer("remote", 200, false).await;
+    let mut local = broken("local");
+    local.passthrough = true;
+    local.backups = vec!["guard@remote".into()];
+    let h = node("app-peer-down", "near", vec![local], vec![], vec![peer.config.clone()]).await;
+    let mut down = false;
+    for _ in 0..80 {
+        let hosts: Value = h.client.get(format!("{}/api/v1/hosts", h.base)).bearer_auth(&h.manage).send().await.unwrap().json().await.unwrap();
+        if hosts["peers"][0]["up"] == false {
+            down = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(down, "the poll must mark the peer down before the service request");
+    let r = h.client.get(format!("{}/v1/cogitator/app/local/check", h.base)).bearer_auth(&h.infer).send().await.unwrap();
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "engine_unavailable");
+    assert_eq!(peer.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    h.finish().await;
+    peer.server.abort();
+}
+
+#[tokio::test]
+async fn app_without_backups_keeps_its_existing_upstream_model_handling() {
+    let mut local = engine("local", 100, 1, 600);
+    local.passthrough = true;
+    local.upstream_model = Some("upstream".into());
+    let h = start("app-no-backups", vec![local]).await;
+    let r = h.client.post(format!("{}/v1/cogitator/app/local/v1/chat/completions", h.base)).bearer_auth(&h.infer).json(&json!({"model": "caller"})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-cogitator-chain-position"], "1/1");
+    assert_eq!(r.json::<Value>().await.unwrap()["model"], "upstream");
+    h.finish().await;
+}

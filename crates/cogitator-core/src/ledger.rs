@@ -26,15 +26,32 @@ pub enum Admission {
 pub struct Ledger {
     budget_mb: u64,
     entries: Vec<Entry>,
+    residents: Vec<(String, u64)>,
 }
 
 impl Ledger {
     pub fn new(budget_mb: u64) -> Self {
-        Self { budget_mb, entries: Vec::new() }
+        Self { budget_mb, entries: Vec::new(), residents: Vec::new() }
     }
 
     pub fn budget_mb(&self) -> u64 {
         self.budget_mb
+    }
+
+    pub fn set_residents(&mut self, residents: Vec<(String, u64)>) {
+        self.residents = residents;
+    }
+
+    pub fn residents_mb(&self) -> u64 {
+        self.residents.iter().map(|(_, mb)| mb).sum()
+    }
+
+    pub fn reserved_mb(&self) -> u64 {
+        self.reserved_except("")
+    }
+
+    fn reserved_except(&self, id: &str) -> u64 {
+        self.residents.iter().filter(|(resident, _)| resident != id && !self.entries.iter().any(|e| &e.id == resident)).map(|(_, mb)| mb).sum()
     }
 
     pub fn used_mb(&self) -> u64 {
@@ -71,12 +88,13 @@ impl Ledger {
         if self.entries.iter().any(|e| e.id == id) {
             return Admission::Fits;
         }
-        if mb > self.budget_mb {
+        let reserved = self.reserved_except(id);
+        if mb > self.budget_mb.saturating_sub(reserved) || reserved > self.budget_mb {
             return Admission::NoCapacity;
         }
-        let mut free = self.free_mb();
+        let needed = self.used_mb().saturating_add(reserved).saturating_add(mb).saturating_sub(self.budget_mb);
         let mut freed = 0;
-        if free >= mb && (reclaim_mb == 0 || class == Class::Low) {
+        if needed == 0 && (reclaim_mb == 0 || class == Class::Low) {
             return Admission::Fits;
         }
         if class == Class::Low {
@@ -92,14 +110,13 @@ impl Ledger {
         });
         let mut evict = Vec::new();
         for c in candidates {
-            if free >= mb && freed >= reclaim_mb {
+            if freed >= needed && freed >= reclaim_mb {
                 break;
             }
             evict.push(c.id.clone());
-            free += c.mb;
             freed += c.mb;
         }
-        match (free >= mb, evict.is_empty()) {
+        match (freed >= needed, evict.is_empty()) {
             (true, true) => Admission::Fits,
             (true, false) => Admission::Evict(evict),
             (false, _) => Admission::NoCapacity,
@@ -122,6 +139,37 @@ mod tests {
 
     fn e(id: &str, mb: u64, priority: u8, last_used: u64) -> Entry {
         Entry { id: id.into(), mb, priority, last_used, in_flight: 0, interactive_in_flight: 0, resident: false, warm: false, draining: false }
+    }
+
+    #[test]
+    fn missing_residents_reserve_memory_for_every_class() {
+        let mut l = Ledger::new(7000);
+        l.set_residents(vec![("essential".into(), 5000)]);
+        for class in [crate::keys::Class::Low, crate::keys::Class::Normal, crate::keys::Class::Interactive] {
+            assert_eq!(l.plan_for("new", 3000, 0, class), Admission::NoCapacity);
+            assert_eq!(l.plan_for("small", 2000, 9, class), Admission::Fits);
+            assert_eq!(l.plan_for("essential", 5000, 9, class), Admission::Fits);
+        }
+        assert_eq!(l.residents_mb(), 5000);
+        assert_eq!(l.reserved_mb(), 5000);
+        let mut resident = e("essential", 5000, 9, 0);
+        resident.resident = true;
+        l.add(resident);
+        assert_eq!(l.reserved_mb(), 0);
+        assert_eq!(l.plan("small", 2000, 9), Admission::Fits);
+        assert_eq!(l.plan("new", 3000, 0), Admission::NoCapacity);
+        l.remove("essential");
+        assert_eq!(l.reserved_mb(), 5000);
+    }
+
+    #[test]
+    fn reservations_remain_taken_when_victims_are_reclaimed() {
+        let mut l = Ledger::new(7000);
+        l.add(e("optional", 6000, 9, 0));
+        l.set_residents(vec![("essential".into(), 5000)]);
+        assert_eq!(l.plan("new", 3000, 0), Admission::NoCapacity);
+        assert_eq!(l.plan("small", 2000, 0), Admission::Evict(vec!["optional".into()]));
+        assert_eq!(l.plan("essential", 5000, 9), Admission::Evict(vec!["optional".into()]));
     }
 
     #[test]

@@ -64,6 +64,9 @@ pub struct Manager {
     data_dir: PathBuf,
     started: Instant,
     ledger: Mutex<Ledger>,
+    ledger_total_mb: u64,
+    ledger_floor_mb: u64,
+    warm_waiting: Mutex<HashMap<String, String>>,
     admit: tokio::sync::Mutex<()>,
     engines: RwLock<HashMap<String, Arc<Engine>>>,
     templates: HashMap<String, RegisterTemplate>,
@@ -191,6 +194,8 @@ pub struct ModelState {
     pub resident: bool,
     /// Kept loaded while nothing needs the memory, and loaded again when the memory comes back.
     pub warm: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_reason: Option<String>,
     /// A guest on a shared device that counts for nothing on the ledger and steps aside by itself.
     pub elastic: bool,
     /// Why an elastic engine has stepped aside right now; absent when it has not.
@@ -212,6 +217,9 @@ pub struct LedgerView {
     pub budget_mb: u64,
     pub used_mb: u64,
     pub free_mb: u64,
+    pub residents_mb: u64,
+    pub reserved_mb: u64,
+    pub warm_unfit: Vec<String>,
     /// What this machine is, so the model browser can judge formats and offload for it and for its peers.
     pub platform: crate::platform::Platform,
     pub models: Vec<ModelState>,
@@ -232,10 +240,13 @@ impl Manager {
                 (e.id.clone(), Arc::new(Engine { cfg: always_on(e.clone(), &warm), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None), run: Mutex::new(Arc::new(tokio::sync::watch::channel(false).0)) }))
             })
             .collect();
-        Arc::new(Self {
+        let manager = Arc::new(Self {
             data_dir: cfg.data_dir.clone(),
             started: Instant::now(),
             ledger: Mutex::new(Ledger::new(cfg.ledger.budget_mb())),
+            ledger_total_mb: cfg.ledger.total_mb,
+            ledger_floor_mb: cfg.ledger.floor_mb,
+            warm_waiting: Mutex::new(HashMap::new()),
             admit: tokio::sync::Mutex::new(()),
             engines: RwLock::new(engines),
             templates: cfg.register.clone(),
@@ -257,7 +268,45 @@ impl Manager {
             last_yield_ask: Mutex::new(HashMap::new()),
             pressure_shedding: Mutex::new(HashSet::new()),
             preempt_drain_secs: cfg.ledger.preempt_drain_secs,
-        })
+        });
+        manager.validate_memory();
+        manager
+    }
+
+    fn warm_unfit(engines: &HashMap<String, Arc<Engine>>, residents_mb: u64, budget_mb: u64) -> Vec<String> {
+        let mut warm: Vec<_> = engines.values().filter(|e| e.cfg.warm && !e.cfg.resident).collect();
+        warm.sort_by(|a, b| a.cfg.id.cmp(&b.cfg.id));
+        let mut remaining = budget_mb.saturating_sub(residents_mb);
+        warm.into_iter().filter_map(|e| {
+            let mb = e.cfg.ledger_mb();
+            if mb <= remaining {
+                remaining -= mb;
+                None
+            } else {
+                Some(e.cfg.id.clone())
+            }
+        }).collect()
+    }
+
+    fn validate_memory(&self) {
+        let mut ledger = self.ledger.lock().unwrap();
+        let engines = self.engines.read().unwrap();
+        self.validate_memory_for(&mut ledger, &engines);
+    }
+
+    fn validate_memory_for(&self, ledger: &mut Ledger, engines: &HashMap<String, Arc<Engine>>) {
+        let mut residents: Vec<_> = engines.values().filter(|e| e.cfg.resident).map(|e| (e.cfg.id.clone(), e.cfg.ledger_mb())).collect();
+        residents.sort_by(|a, b| a.0.cmp(&b.0));
+        ledger.set_residents(residents.clone());
+        let residents_mb = ledger.residents_mb();
+        let budget_mb = ledger.budget_mb();
+        if residents_mb > budget_mb || residents_mb.saturating_add(self.ledger_floor_mb) > self.ledger_total_mb {
+            tracing::error!(?residents, residents_mb, floor_mb = self.ledger_floor_mb, total_mb = self.ledger_total_mb, budget_mb, "resident engines and the floor do not fit; essential services cannot all load");
+        }
+        let warm_unfit = Self::warm_unfit(engines, residents_mb, budget_mb);
+        if !warm_unfit.is_empty() {
+            tracing::warn!(?warm_unfit, residents_mb, budget_mb, "warm engines do not fit beside the residents; they wait for memory");
+        }
     }
 
     fn now_ms(&self) -> u64 {
@@ -734,22 +783,26 @@ impl Manager {
         if self.is_loaded(&cfg.id) {
             return false;
         }
+        let mut ledger = self.ledger.lock().unwrap();
         let mut engines = self.engines.write().unwrap();
         let Some(old) = engines.get(&cfg.id) else { return false };
         if old.cfg.port != cfg.port || old.cfg.memory_mb != cfg.memory_mb || old.child.lock().unwrap().is_some() {
             return false;
         }
         engines.insert(cfg.id.clone(), Arc::new(Engine { cfg: always_on(cfg, &self.warm_names), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None), run: Mutex::new(Arc::new(tokio::sync::watch::channel(false).0)) }));
+        self.validate_memory_for(&mut ledger, &engines);
         true
     }
 
     /// Makes a new engine servable without a restart. Returns false when the id or port is already taken.
     pub fn register(&self, cfg: EngineConfig) -> bool {
+        let mut ledger = self.ledger.lock().unwrap();
         let mut engines = self.engines.write().unwrap();
         if engines.contains_key(&cfg.id) || engines.values().any(|e| e.cfg.port == cfg.port) {
             return false;
         }
         engines.insert(cfg.id.clone(), Arc::new(Engine { cfg: always_on(cfg, &self.warm_names), load_lock: tokio::sync::Mutex::new(()), child: Mutex::new(None), run: Mutex::new(Arc::new(tokio::sync::watch::channel(false).0)) }));
+        self.validate_memory_for(&mut ledger, &engines);
         true
     }
 
@@ -825,6 +878,7 @@ impl Manager {
                         idle_ttl_secs: cfg.idle_ttl_secs,
                         resident: cfg.resident,
                         warm: cfg.warm,
+                        waiting_reason: None,
                         elastic: cfg.elastic,
                         yielded: self.yield_reasons(id),
                         unloads_in_secs: (e.in_flight == 0 && !cfg.resident && !cfg.warm)
@@ -842,6 +896,7 @@ impl Manager {
                         idle_ttl_secs: cfg.idle_ttl_secs,
                         resident: cfg.resident,
                         warm: cfg.warm,
+                        waiting_reason: self.warm_waiting.lock().unwrap().get(id).cloned(),
                         elastic: cfg.elastic,
                         yielded: self.yield_reasons(id),
                         unloads_in_secs: None,
@@ -851,7 +906,12 @@ impl Manager {
                 }
             })
             .collect();
-        LedgerView { budget_mb: ledger.budget_mb(), used_mb: ledger.used_mb(), free_mb: ledger.free_mb(), platform: crate::platform::detect(), models }
+        LedgerView {
+            budget_mb: ledger.budget_mb(), used_mb: ledger.used_mb(), free_mb: ledger.free_mb(),
+            residents_mb: ledger.residents_mb(), reserved_mb: ledger.reserved_mb(),
+            warm_unfit: Self::warm_unfit(&engines, ledger.residents_mb(), ledger.budget_mb()),
+            platform: crate::platform::detect(), models,
+        }
     }
 
     pub fn is_busy(&self, id: &str) -> bool {
@@ -1273,6 +1333,16 @@ pub fn spawn_idle_sweeper(manager: Arc<Manager>) {
     });
 }
 
+fn warm_wait_reason(error: &LoadError) -> Option<String> {
+    match error {
+        LoadError::NoCapacity => Some("not enough memory; the keeper never evicts".into()),
+        LoadError::Deferred => Some("needs another engine evicted; the keeper never evicts".into()),
+        LoadError::GateClosed(reason) => Some(format!("load gate is closed: {reason}")),
+        LoadError::Preempted(_) => Some("preempted by an interactive request".into()),
+        _ => None,
+    }
+}
+
 /// Keeps the warm engines loaded: whenever one is not and nothing stops it, it loads as a background caller, which
 /// takes free memory but never evicts anything. A newcomer's eviction therefore sticks until the memory is free again,
 /// and the engine comes back without anyone asking.
@@ -1280,7 +1350,6 @@ pub fn spawn_warm_keeper(manager: Arc<Manager>) {
     tokio::spawn(async move {
         let mut wait: HashMap<String, u64> = HashMap::new();
         let mut next_try: HashMap<String, Instant> = HashMap::new();
-        let mut waiting: HashSet<String> = HashSet::new();
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
             tick.tick().await;
@@ -1288,7 +1357,7 @@ pub fn spawn_warm_keeper(manager: Arc<Manager>) {
                 manager.reap_if_exited(&id).await;
                 if manager.is_loaded(&id) {
                     wait.remove(&id);
-                    waiting.remove(&id);
+                    manager.warm_waiting.lock().unwrap().remove(&id);
                     continue;
                 }
                 if manager.warm_held(&id) || next_try.get(&id).is_some_and(|t| Instant::now() < *t) {
@@ -1299,16 +1368,16 @@ pub fn spawn_warm_keeper(manager: Arc<Manager>) {
                         drop(lease);
                         tracing::info!(model = %id, "warm engine is back");
                         wait.remove(&id);
-                        waiting.remove(&id);
+                        manager.warm_waiting.lock().unwrap().remove(&id);
                     }
-                    // Not enough free memory, or the gate is closed: not a fault, try again on the next tick.
-                    Err(LoadError::NoCapacity) => {
-                        if waiting.insert(id.clone()) {
-                            tracing::info!(model = %id, "warm engine waits for memory; the keeper never evicts another engine to make room");
+                    Err(e) if warm_wait_reason(&e).is_some() => {
+                        let reason = warm_wait_reason(&e).unwrap();
+                        if manager.warm_waiting.lock().unwrap().insert(id.clone(), reason.clone()).as_ref() != Some(&reason) {
+                            tracing::info!(model = %id, %reason, "warm engine waits");
                         }
                     }
-                    Err(LoadError::Deferred | LoadError::GateClosed(_) | LoadError::Preempted(_)) => {}
                     Err(e) => {
+                        manager.warm_waiting.lock().unwrap().remove(&id);
                         let secs = wait.entry(id.clone()).or_insert(5);
                         tracing::warn!(model = %id, error = %e, retry_in_secs = *secs, "warm engine did not start");
                         next_try.insert(id.clone(), Instant::now() + Duration::from_secs(*secs));
@@ -1490,6 +1559,38 @@ mod pressure_notice_tests {
         assert_eq!(title, "Cogitator has its video memory back");
         assert!(pressure_notice(&status(false, &[]), &mut told, &mut was_active).is_none());
         assert!(told.is_empty());
+    }
+
+    #[test]
+    fn configured_residents_and_warm_capacity_follow_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: Config = toml::from_str("data_dir = 'unused'\n[ledger]\ntotal_mb = 16384\nfloor_mb = 2900\n[[engines]]\nid = 'laya'\ncommand = 'unused'\nport = 8001\nmemory_mb = 7800\nresident = true\n[[engines]]\nid = 'guard'\ncommand = 'unused'\nport = 8002\nmemory_mb = 1300\nresident = true\n[[engines]]\nid = 'humanizer'\ncommand = 'unused'\nport = 8003\nmemory_mb = 3500\nwarm = true\n[[engines]]\nid = 'embeddings'\ncommand = 'unused'\nport = 8004\nmemory_mb = 1500\nwarm = true\n").unwrap();
+        cfg.data_dir = dir.path().to_path_buf();
+        let manager = Manager::new(&cfg);
+        let view = manager.view();
+        assert_eq!(view.residents_mb, 9100);
+        assert_eq!(view.reserved_mb, 9100);
+        assert_eq!(view.warm_unfit, ["humanizer"]);
+        let mut resident = cfg.engines[0].clone();
+        resident.id = "another-essential".into();
+        resident.port = 8005;
+        resident.memory_mb = 5000;
+        assert!(manager.register(resident));
+        let view = manager.view();
+        assert_eq!(view.residents_mb, 14100);
+        assert_eq!(view.reserved_mb, 14100);
+        assert_eq!(view.warm_unfit, ["embeddings", "humanizer"]);
+        assert_eq!(manager.ledger.lock().unwrap().plan("optional", 1, 0), Admission::NoCapacity);
+    }
+
+    #[test]
+    fn warm_wait_reasons_explain_each_retryable_skip() {
+        assert_eq!(warm_wait_reason(&LoadError::Deferred).as_deref(), Some("needs another engine evicted; the keeper never evicts"));
+        assert_eq!(warm_wait_reason(&LoadError::NoCapacity).as_deref(), Some("not enough memory; the keeper never evicts"));
+        assert_eq!(warm_wait_reason(&LoadError::GateClosed("game running".into())).as_deref(), Some("load gate is closed: game running"));
+        assert_eq!(warm_wait_reason(&LoadError::Preempted(5)), warm_wait_reason(&LoadError::Preempted(10)));
+        assert_ne!(warm_wait_reason(&LoadError::GateClosed("paused".into())), warm_wait_reason(&LoadError::GateClosed("game running".into())));
+        assert!(warm_wait_reason(&LoadError::StartFailed("missing executable".into())).is_none());
     }
 
     #[test]

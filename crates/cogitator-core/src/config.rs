@@ -361,6 +361,15 @@ pub struct SdModel {
     /// Sampler name sent with each job; unset, the server's default applies.
     #[serde(default)]
     pub sampler: Option<String>,
+    /// Custom noise schedule (`custom_sigmas`); a model's shipped schedule can require fixed sampling steps.
+    #[serde(default)]
+    pub sigmas: Option<Vec<f32>>,
+    /// Scheduler name; unset, the server's default applies.
+    #[serde(default)]
+    pub scheduler: Option<String>,
+    /// Whether this image model accepts reference images for edit jobs (`[[sd.models]] edit = true).
+    #[serde(default)]
+    pub edit: bool,
     /// Frames and frame rate for a video model when a job names none.
     #[serde(default)]
     pub frames: Option<u32>,
@@ -869,6 +878,9 @@ impl Config {
                 if !names.insert(m.name.as_str()) {
                     return Err(ConfigError::Invalid(format!("duplicate sd model {}", m.name)));
                 }
+                if m.sigmas.as_ref().is_some_and(|values| !(2..=1001).contains(&values.len()) || values.iter().any(|v| !v.is_finite() || *v < 0.0)) {
+                    return Err(ConfigError::Invalid(format!("sd model {} sigmas must contain 2 to 1001 finite non-negative values", m.name)));
+                }
             }
         }
         let mut ids = std::collections::HashSet::new();
@@ -1332,6 +1344,33 @@ name = \"a b\"
 memory_mb = 1
 ").validate().is_err());
         assert!(sd_config(MOSS).validate().is_ok());
+    }
+
+    #[test]
+    fn sd_models_parse_sampling_extras_and_default_to_no_edit_support() {
+        let cfg = sd_config(MOSS);
+        let model = &cfg.sd.as_ref().unwrap().models[0];
+        assert!(!model.edit);
+        assert_eq!(model.sigmas, None);
+        assert_eq!(model.scheduler, None);
+        let cfg = sd_config(&format!("{MOSS}sigmas = [1.0, 0.5, 0.0]\nscheduler = 'discrete'\nedit = true\n"));
+        cfg.validate().unwrap();
+        let model = &cfg.sd.as_ref().unwrap().models[0];
+        assert!(model.edit);
+        assert_eq!(model.sigmas, Some(vec![1.0, 0.5, 0.0]));
+        assert_eq!(model.scheduler.as_deref(), Some("discrete"));
+    }
+
+    #[test]
+    fn sd_sigmas_need_two_to_1001_finite_non_negative_values() {
+        for sigmas in ["[]", "[1.0]", "[-0.1, 0.0]", "[nan, 0.0]", "[inf, 0.0]", "[-inf, 0.0]"] {
+            let cfg = sd_config(&format!("{MOSS}sigmas = {sigmas}\n"));
+            assert!(cfg.validate().unwrap_err().to_string().contains("sigmas"));
+        }
+        for (count, valid) in [(2, true), (1001, true), (1002, false)] {
+            let sigmas = vec!["0.0"; count].join(", ");
+            assert_eq!(sd_config(&format!("{MOSS}sigmas = [{sigmas}]\n")).validate().is_ok(), valid);
+        }
     }
 
     #[test]

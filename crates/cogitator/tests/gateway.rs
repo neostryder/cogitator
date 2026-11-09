@@ -63,6 +63,79 @@ fn role(name: &str, chain: &[&str]) -> RoleConfig {
 }
 
 #[tokio::test]
+async fn media_edits_advertise_models_validate_inputs_and_return_downloads() {
+    use base64::Engine as _;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg: Config = toml::from_str("data_dir = 'unused'\n[sd]\ncommand = 'unused'\n[[sd.models]]\nname = 'editor'\nmemory_mb = 1000\nedit = true\nsteps = 8\nsigmas = [1.0, 0.5, 0.0]\nscheduler = 'discrete'\n[[sd.models]]\nname = 'creator'\nmemory_mb = 1000\n").unwrap();
+    cfg.data_dir = dir.path().to_path_buf();
+    cfg.add_sd_engines();
+    cfg.engines = cfg.engines.into_iter().map(|e| {
+        let mut fake = engine(&e.id, e.memory_mb, e.priority, e.idle_ttl_secs);
+        fake.health_path = e.health_path;
+        fake
+    }).collect();
+    cfg.validate().unwrap();
+    let port = cfg.engines[0].port;
+    let keys_path = dir.path().join("keys.json");
+    let mut keys = KeyStore::open(&keys_path).unwrap();
+    let key = keys.create("media-test", Scope::Infer).unwrap();
+    let manager = Manager::new(&cfg);
+    let state = gateway::app_state(manager.clone(), keys_path).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });
+    let client = reqwest::Client::new();
+    let models: Value = client.get(format!("{base}/api/v1/media/models?kind=image")).bearer_auth(&key).send().await.unwrap().json().await.unwrap();
+    assert_eq!(models, json!({"models": [{"name": "editor", "kind": "image", "engine": "sd", "edit": true}, {"name": "creator", "kind": "image", "engine": "sd", "edit": false}]}));
+    let models: Value = client.get(format!("{base}/api/v1/media/models?kind=video")).bearer_auth(&key).send().await.unwrap().json().await.unwrap();
+    assert_eq!(models, json!({"models": []}));
+    let path = format!("{base}/api/v1/media/jobs");
+    for (body, message) in [
+        (json!({"task": "edit", "prompt": "x", "images": ["aGk="]}), "edit jobs need an image-edit model; pick one with \"model\""),
+        (json!({"task": "edit", "prompt": "x", "model": "creator", "images": ["aGk="]}), "model creator cannot edit images"),
+        (json!({"task": "edit", "prompt": "x", "model": "editor", "images": ["!".repeat(3 * 1024 * 1024)]}), "images[0] must be valid base64 or a base64 data URL"),
+    ] {
+        let response = client.post(&path).bearer_auth(&key).json(&body).send().await.unwrap();
+        assert_eq!(response.status(), 400);
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["error"]["code"], "invalid_request");
+        assert_eq!(error["error"]["message"], message);
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(768u32.to_be_bytes());
+    png.extend(512u32.to_be_bytes());
+    let image = base64::engine::general_purpose::STANDARD.encode(png);
+    let response = client.post(&path).bearer_auth(&key).json(&json!({"task": "edit", "prompt": "a fox", "model": "editor", "images": [format!("data:image/png;base64,{image}"), "aGk="], "seed": 7})).send().await.unwrap();
+    assert_eq!(response.status(), 202);
+    let location = response.headers()["location"].to_str().unwrap().to_string();
+    let accepted: Value = response.json().await.unwrap();
+    assert_eq!(accepted["task"], "edit");
+    assert_eq!(accepted["state"], "queued");
+    assert_eq!(accepted["inputs"], 2);
+    assert!(accepted.get("images").is_none());
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let done = loop {
+        let job: Value = client.get(format!("{base}{location}")).bearer_auth(&key).send().await.unwrap().json().await.unwrap();
+        assert_ne!(job["state"], "failed", "{job}");
+        if job["state"] == "done" { break job; }
+        assert!(std::time::Instant::now() < until, "the edit job did not finish: {job}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(done["inputs"], 2);
+    assert!(done.get("images").is_none());
+    let sent: Value = client.get(format!("http://127.0.0.1:{port}/sdcpp/v1/last")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(sent["body"]["ref_images"], json!([image, "aGk="]));
+    assert_eq!((sent["body"]["width"].as_u64(), sent["body"]["height"].as_u64()), (Some(768), Some(512)));
+    assert_eq!(sent["body"]["sample_params"], json!({"sample_steps": 8, "custom_sigmas": [1.0, 0.5, 0.0], "scheduler": "discrete"}));
+    let download = client.get(format!("{base}{}", done["files"][0]["url"].as_str().unwrap())).bearer_auth(&key).send().await.unwrap();
+    assert_eq!(download.status(), 200);
+    assert_eq!(download.headers()["content-type"], "image/png");
+    assert!(download.bytes().await.unwrap().starts_with(b"\x89PNG"));
+    manager.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
 async fn media_similar_ranks_with_the_embed_role_and_validates_requests() {
     let h = start_with("similar-embed", vec![engine("vectors", 1000, 1, 600)], vec![role("embed-gemma2", &["vectors"])]).await;
     let path = format!("{}/api/v1/media/similar", h.base);

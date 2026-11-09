@@ -9,7 +9,7 @@ use crate::resolver::{self, HostBudget, PinRequest, ResolveError};
 use crate::manager::{Lease, LoadError, Manager, Probe};
 use crate::media::{MediaQueue, SubmitError};
 use axum::body::Body;
-use axum::extract::{Extension, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -137,7 +137,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/cogitator/governor", get(governor))
         .route("/v1/cogitator/installs", get(list_installs).post(request_install))
         .route("/v1/cogitator/app/{id}/{*path}", any(app_proxy))
-        .route("/api/v1/media/jobs", get(media_list).post(media_submit))
+        .route("/api/v1/media/jobs", get(media_list).post(media_submit).layer(DefaultBodyLimit::max(65 * 1024 * 1024)))
         .route("/api/v1/media/jobs/{id}", get(media_job))
         .route("/api/v1/media/jobs/{id}/cancel", post(media_cancel))
         .route("/api/v1/media/jobs/{id}/files/{index}", get(media_file))
@@ -597,7 +597,15 @@ async fn media_models(State(state): State<AppState>, Query(q): Query<HashMap<Str
     })
     .await
     .unwrap_or_default();
-    let models: Vec<_> = models.into_iter().filter(|m| kind.is_none_or(|k| m.kind == k)).collect();
+    let mut models: Vec<_> = models.into_iter().filter(|m| kind.is_none_or(|k| m.kind == k)).map(|m| json!(m)).collect();
+    if let Some(sd) = state.manager.sd_config() {
+        for m in &sd.models {
+            let model_kind = match m.kind { cogitator_core::config::SdKind::Image => "image", cogitator_core::config::SdKind::Video => "video" };
+            if kind.is_none_or(|k| model_kind == k) {
+                models.push(json!({"name": m.name, "kind": model_kind, "engine": "sd", "edit": m.edit}));
+            }
+        }
+    }
     Json(json!({"models": models})).into_response()
 }
 

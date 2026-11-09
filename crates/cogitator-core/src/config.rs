@@ -624,6 +624,7 @@ pub struct RoleConfig {
     pub degrade: Degrade,
     /// Send each request to the member with the fewest requests in flight instead of always trying the first.
     /// Ties keep the order of the chain, so the first member still wins when everything is idle.
+    /// Embedding requests use recent latency and split arrays of at least eight strings across matching fingerprints.
     #[serde(default)]
     pub spread: bool,
 }

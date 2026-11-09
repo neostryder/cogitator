@@ -29,6 +29,9 @@ use std::time::{Instant, SystemTime};
 const MAX_BODY: usize = 64 * 1024 * 1024;
 const MAX_UPLOAD: usize = 1024 * 1024 * 1024;
 
+#[path = "embedding_spread.rs"]
+mod embedding_spread;
+
 #[derive(Clone)]
 pub struct AppState {
     pub manager: Arc<Manager>,
@@ -44,6 +47,7 @@ pub struct AppState {
     pub profiles: Arc<crate::profiles::ProfileService>,
     samples: crate::samples::SampleService,
     access: Option<Arc<crate::access::Access>>,
+    embeddings: Arc<embedding_spread::Spread>,
 }
 
 impl AppState {
@@ -123,7 +127,7 @@ pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, 
     let installs = InstallQueue::open(manager.data_dir().to_path_buf(), installer::hf_endpoint())
         .with_registrar(Arc::new(move || registrar.register_installed()))
         .with_budget(Arc::new(move || budgeter.view().budget_mb));
-    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default(), media, sources, profiles, samples, access: None })
+    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default(), media, sources, profiles, samples, access: None, embeddings: Arc::default() })
 }
 
 pub fn router(state: AppState) -> Router {
@@ -435,6 +439,7 @@ async fn auth(State(state): State<AppState>, mut req: Request, next: Next, neede
         Ok((class, name)) => {
             let class = match req.headers().get(fleet::CLASS_HEADER).map(|v| v.as_bytes()) {
                 Some(b"low") => Class::Low,
+                Some(b"normal") if class == Class::Interactive => Class::Normal,
                 Some(b"interactive") if class == Class::Interactive => Class::Interactive,
                 _ => class,
             };
@@ -644,6 +649,10 @@ async fn media_model_preview(State(state): State<AppState>, Query(q): Query<Hash
 
 /// What each served model takes in and gives back, and the settings a client may offer for it (see `capabilities`).
 async fn capabilities(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(capabilities_document(&state))
+}
+
+fn capabilities_document(state: &AppState) -> serde_json::Value {
     let view = state.manager.view();
     let served: Vec<_> = view
         .models
@@ -662,7 +671,7 @@ async fn capabilities(State(state): State<AppState>) -> Json<serde_json::Value> 
     let catalog = cogitator_core::catalog::Catalog::for_data(state.manager.data_dir());
     let mut value = crate::capabilities::build(state.fleet.name(), &served, &state.manager.role_names(), &catalog);
     value["jobLedger"] = json!({"version": 1, "endpoint": "/api/v1/jobs", "snapshot": "/api/v1/jobs/{id}", "scope": "manage"});
-    Json(value)
+    value
 }
 
 /// For a tool that picks a model for a task: each engine here with what it is for, and each role with its chain.
@@ -1427,6 +1436,9 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
         return error(StatusCode::NOT_FOUND, "model_not_found", "no such model");
     }
     let remote = chain.iter().any(|m| split_member(m).1.is_some());
+    if parts.method == "POST" && parts.uri.path() == "/v1/embeddings" && state.manager.is_spread(&model) && !chain.is_empty() {
+        return embedding_spread::run(state, class, &parts, bytes, &model, chain, note).await;
+    }
     if remote || state.fleet.refuses_degrade(&model) || state.manager.is_spread(&model) {
         return proxy_chain(state, class, &parts, bytes, &model, chain, note).await;
     }

@@ -616,6 +616,8 @@ async fn normal_and_low_keys_cannot_raise_their_class_with_a_header() {
     }
     let lowered = h.client.post(format!("{}/v1/chat/completions", h.base)).bearer_auth(&h.interactive).header("x-cogitator-class", "low").json(&json!({"model": "b", "messages": []})).send().await.unwrap();
     assert_eq!(lowered.status(), 503);
+    let lowered = h.client.post(format!("{}/v1/chat/completions", h.base)).bearer_auth(&h.interactive).header("x-cogitator-class", "normal").json(&json!({"model": "b", "messages": []})).send().await.unwrap();
+    assert_eq!(lowered.status(), 503, "a normal request cannot use an interactive peer key to preempt work");
     assert!(h.manager.is_loaded("a"));
     drop(lease);
     h.finish().await;
@@ -697,6 +699,8 @@ async fn fleet_interactive_class_requires_an_interactive_peer_key() {
     assert!(!lease.is_preempted());
     peer.key = Some(far.interactive.clone());
     let interactive = node("preempt-fleet-interactive", "near", vec![], vec![], vec![peer]).await;
+    assert_eq!(interactive.chat("b@far", json!({})).await.status(), 503, "normal work keeps its class through an interactive peer key");
+    assert!(!lease.is_preempted());
     assert_eq!(interactive.chat_as(&interactive.interactive, "b@far").await.status(), 200);
     assert!(lease.is_preempted());
     drop(lease);
@@ -1113,6 +1117,108 @@ async fn a_role_falls_over_to_a_peer_and_says_where_it_was_served() {
     assert!(direct.headers().get("x-cogitator-degraded").is_none());
     near.finish().await;
     far.finish().await;
+}
+
+struct EmbeddingPeer {
+    config: cogitator_core::config::PeerConfig,
+    calls: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+async fn embedding_peer(name: &str, hash: &str, delay_ms: u64, barrier: std::sync::Arc<tokio::sync::Barrier>) -> EmbeddingPeer {
+    use axum::{Json, Router, routing::{get, post}};
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fingerprint = json!({"models": [{"id": "vectors", "kind": "embedding", "fingerprint": {"model": "vectors", "sha256": hash, "dimension": 768}}]});
+    let router = Router::new()
+        .route("/v1/models", get(|| async { Json(json!({"data": [{"id": "vectors"}]})) }))
+        .route("/v1/cogitator/capabilities", get(move || { let doc = fingerprint.clone(); async move { Json(doc) } }))
+        .route("/v1/embeddings", post({
+            let (calls, fail) = (calls.clone(), fail.clone());
+            move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                let (calls, fail, barrier) = (calls.clone(), fail.clone(), barrier.clone());
+                async move {
+                    let number = {
+                        let mut calls = calls.lock().unwrap();
+                        calls.push(json!({"body": body, "class": headers.get("x-cogitator-class").and_then(|h| h.to_str().ok()), "via": headers.get("x-cogitator-via").and_then(|h| h.to_str().ok())}));
+                        calls.len()
+                    };
+                    if number == 1 {
+                        tokio::time::timeout(Duration::from_secs(5), barrier.wait()).await.unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "busy"})));
+                    }
+                    let input = body["input"].as_array().cloned().unwrap_or_else(|| vec![body["input"].clone()]);
+                    let data: Vec<_> = input.iter().enumerate().rev().map(|(index, text)| json!({"object": "embedding", "index": index, "embedding": [text.as_str().unwrap().parse::<u64>().unwrap()]})).collect();
+                    (axum::http::StatusCode::OK, Json(json!({"object": "list", "model": "vectors", "data": data, "usage": {"prompt_tokens": input.len(), "total_tokens": input.len() * 2}})))
+                }
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    EmbeddingPeer { config: cogitator_core::config::PeerConfig { name: name.into(), url, urls: Vec::new(), key: None, key_file: None }, calls, fail, server }
+}
+
+#[tokio::test]
+async fn embedding_spread_splits_in_parallel_preserves_order_retries_and_excludes_other_weights() {
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let a = embedding_peer("a", "same", 100, barrier.clone()).await;
+    let b = embedding_peer("b", "same", 1, barrier.clone()).await;
+    let different = embedding_peer("different", "other", 0, barrier).await;
+    let pool = RoleConfig { spread: true, ..role("embed", &["vectors@a", "vectors@b", "vectors@different"]) };
+    let h = node("embedding-spread", "front", vec![], vec![pool], vec![a.config.clone(), b.config.clone(), different.config.clone()]).await;
+    wait_for_peer_models(&h, "vectors@a").await;
+    wait_for_peer_models(&h, "vectors@b").await;
+    wait_for_peer_models(&h, "vectors@different").await;
+    let bulk = json!({"model": "embed", "input": (0..8).map(|i| i.to_string()).collect::<Vec<_>>(), "encoding_format": "float", "dimensions": 768});
+    let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-cogitator-host"], "a,b");
+    assert_eq!(response.headers()["x-cogitator-model"], "vectors");
+    assert_eq!(response.headers()["x-cogitator-chain-position"], "1/3,2/3");
+    let answer: Value = response.json().await.unwrap();
+    assert_eq!(answer["model"], "embed");
+    assert_eq!(answer["usage"], json!({"prompt_tokens": 8, "total_tokens": 16}));
+    for (i, row) in answer["data"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(row["index"], i);
+        assert_eq!(row["embedding"], json!([i]));
+    }
+    for peer in [&a, &b] {
+        let calls = peer.calls.lock().unwrap();
+        assert_eq!(calls[0]["body"]["input"].as_array().unwrap().len(), 4);
+        assert_eq!(calls[0]["body"]["model"], "vectors");
+        assert_eq!(calls[0]["body"]["dimensions"], 768);
+        assert_eq!(calls[0]["class"], "low");
+        assert_eq!(calls[0]["via"], "front");
+    }
+    let single = json!({"model": "embed", "input": "9"});
+    let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&single).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-cogitator-host"], "b");
+    a.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-cogitator-host"], "b");
+    let answer: Value = response.json().await.unwrap();
+    assert_eq!(answer["data"].as_array().unwrap().len(), 8);
+    assert_eq!(answer["usage"], json!({"prompt_tokens": 8, "total_tokens": 16}));
+    for (i, row) in answer["data"].as_array().unwrap().iter().enumerate() { assert_eq!(row["embedding"], json!([i])); }
+    assert!(b.calls.lock().unwrap().iter().all(|call| call["class"] == "low"));
+    assert_eq!(a.calls.lock().unwrap().len(), 2);
+    assert_eq!(b.calls.lock().unwrap().len(), 4);
+    assert!(different.calls.lock().unwrap().is_empty());
+    b.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+    assert_eq!(response.status(), 503);
+    assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], "embedding_chunk_failed");
+    assert_eq!(a.calls.lock().unwrap().len(), 2, "the failed member stays out during cooldown");
+    assert!(different.calls.lock().unwrap().is_empty());
+    h.finish().await;
+    for peer in [a, b, different] { peer.server.abort(); }
 }
 
 #[test]

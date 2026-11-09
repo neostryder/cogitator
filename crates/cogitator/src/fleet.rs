@@ -33,6 +33,8 @@ struct PeerState {
     ledger: Option<Value>,
     checked: Option<Instant>,
     capabilities: Option<Value>,
+    capabilities_generation: u64,
+    capabilities_failed: Option<Instant>,
 }
 
 pub struct Peer {
@@ -59,6 +61,11 @@ impl Peer {
 
     pub(crate) fn capabilities(&self) -> Option<Value> {
         self.state.lock().unwrap().capabilities.clone()
+    }
+
+    pub(crate) fn spread_capabilities(&self) -> (Option<Value>, u64, bool) {
+        let s = self.state.lock().unwrap();
+        (s.capabilities.clone(), s.capabilities_generation, s.checked.is_none() || s.capabilities_failed.is_some_and(|t| t.elapsed() < POLL_EVERY))
     }
 
     /// Fires each time the peer is marked down. A request in flight to a machine that vanished (power cut, cable pulled) gets
@@ -253,7 +260,13 @@ impl Fleet {
             Err(_) => None,
         };
         let mut s = peer.state.lock().unwrap();
-        s.capabilities = capabilities;
+        if let Some(capabilities) = capabilities {
+            s.capabilities = Some(capabilities);
+            s.capabilities_generation += 1;
+            s.capabilities_failed = None;
+        } else {
+            s.capabilities_failed = Some(Instant::now());
+        }
         let was_down = s.down;
         s.checked = Some(Instant::now());
         match result {
@@ -430,7 +443,15 @@ pub fn with_defaults(content_type: Option<&str>, body: &Bytes, defaults: &std::c
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Fleet, ForwardError, POLL_EVERY, Peer, PeerState, should_fail_over, with_defaults, with_model};
+    use axum::body::Bytes;
+    use axum::http::Method;
+    use cogitator_core::keys::Class;
+    use serde_json::{Value, json};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tokio::sync::watch;
 
     #[tokio::test]
     async fn a_forward_stops_waiting_when_its_peer_is_marked_down() {
@@ -465,6 +486,41 @@ mod tests {
         fleet.mark_down(&peer, "test");
         let out = fleet.forward(&peer, Method::POST, "/v1/models", None, Bytes::new(), Class::Normal).await;
         assert!(matches!(out, Err(ForwardError::PeerDown)));
+    }
+
+    #[tokio::test]
+    async fn capability_polls_keep_the_last_good_document_and_advance_its_generation() {
+        use axum::{Json, Router, response::IntoResponse, routing::get};
+        let document = Arc::new(Mutex::new(Some(json!({"models": [{"id": "vectors"}]}))));
+        let router = Router::new().route("/v1/models", get(|| async { Json(json!({"data": []})) }))
+            .route("/v1/cogitator/capabilities", get({
+                let document = document.clone();
+                move || {
+                    let document = document.lock().unwrap().clone();
+                    async move { match document { Some(doc) => Json(doc).into_response(), None => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response() } }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let peer = Peer { name: "peer".into(), urls: vec![url], active: AtomicUsize::new(0), key: None, state: Mutex::new(PeerState::default()), down_epoch: watch::channel(0).0 };
+        let fleet = Fleet::solo("here");
+        assert!(peer.spread_capabilities().2);
+        fleet.poll(&peer).await;
+        let (first, generation, pending) = peer.spread_capabilities();
+        assert!(first.is_some());
+        assert_eq!(generation, 1);
+        assert!(!pending);
+        *document.lock().unwrap() = None;
+        fleet.poll(&peer).await;
+        assert_eq!(peer.capabilities(), first);
+        assert_eq!(peer.spread_capabilities(), (first.clone(), generation, true));
+        peer.state.lock().unwrap().capabilities_failed = Some(Instant::now() - POLL_EVERY);
+        assert!(!peer.spread_capabilities().2);
+        *document.lock().unwrap() = Some(json!({"models": [{"id": "replacement"}]}));
+        fleet.poll(&peer).await;
+        assert_eq!(peer.spread_capabilities(), (document.lock().unwrap().clone(), 2, false));
+        server.abort();
     }
 
     #[test]

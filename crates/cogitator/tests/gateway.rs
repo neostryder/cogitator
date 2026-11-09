@@ -59,7 +59,7 @@ async fn start(tag: &str, engines: Vec<EngineConfig>) -> Harness {
 }
 
 fn role(name: &str, chain: &[&str]) -> RoleConfig {
-    RoleConfig { name: name.into(), chain: chain.iter().map(|c| c.to_string()).collect(), degrade: Default::default(), spread: false, spread_timeout_secs: 120 }
+    RoleConfig { name: name.into(), chain: chain.iter().map(|c| c.to_string()).collect(), degrade: Default::default(), spread: false, spread_timeout_secs: 120, trust_unhashed: false }
 }
 
 #[tokio::test]
@@ -1122,7 +1122,9 @@ async fn a_role_falls_over_to_a_peer_and_says_where_it_was_served() {
 struct EmbeddingPeer {
     config: cogitator_core::config::PeerConfig,
     calls: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
-    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fail: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<usize>>>,
+    capabilities: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
+    barrier: std::sync::Arc<tokio::sync::Barrier>,
     reply: std::sync::Arc<std::sync::Mutex<EmbeddingReply>>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -1133,19 +1135,34 @@ struct EmbeddingReply {
     stall: bool,
     stall_body: bool,
     raw: Option<(u16, String, String)>,
+    dimensions: usize,
+    usage: Option<Value>,
 }
 
-async fn embedding_peer(name: &str, hash: &str, delay_ms: u64, barrier: std::sync::Arc<tokio::sync::Barrier>) -> EmbeddingPeer {
+async fn embedding_peer(name: &str, hash: &str, delay_ms: u64) -> EmbeddingPeer {
+    embedding_peer_with_barrier(name, hash, delay_ms, 1).await
+}
+
+async fn embedding_peer_with_barrier(name: &str, hash: &str, delay_ms: u64, parties: usize) -> EmbeddingPeer {
     use axum::{Json, Router, response::IntoResponse, routing::{get, post}};
     let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let reply = std::sync::Arc::new(std::sync::Mutex::new(EmbeddingReply { model: "vectors".into(), stall: false, stall_body: false, raw: None }));
+    let fail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(parties));
+
+    let reply = std::sync::Arc::new(std::sync::Mutex::new(EmbeddingReply { model: "vectors".into(), stall: false, stall_body: false, raw: None, dimensions: 1, usage: None }));
     let fingerprint = json!({"models": [{"id": "vectors", "kind": "embedding", "fingerprint": {"model": "vectors", "sha256": hash, "dimension": 768}}], "roles": [{"id": "peer-embed", "chain": ["vectors"]}]});
+    let capabilities = std::sync::Arc::new(std::sync::Mutex::new(Some(fingerprint)));
     let router = Router::new()
         .route("/v1/models", get(|| async { Json(json!({"data": [{"id": "vectors"}]})) }))
-        .route("/v1/cogitator/capabilities", get(move || { let doc = fingerprint.clone(); async move { Json(doc) } }))
+        .route("/v1/cogitator/capabilities", get({
+            let capabilities = capabilities.clone();
+            move || {
+                let doc = capabilities.lock().unwrap().clone();
+                async move { match doc { Some(doc) => Json(doc).into_response(), None => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response() } }
+            }
+        }))
         .route("/v1/embeddings", post({
-            let (calls, fail, reply) = (calls.clone(), fail.clone(), reply.clone());
+            let (calls, fail, reply, barrier) = (calls.clone(), fail.clone(), reply.clone(), barrier.clone());
             move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
                 let (calls, fail, reply, barrier) = (calls.clone(), fail.clone(), reply.clone(), barrier.clone());
                 async move {
@@ -1154,20 +1171,21 @@ async fn embedding_peer(name: &str, hash: &str, delay_ms: u64, barrier: std::syn
                         calls.push(json!({"body": body, "class": headers.get("x-cogitator-class").and_then(|h| h.to_str().ok()), "via": headers.get("x-cogitator-via").and_then(|h| h.to_str().ok())}));
                         calls.len()
                     };
+                    let fail_this_request = fail.lock().unwrap().contains(&number);
+                    let reply = reply.lock().unwrap().clone();
                     if number == 1 {
                         tokio::time::timeout(Duration::from_secs(5), barrier.wait()).await.unwrap();
                     }
-                    let reply = reply.lock().unwrap().clone();
                     if reply.stall { std::future::pending::<()>().await; }
                     if reply.stall_body {
                         let body = axum::body::Body::from_stream(futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>());
                         return axum::http::Response::builder().header("x-cogitator-model", &reply.model).body(body).unwrap();
                     }
                     if let Some((status, content_type, body)) = reply.raw {
-                        return axum::http::Response::builder().status(status).header("content-type", content_type).header("x-cogitator-model", &reply.model).header("x-cogitator-retry", "later").body(axum::body::Body::from(body)).unwrap();
+                        return axum::http::Response::builder().status(status).header("content-type", content_type).header("x-cogitator-model", &reply.model).header("x-cogitator-retry", "later").header("x-cogitator-error", "upstream").header("retry-after", "7").body(axum::body::Body::from(body)).unwrap();
                     }
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    if fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    if fail_this_request {
                         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "busy"}))).into_response();
                     }
                     let input = body["input"].as_array().cloned().unwrap_or_else(|| vec![body["input"].clone()]);
@@ -1176,32 +1194,40 @@ async fn embedding_peer(name: &str, hash: &str, delay_ms: u64, barrier: std::syn
                         let embedding = if body["encoding_format"] == "base64" {
                             use base64::Engine as _;
                             json!(base64::engine::general_purpose::STANDARD.encode((number as f32).to_le_bytes()))
-                        } else { json!([number]) };
+                        } else { json!(vec![number; reply.dimensions]) };
                         json!({"object": "embedding", "index": index, "embedding": embedding})
                     }).collect();
-                    ([("x-cogitator-model", reply.model)], Json(json!({"object": "list", "model": "vectors", "data": data, "usage": {"prompt_tokens": input.len(), "total_tokens": input.len() * 2}}))).into_response()
+                    let usage = reply.usage.unwrap_or_else(|| json!({"prompt_tokens": input.len(), "total_tokens": input.len() * 2}));
+                    let mut answer = json!({"object": "list", "model": "vectors", "data": data});
+                    if !usage.is_null() { answer["usage"] = usage; }
+                    ([("x-cogitator-model", reply.model)], Json(answer)).into_response()
                 }
             }
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    EmbeddingPeer { config: cogitator_core::config::PeerConfig { name: name.into(), url, urls: Vec::new(), key: None, key_file: None }, calls, fail, reply, server }
+    EmbeddingPeer { config: cogitator_core::config::PeerConfig { name: name.into(), url, urls: Vec::new(), key: None, key_file: None }, calls, fail, capabilities, barrier, reply, server }
 }
 
 #[tokio::test]
 async fn embedding_spread_splits_in_parallel_preserves_order_retries_and_excludes_other_weights() {
-    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
-    let a = embedding_peer("a", "same", 100, barrier.clone()).await;
-    let b = embedding_peer("b", "same", 1, barrier.clone()).await;
-    let different = embedding_peer("different", "other", 0, barrier).await;
+
+    let a = embedding_peer_with_barrier("a", "same", 100, 2).await;
+    let b = embedding_peer_with_barrier("b", "same", 1, 2).await;
+    let different = embedding_peer("different", "other", 0).await;
     let pool = RoleConfig { spread: true, ..role("embed", &["vectors@a", "vectors@b", "vectors@different"]) };
     let h = node("embedding-spread", "front", vec![], vec![pool], vec![a.config.clone(), b.config.clone(), different.config.clone()]).await;
     wait_for_peer_models(&h, "vectors@a").await;
     wait_for_peer_models(&h, "vectors@b").await;
     wait_for_peer_models(&h, "vectors@different").await;
     let bulk = json!({"model": "embed", "input": (0..8).map(|i| i.to_string()).collect::<Vec<_>>(), "encoding_format": "float", "dimensions": 768});
-    let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+    let pending = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send();
+    let release = async {
+        tokio::time::timeout(Duration::from_secs(5), async { a.barrier.wait().await; b.barrier.wait().await; }).await.unwrap();
+    };
+    let (response, _) = tokio::join!(pending, release);
+    let response = response.unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["x-cogitator-host"], "a,b");
     assert_eq!(response.headers()["x-cogitator-model"], "vectors");
@@ -1225,7 +1251,7 @@ async fn embedding_spread_splits_in_parallel_preserves_order_retries_and_exclude
     let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&single).send().await.unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["x-cogitator-host"], "b");
-    a.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    a.fail.lock().unwrap().insert(2);
     let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["x-cogitator-host"], "b");
@@ -1237,10 +1263,10 @@ async fn embedding_spread_splits_in_parallel_preserves_order_retries_and_exclude
     assert_eq!(a.calls.lock().unwrap().len(), 2);
     assert_eq!(b.calls.lock().unwrap().len(), 4);
     assert!(different.calls.lock().unwrap().is_empty());
-    b.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    b.fail.lock().unwrap().insert(5);
     let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
     assert_eq!(response.status(), 503);
-    assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], "embedding_chunk_failed");
+    assert_eq!(response.json::<Value>().await.unwrap()["error"], "busy");
     assert_eq!(a.calls.lock().unwrap().len(), 2, "the failed member stays out during cooldown");
     assert!(different.calls.lock().unwrap().is_empty());
     h.finish().await;
@@ -1249,9 +1275,9 @@ async fn embedding_spread_splits_in_parallel_preserves_order_retries_and_exclude
 
 #[tokio::test]
 async fn embedding_spread_relays_unsplit_responses_unchanged() {
-    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(1));
-    let a = embedding_peer("a", "same", 0, barrier.clone()).await;
-    let b = embedding_peer("b", "same", 0, barrier).await;
+
+    let a = embedding_peer("a", "same", 0).await;
+    let b = embedding_peer("b", "same", 0).await;
     let raw = "{ \"model\": \"upstream\", \"data\": [], \"usage\": {} }\n";
     for peer in [&a, &b] { peer.reply.lock().unwrap().raw = Some((201, "application/json; charset=utf-8".into(), raw.into())); }
     let chain = &["vectors@a", "vectors@b"];
@@ -1262,26 +1288,28 @@ async fn embedding_spread_relays_unsplit_responses_unchanged() {
         let mut answers = Vec::new();
         for role in ["plain", model] {
             let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&json!({"model": role, "input": input})).send().await.unwrap();
-            answers.push((response.status(), response.headers()["content-type"].clone(), response.headers()["x-cogitator-retry"].clone(), response.bytes().await.unwrap()));
+            answers.push((response.status(), response.headers()["content-type"].clone(), response.headers()["x-cogitator-retry"].clone(), response.headers()["x-cogitator-error"].clone(), response.headers()["retry-after"].clone(), response.bytes().await.unwrap()));
         }
         assert_eq!(answers[0], answers[1]);
         assert_eq!(answers[1].0, 201);
-        assert_eq!(answers[1].3, raw);
+        assert_eq!(answers[1].3, "upstream");
+        assert_eq!(answers[1].4, "7");
+        assert_eq!(answers[1].5, raw);
     }
     h.finish().await;
     for peer in [a, b] { peer.server.abort(); }
 }
 
 #[tokio::test]
-async fn embedding_spread_relays_empty_token_and_uncountable_inputs() {
-    let peer = embedding_peer("a", "same", 0, std::sync::Arc::new(tokio::sync::Barrier::new(1))).await;
-    let other = embedding_peer("b", "same", 0, std::sync::Arc::new(tokio::sync::Barrier::new(1))).await;
+async fn embedding_spread_relays_token_and_uncountable_inputs() {
+    let peer = embedding_peer("a", "same", 0).await;
+    let other = embedding_peer("b", "same", 0).await;
     let raw = "{ \"model\": \"vectors\", \"data\": [] }\n";
     for member in [&peer, &other] { member.reply.lock().unwrap().raw = Some((200, "application/json; charset=utf-8".into(), raw.into())); }
     let pool = RoleConfig { spread: true, ..role("embed", &["vectors@a", "vectors@b"]) };
     let h = node("embedding-inputs", "front", vec![], vec![pool], vec![peer.config.clone(), other.config.clone()]).await;
     for id in ["vectors@a", "vectors@b"] { wait_for_peer_models(&h, id).await; }
-    for input in [json!([]), json!([1, 2, 3, 4, 5, 6, 7, 8]), json!([[1, 2], [3]]), json!({"text": "1"}), json!(42), Value::Null] {
+    for input in [json!([1, 2, 3]), json!([1, 2, 3, 4, 5, 6, 7, 8]), json!({"text": "1"}), json!(42), Value::Null] {
         let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&json!({"model": "embed", "input": input})).send().await.unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(response.headers()["content-type"], "application/json; charset=utf-8");
@@ -1296,9 +1324,9 @@ async fn embedding_spread_relays_empty_token_and_uncountable_inputs() {
 #[tokio::test]
 async fn embedding_spread_retries_a_different_served_model_and_cools_the_member() {
     for all_wrong in [false, true] {
-        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
-        let a = embedding_peer("a", "same", 0, barrier.clone()).await;
-        let b = embedding_peer("b", "same", 0, barrier).await;
+
+        let a = embedding_peer("a", "same", 0).await;
+        let b = embedding_peer("b", "same", 0).await;
         a.reply.lock().unwrap().model = "fallback".into();
         if all_wrong { b.reply.lock().unwrap().model = "fallback".into(); }
         let pool = RoleConfig { spread: true, ..role("embed", &["vectors@a", "vectors@b"]) };
@@ -1328,9 +1356,9 @@ async fn embedding_spread_retries_a_different_served_model_and_cools_the_member(
 #[tokio::test]
 async fn embedding_spread_times_out_stalled_headers_and_bodies_and_retries() {
     for (stall_body, all_stalled) in [(false, false), (true, false), (false, true)] {
-        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
-        let a = embedding_peer("a", "same", 0, barrier.clone()).await;
-        let b = embedding_peer("b", "same", 0, barrier).await;
+
+        let a = embedding_peer("a", "same", 0).await;
+        let b = embedding_peer("b", "same", 0).await;
         {
             let mut reply = a.reply.lock().unwrap();
             reply.stall = !stall_body;
@@ -1366,9 +1394,9 @@ async fn embedding_spread_times_out_stalled_headers_and_bodies_and_retries() {
 #[tokio::test]
 async fn embedding_spread_reassembles_base64_vectors_in_input_order() {
     use base64::Engine as _;
-    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
-    let a = embedding_peer("a", "same", 20, barrier.clone()).await;
-    let b = embedding_peer("b", "same", 0, barrier).await;
+
+    let a = embedding_peer("a", "same", 20).await;
+    let b = embedding_peer("b", "same", 0).await;
     let pool = RoleConfig { spread: true, ..role("embed", &["peer-embed@a", "vectors@b"]) };
     let h = node("embedding-base64", "front", vec![], vec![pool], vec![a.config.clone(), b.config.clone()]).await;
     for id in ["vectors@a", "vectors@b"] { wait_for_peer_models(&h, id).await; }
@@ -1385,6 +1413,235 @@ async fn embedding_spread_reassembles_base64_vectors_in_input_order() {
     for peer in [&a, &b] { assert_eq!(peer.calls.lock().unwrap()[0]["body"]["encoding_format"], "base64"); }
     h.finish().await;
     for peer in [a, b] { peer.server.abort(); }
+}
+
+#[tokio::test]
+async fn embedding_spread_rejects_empty_and_nested_inputs_before_forwarding() {
+    let peer = embedding_peer("a", "same", 0).await;
+    let pool = RoleConfig { spread: true, ..role("embed", &["vectors@a"]) };
+    let h = node("embedding-invalid-input", "front", vec![], vec![pool], vec![peer.config.clone()]).await;
+    for input in [json!([]), json!([[1, 2], [3]]), json!([["a"], ["b"]])] {
+        let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&json!({"model": "embed", "input": input})).send().await.unwrap();
+        assert_eq!(response.status(), 400);
+        let answer: Value = response.json().await.unwrap();
+        assert_eq!(answer["error"]["code"], "bad_request");
+        assert!(answer["error"]["message"].is_string());
+    }
+    assert!(peer.calls.lock().unwrap().is_empty());
+    h.finish().await;
+    peer.server.abort();
+}
+
+#[tokio::test]
+async fn embedding_spread_falls_back_without_hashes_or_while_capabilities_are_pending() {
+    for missing_document in [false, true] {
+        let a = embedding_peer("a", "", 0).await;
+        let b = embedding_peer("b", "", 0).await;
+        if missing_document {
+            *a.capabilities.lock().unwrap() = None;
+            *b.capabilities.lock().unwrap() = None;
+        } else {
+            for peer in [&a, &b] { peer.capabilities.lock().unwrap().as_mut().unwrap()["models"][0]["fingerprint"]["sha256"] = Value::Null; }
+        }
+        let pool = RoleConfig { spread: true, ..role("embed", &["vectors@a", "vectors@b"]) };
+        let h = node("embedding-fallback", "front", vec![], vec![pool], vec![a.config.clone(), b.config.clone()]).await;
+        for id in ["vectors@a", "vectors@b"] { wait_for_peer_models(&h, id).await; }
+        let bulk = json!({"model": "embed", "input": (0..8).map(|i| i.to_string()).collect::<Vec<_>>()});
+        let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["x-cogitator-host"], "a");
+        assert_eq!(response.json::<Value>().await.unwrap()["model"], "vectors");
+        assert_eq!(a.calls.lock().unwrap().len(), 1);
+        assert!(b.calls.lock().unwrap().is_empty());
+        h.finish().await;
+        for peer in [a, b] { peer.server.abort(); }
+    }
+}
+
+#[tokio::test]
+async fn embedding_spread_relays_client_errors_without_retry_or_cooldown() {
+    let a = embedding_peer("a", "same", 0).await;
+    let b = embedding_peer("b", "same", 0).await;
+    let pool = RoleConfig { spread: true, ..role("embed", &["vectors@a", "vectors@b"]) };
+    let h = node("embedding-client-error", "front", vec![], vec![pool], vec![a.config.clone(), b.config.clone()]).await;
+    for id in ["vectors@a", "vectors@b"] { wait_for_peer_models(&h, id).await; }
+    let bulk = json!({"model": "embed", "input": (0..8).map(|i| i.to_string()).collect::<Vec<_>>()});
+    for status in [400, 404, 422, 429] {
+        let raw = format!(" engine says {status}\n");
+        for peer in [&a, &b] { peer.reply.lock().unwrap().raw = Some((status, "text/plain".into(), raw.clone())); }
+        let before: Vec<_> = [&a, &b].iter().map(|p| p.calls.lock().unwrap().len()).collect();
+        let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["retry-after"], "7");
+        assert_eq!(response.bytes().await.unwrap(), raw);
+        for (peer, before) in [&a, &b].iter().zip(before) { assert_eq!(peer.calls.lock().unwrap().len(), before + 1); }
+        for peer in [&a, &b] { peer.reply.lock().unwrap().raw = None; }
+        let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["x-cogitator-host"], "a,b");
+    }
+    h.finish().await;
+    for peer in [a, b] { peer.server.abort(); }
+}
+
+#[tokio::test]
+async fn embedding_spread_skips_peer_key_errors_for_one_request_and_records_retries() {
+    let a = embedding_peer("a", "same", 0).await;
+    let b = embedding_peer("b", "same", 0).await;
+    let pool = RoleConfig { spread: true, ..role("embed", &["vectors@a", "vectors@b"]) };
+    let h = node("embedding-peer-key", "front", vec![], vec![pool], vec![a.config.clone(), b.config.clone()]).await;
+    for id in ["vectors@a", "vectors@b"] { wait_for_peer_models(&h, id).await; }
+    let bulk = json!({"model": "embed", "input": (0..8).map(|i| i.to_string()).collect::<Vec<_>>()});
+    for status in [401, 403] {
+        a.reply.lock().unwrap().raw = Some((status, "text/plain".into(), "wrong peer key\n".into()));
+        let before = a.calls.lock().unwrap().len();
+        let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["x-cogitator-host"], "b");
+        assert_eq!(a.calls.lock().unwrap().len(), before + 1);
+        let activity: Value = h.client.get(format!("{}/api/v1/activity", h.base)).bearer_auth(&h.manage).send().await.unwrap().json().await.unwrap();
+        assert!(activity["recent"][0]["tried"].as_array().unwrap().iter().any(|value| value.as_str().unwrap().contains(&status.to_string())));
+        a.reply.lock().unwrap().raw = None;
+        let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["x-cogitator-host"], "a,b");
+    }
+    h.finish().await;
+    for peer in [a, b] { peer.server.abort(); }
+}
+
+#[tokio::test]
+async fn embedding_spread_retries_elastic_503_without_cooldown() {
+    let a = embedding_peer("a", "same", 0).await;
+    let b = embedding_peer("b", "same", 0).await;
+    a.capabilities.lock().unwrap().as_mut().unwrap()["models"][0]["elastic"] = json!(true);
+    a.reply.lock().unwrap().raw = Some((503, "text/plain".into(), "stepped aside\n".into()));
+    let pool = RoleConfig { spread: true, ..role("embed", &["vectors@a", "vectors@b"]) };
+    let h = node("embedding-elastic", "front", vec![], vec![pool], vec![a.config.clone(), b.config.clone()]).await;
+    for id in ["vectors@a", "vectors@b"] { wait_for_peer_models(&h, id).await; }
+    let bulk = json!({"model": "embed", "input": (0..8).map(|i| i.to_string()).collect::<Vec<_>>()});
+    let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-cogitator-host"], "b");
+    a.reply.lock().unwrap().raw = None;
+    let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-cogitator-host"], "a,b");
+    assert_eq!(a.calls.lock().unwrap().len(), 2);
+    h.finish().await;
+    for peer in [a, b] { peer.server.abort(); }
+}
+
+#[tokio::test]
+async fn embedding_spread_refuse_uses_only_chain_position_one() {
+    let a = embedding_peer("a", "same", 0).await;
+    let b = embedding_peer("b", "same", 0).await;
+    let pool = RoleConfig { spread: true, ..refusing("embed", &["vectors@a", "vectors@b"]) };
+    let h = node("embedding-refuse", "front", vec![], vec![pool], vec![a.config.clone(), b.config.clone()]).await;
+    for id in ["vectors@a", "vectors@b"] { wait_for_peer_models(&h, id).await; }
+    let bulk = json!({"model": "embed", "input": (0..8).map(|i| i.to_string()).collect::<Vec<_>>()});
+    let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-cogitator-chain-position"], "1/2");
+    assert_eq!(response.json::<Value>().await.unwrap()["model"], "vectors");
+    a.reply.lock().unwrap().raw = Some((403, "text/plain".into(), "peer key rejected\n".into()));
+    let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+    assert_eq!(response.status(), 403);
+    assert_eq!(response.bytes().await.unwrap(), "peer key rejected\n");
+    assert!(b.calls.lock().unwrap().is_empty());
+    h.finish().await;
+    for peer in [a, b] { peer.server.abort(); }
+}
+
+#[tokio::test]
+async fn embedding_spread_cools_the_member_whose_vectors_disagree_with_chunk_zero() {
+    let a = embedding_peer("a", "same", 0).await;
+    let b = embedding_peer("b", "same", 0).await;
+    b.reply.lock().unwrap().dimensions = 2;
+    let pool = RoleConfig { spread: true, ..role("embed", &["vectors@a", "vectors@b"]) };
+    let h = node("embedding-dimension", "front", vec![], vec![pool], vec![a.config.clone(), b.config.clone()]).await;
+    for id in ["vectors@a", "vectors@b"] { wait_for_peer_models(&h, id).await; }
+    let bulk = json!({"model": "embed", "input": (0..8).map(|i| i.to_string()).collect::<Vec<_>>()});
+    let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+    assert_eq!(response.status(), 502);
+    assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], "embedding_dimension_mismatch");
+    b.reply.lock().unwrap().dimensions = 1;
+    let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-cogitator-host"], "a");
+    assert_eq!(b.calls.lock().unwrap().len(), 1);
+    h.finish().await;
+    for peer in [a, b] { peer.server.abort(); }
+}
+
+#[tokio::test]
+async fn embedding_spread_unsplit_prefers_the_member_with_fewer_requests_in_flight() {
+    let a = embedding_peer_with_barrier("a", "same", 0, 2).await;
+    let b = embedding_peer("b", "same", 0).await;
+    let pool = RoleConfig { spread: true, ..role("embed", &["vectors@a", "vectors@b"]) };
+    let h = node("embedding-in-flight", "front", vec![], vec![pool], vec![a.config.clone(), b.config.clone()]).await;
+    for id in ["vectors@a", "vectors@b"] { wait_for_peer_models(&h, id).await; }
+    let single = json!({"model": "embed", "input": "1"});
+    let first = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&single).send();
+    let second = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while a.calls.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
+            let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&single).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["x-cogitator-host"], "b");
+            a.barrier.wait().await;
+        }).await.unwrap();
+    };
+    let (first, _) = tokio::join!(first, second);
+    assert_eq!(first.unwrap().headers()["x-cogitator-host"], "a");
+    h.finish().await;
+    for peer in [a, b] { peer.server.abort(); }
+}
+
+#[tokio::test]
+async fn embedding_spread_local_client_errors_preserve_bytes_and_do_not_retry() {
+    let mut a = engine("embed-gemma2", 500, 1, 600);
+    let mut b = engine("b", 500, 1, 600);
+    for engine in [&mut a, &mut b] { engine.args.push("--embedding".into()); }
+    let pool = RoleConfig { spread: true, trust_unhashed: true, ..role("embed", &["embed-gemma2", "b"]) };
+    let port = a.port;
+    let h = start_with("embedding-local-client-error", vec![a, b], vec![pool]).await;
+    let single = json!({"model": "embed", "input": "wrong prefix"});
+    for attempt in 0..2 {
+        let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&single).send().await.unwrap();
+        assert_eq!(response.status(), 400);
+        let direct = h.client.post(format!("http://127.0.0.1:{port}/v1/embeddings")).json(&json!({"model": "embed-gemma2", "input": "wrong prefix"})).send().await.unwrap();
+        assert_eq!(response.bytes().await.unwrap(), direct.bytes().await.unwrap());
+        assert!(!h.manager.loaded_ids().iter().any(|id| id == "b"));
+        let activity: Value = h.client.get(format!("{}/api/v1/activity", h.base)).bearer_auth(&h.manage).send().await.unwrap().json().await.unwrap();
+        assert_eq!(activity["recent"][0]["woke"], attempt == 0);
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn embedding_spread_local_chunks_accept_missing_usage_and_record_wakes() {
+    let mut a = engine("a", 500, 1, 600);
+    let mut b = engine("b", 500, 1, 600);
+    for engine in [&mut a, &mut b] { engine.args.push("--embedding".into()); }
+    let pool = RoleConfig { spread: true, trust_unhashed: true, ..role("embed", &["a", "b"]) };
+    let h = start_with("embedding-local", vec![a, b], vec![pool]).await;
+    let bulk = json!({"model": "embed", "input": ["a", "b", "c", "d", "e", "f", "g", "h"]});
+    let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&bulk).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-cogitator-chain-position"], "1/2,2/2");
+    assert_eq!(response.headers()["x-cogitator-model"], "a,b");
+    let answer: Value = response.json().await.unwrap();
+    assert_eq!(answer["usage"], json!({}));
+    assert_eq!(answer["data"].as_array().unwrap().len(), 8);
+    assert_eq!(answer["data"][0]["embedding"][0], 1);
+    assert_eq!(answer["data"][7]["embedding"][7], 1);
+    let activity: Value = h.client.get(format!("{}/api/v1/activity", h.base)).bearer_auth(&h.manage).send().await.unwrap().json().await.unwrap();
+    assert_eq!(activity["recent"][0]["woke"], true);
+    assert_eq!(activity["recent"][0]["position"], 1);
+    assert_eq!(activity["recent"][0]["of"], 2);
+    assert_eq!(activity["recent"][0]["host"], "test");
+    h.finish().await;
 }
 
 #[test]
@@ -1909,6 +2166,8 @@ async fn an_elastic_engine_counts_for_nothing_on_the_ledger_and_steps_aside_for_
     let pool = RoleConfig { spread: true, ..role("pool", &["guest", "spare"]) };
     let h = start_with("elastic", vec![guest, spare], vec![pool]).await;
     assert!(wait_for_state(&h, "guest", "ready", 12).await, "an elastic engine is always on");
+    let capabilities: Value = h.client.get(format!("{}/v1/cogitator/capabilities", h.base)).bearer_auth(&h.infer).send().await.unwrap().json().await.unwrap();
+    assert_eq!(capabilities["models"].as_array().unwrap().iter().find(|model| model["id"] == "guest").unwrap()["elastic"], true);
     let ledger = h.ledger().await;
     assert_eq!(ledger["used_mb"], 0, "an elastic engine weighs nothing");
     let r = h.chat("pool", json!({})).await;

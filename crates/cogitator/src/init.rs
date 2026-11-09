@@ -58,7 +58,7 @@ pub fn parse_role(text: &str) -> Result<RoleConfig, String> {
     if name.trim().is_empty() || chain.is_empty() {
         return Err(format!("role {text:?} needs a name and at least one model"));
     }
-    Ok(RoleConfig { name: name.trim().to_string(), chain, degrade, spread: false, spread_timeout_secs: 120 })
+    Ok(RoleConfig { name: name.trim().to_string(), chain, degrade, spread: false, spread_timeout_secs: 120, trust_unhashed: false })
 }
 
 /// `name,url` or `name,url,key_file`.

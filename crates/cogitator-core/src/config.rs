@@ -630,6 +630,9 @@ pub struct RoleConfig {
     /// A chunk must finish within this limit so another member can retry stalled work.
     #[serde(default = "default_spread_timeout")]
     pub spread_timeout_secs: u64,
+    /// Catalog metadata without a weights hash is comparable only with explicit trust.
+    #[serde(default)]
+    pub trust_unhashed: bool,
 }
 
 fn default_spread_timeout() -> u64 {
@@ -1045,6 +1048,7 @@ memory_mb = 100
     fn spread_timeout_defaults_to_120_and_validates_its_bounds() {
         let mut cfg: Config = toml::from_str(&format!("data_dir = \"d\"\n{BILBO}\n[[roles]]\nname = \"embed\"\nchain = [\"vectors@bilbo\"]\nspread = true\n")).unwrap();
         assert_eq!(cfg.roles[0].spread_timeout_secs, 120);
+        assert!(!cfg.roles[0].trust_unhashed);
         for seconds in [1, 120, 3600] {
             cfg.roles[0].spread_timeout_secs = seconds;
             cfg.validate().unwrap();
@@ -1053,8 +1057,9 @@ memory_mb = 100
             cfg.roles[0].spread_timeout_secs = seconds;
             assert!(cfg.validate().unwrap_err().to_string().contains("spread_timeout_secs must be between 1 and 3600"));
         }
-        let role: RoleConfig = toml::from_str("name = 'embed'\nchain = ['vectors@bilbo']\nspread_timeout_secs = 7").unwrap();
+        let role: RoleConfig = toml::from_str("name = 'embed'\nchain = ['vectors@bilbo']\nspread_timeout_secs = 7\ntrust_unhashed = true").unwrap();
         assert_eq!(role.spread_timeout_secs, 7);
+        assert!(role.trust_unhashed);
     }
 
     #[test]

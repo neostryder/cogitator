@@ -669,9 +669,14 @@ fn capabilities_document(state: &AppState) -> serde_json::Value {
         })
         .collect();
     let catalog = cogitator_core::catalog::Catalog::for_data(state.manager.data_dir());
-    let mut value = crate::capabilities::build(state.fleet.name(), &served, &state.manager.role_names(), &catalog);
-    value["jobLedger"] = json!({"version": 1, "endpoint": "/api/v1/jobs", "snapshot": "/api/v1/jobs/{id}", "scope": "manage"});
-    value
+    let mut document = crate::capabilities::build(state.fleet.name(), &served, &state.manager.role_names(), &catalog);
+    document["jobLedger"] = json!({"version": 1, "endpoint": "/api/v1/jobs", "snapshot": "/api/v1/jobs/{id}", "scope": "manage"});
+    if let Some(models) = document["models"].as_array_mut() {
+        for model in models {
+            model["elastic"] = json!(model["id"].as_str().is_some_and(|id| state.manager.is_elastic(id)));
+        }
+    }
+    document
 }
 
 /// For a tool that picks a model for a task: each engine here with what it is for, and each role with its chain.
@@ -1043,7 +1048,7 @@ impl AppState {
             (_, _, Some((h, m))) => (Some(h), Some(m)),
             _ => (None, None),
         };
-        let (position, of) = match text("x-cogitator-chain-position").as_deref().and_then(|p| p.split_once('/')) {
+        let (position, of) = match text("x-cogitator-chain-position").as_deref().and_then(|p| p.split(',').next()).and_then(|p| p.split_once('/')) {
             Some((a, b)) => (a.parse().ok(), b.parse().ok()),
             None => (None, None),
         };

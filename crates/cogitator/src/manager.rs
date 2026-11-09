@@ -73,6 +73,7 @@ pub struct Manager {
     roles: HashMap<String, Vec<String>>,
     /// Roles whose requests go to the least busy member rather than the first.
     spread: HashSet<String>,
+    spread_timeouts: HashMap<String, u64>,
     /// Why an elastic engine has stepped aside right now (its own status answer), by engine id.
     yielded: Mutex<HashMap<String, Vec<String>>>,
     /// Requests this host has in flight per chain member (`model` or `model@peer`), for spreading.
@@ -236,6 +237,7 @@ impl Manager {
             port_base: cfg.register_port_base,
             roles: cfg.roles.iter().map(|r| (r.name.clone(), r.chain.clone())).collect(),
             spread: cfg.roles.iter().filter(|r| r.spread).map(|r| r.name.clone()).collect(),
+            spread_timeouts: cfg.roles.iter().map(|r| (r.name.clone(), r.spread_timeout_secs)).collect(),
             yielded: Mutex::new(HashMap::new()),
             member_load: Mutex::new(HashMap::new()),
             gate,
@@ -329,6 +331,10 @@ impl Manager {
     /// True when requests for `name` should go to the least busy member of its chain.
     pub fn is_spread(&self, name: &str) -> bool {
         self.spread.contains(name) || self.engine_serving(name).is_some_and(|id| self.spread.contains(&id))
+    }
+
+    pub fn spread_timeout_secs(&self, name: &str) -> u64 {
+        self.spread_timeouts.get(name).copied().unwrap_or(120)
     }
 
     /// The model name an engine's own API expects, when it differs from the name clients ask for.

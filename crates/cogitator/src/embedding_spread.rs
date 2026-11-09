@@ -36,14 +36,14 @@ impl Spread {
         members.sort_by(|a, b| self.seconds(a, false).total_cmp(&self.seconds(b, false)));
     }
 
-    fn record(&self, member: &str, elapsed: f64, items: usize, success: bool) {
+    fn record(&self, member: &str, started: Instant, elapsed: f64, items: usize, success: bool) {
         let mut measurements = self.measurements.lock().unwrap();
         let m = measurements.entry(member.to_string()).or_default();
         if success {
             let update = |old: Option<f64>, new| Some(old.map_or(new, |old| old * 0.7 + new * 0.3));
             m.latency = update(m.latency, elapsed);
             m.per_item = update(m.per_item, elapsed / items.max(1) as f64);
-            m.failed = None;
+            if m.failed.is_none_or(|failed| started > failed) { m.failed = None; }
         } else {
             m.failed = Some(Instant::now());
         }
@@ -80,6 +80,14 @@ fn fingerprint(document: &Value, id: &str, depth: usize) -> Option<Value> {
     // Engine aliases do not change the weights or the vector space.
     fingerprint.as_object_mut()?.remove("model");
     Some(fingerprint)
+}
+
+fn expected_model(document: &Value, id: &str, served: &str, depth: usize) -> bool {
+    if depth > 8 { return false }
+    if id == served { return true }
+    document["roles"].as_array().and_then(|roles| roles.iter().find(|r| r["id"] == id))
+        .and_then(|role| role["chain"].as_array()).is_some_and(|chain| chain.iter().filter_map(Value::as_str)
+            .any(|member| !member.contains('@') && expected_model(document, member, served, depth + 1)))
 }
 
 fn chunk_sizes(items: usize, seconds: &[f64]) -> Vec<usize> {
@@ -133,41 +141,92 @@ fn reassemble(mut chunks: Vec<(usize, usize, Value)>, model: &str) -> Result<Val
     Ok(answer)
 }
 
-async fn attempt(state: &AppState, class: Class, parts: &axum::http::request::Parts, request: &Value, member: &str, count: usize) -> Result<(Value, String), String> {
+async fn send_member(state: &AppState, class: Class, parts: &axum::http::request::Parts, request: &Value, member: &str) -> Result<(reqwest::Response, Option<Lease>), String> {
     let (name, peer_name) = split_member(member);
     let mut request = request.clone();
     request["model"] = json!(name);
     let bytes = axum::body::Bytes::from(serde_json::to_vec(&request).map_err(|e| e.to_string())?);
     let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/v1/embeddings");
+    let mut lease = None;
+    let response = match peer_name {
+        Some(peer) => {
+            let peer = state.fleet.peer(peer).ok_or("embedding peer is not configured")?;
+            state.fleet.forward(peer, parts.method.clone(), path, parts.headers.get(header::CONTENT_TYPE), bytes, class).await.map_err(|e| e.to_string())?
+        }
+        None => {
+            if let Some(field) = state.manager.rejected_field(name, &bytes) { return Err(format!("engine cannot serve {field}")) }
+            lease = Some(state.manager.ensure_loaded(name, class).await.map_err(|e| e.to_string())?);
+            let local = lease.as_ref().unwrap();
+            let sent = send_local(state, parts, &bytes, path, local).await;
+            match sent {
+                Ok(response) => response,
+                Err(e) => {
+                    if !local.is_preempted() {
+                        drop(lease);
+                        state.manager.report_dead(name).await;
+                    }
+                    return Err(e.to_string());
+                }
+            }
+        }
+    };
+    Ok((response, lease))
+}
+
+async fn unsplit(state: &AppState, class: Class, parts: &axum::http::request::Parts, request: &Value, member: &str, served: Served, last: bool) -> Result<Response, String> {
+    let _hold = state.manager.hold(member);
+    let (name, peer) = split_member(member);
+    let mut gone = peer.and_then(|peer| state.fleet.peer(peer).map(|p| p.watch_down()));
+    let started = Instant::now();
+    let result = async {
+        let (response, lease) = send_member(state, class, parts, request, member).await?;
+        let fail_over = if peer.is_some() { fleet::should_fail_over(response.status().as_u16()) } else {
+            (response.status() == StatusCode::SERVICE_UNAVAILABLE && state.manager.is_elastic(name)) || (response.status().is_server_error() && !last)
+        };
+        if fail_over { return Err(format!("embedding member answered {}", response.status())) }
+        let mut served = served;
+        if peer.is_some()
+            && let Some(model) = response.headers().get("x-cogitator-model").and_then(|h| h.to_str().ok()) { served.model = model.to_string(); }
+        let out = relay_head(&response, served);
+        let bytes = if let Some(lease) = &lease {
+            tokio::select! {
+                _ = lease.preempted() => return Err("embedding request was preempted".into()),
+                bytes = response.bytes() => bytes.map_err(|e| e.to_string())?,
+            }
+        } else {
+            tokio::select! {
+                _ = gone.as_mut().unwrap().changed() => return Err("embedding peer went down during its answer".into()),
+                bytes = response.bytes() => bytes.map_err(|e| e.to_string())?,
+            }
+        };
+        out.body(Body::from(bytes)).map_err(|e| e.to_string())
+    }.await;
+    let count = request["input"].as_array().filter(|input| input.iter().all(Value::is_string)).map_or(1, Vec::len);
+    state.embeddings.record(member, started, started.elapsed().as_secs_f64(), count, result.is_ok());
+    result
+}
+
+struct Chunk<'a> {
+    parts: &'a axum::http::request::Parts,
+    request: &'a Value,
+    count: usize,
+    expected: &'a Value,
+    timeout: Duration,
+}
+
+async fn attempt(state: &AppState, class: Class, chunk: &Chunk<'_>, member: &str) -> Result<(Value, String), String> {
+    let (name, peer_name) = split_member(member);
     let _hold = state.manager.hold(member);
     let mut gone = peer_name.and_then(|peer| state.fleet.peer(peer).map(|p| p.watch_down()));
     let started = Instant::now();
-    let result = async {
-        let mut lease = None;
-        let response = match peer_name {
-            Some(peer) => {
-                let peer = state.fleet.peer(peer).ok_or("embedding peer is not configured")?;
-                state.fleet.forward(peer, parts.method.clone(), path, parts.headers.get(header::CONTENT_TYPE), bytes, class).await.map_err(|e| e.to_string())?
-            }
-            None => {
-                if let Some(field) = state.manager.rejected_field(name, &bytes) { return Err(format!("engine cannot serve {field}")) }
-                lease = Some(state.manager.ensure_loaded(name, class).await.map_err(|e| e.to_string())?);
-                let local = lease.as_ref().unwrap();
-                let sent = send_local(state, parts, &bytes, path, local).await;
-                match sent {
-                    Ok(response) => response,
-                    Err(e) => {
-                        if !local.is_preempted() {
-                            drop(lease);
-                            state.manager.report_dead(name).await;
-                        }
-                        return Err(e.to_string());
-                    }
-                }
-            }
-        };
+    let result = tokio::time::timeout(chunk.timeout, async {
+        let (response, lease) = send_member(state, class, chunk.parts, chunk.request, member).await?;
         if !response.status().is_success() { return Err(format!("embedding member answered {}", response.status())) }
-        let served_model = response.headers().get("x-cogitator-model").and_then(|h| h.to_str().ok()).unwrap_or(name).to_string();
+        let served_model = match response.headers().get("x-cogitator-model").and_then(|h| h.to_str().ok()) {
+            Some(model) => model,
+            None if peer_name.is_none() => name,
+            None => return Err("embedding peer did not report its served model".into()),
+        }.to_string();
         let value: Value = if let Some(lease) = &lease {
             tokio::select! {
                 _ = lease.preempted() => return Err("embedding chunk was preempted".into()),
@@ -179,13 +238,22 @@ async fn attempt(state: &AppState, class: Class, parts: &axum::http::request::Pa
                 value = response.json() => value.map_err(|e| e.to_string())?,
             }
         };
-        ordered_data(&value, count)?;
+        let document = match peer_name {
+            Some(peer) => state.fleet.peer(peer).and_then(|p| p.capabilities()),
+            None => Some(capabilities_document(state)),
+        };
+        let document = document.ok_or("embedding member no longer reports capabilities")?;
+        if !expected_model(&document, name, &served_model, 0) { return Err(format!("embedding member served {served_model}, expected {name}")) }
+        if fingerprint(&document, &served_model, 0).as_ref() != Some(chunk.expected) {
+            return Err("embedding member's weights fingerprint changed".into());
+        }
+        ordered_data(&value, chunk.count)?;
         if !value["usage"].as_object().is_some_and(|u| u.values().all(|v| v.as_u64().is_some())) {
             return Err("embedding answer has invalid usage".into());
         }
         Ok((value, served_model))
-    }.await;
-    state.embeddings.record(member, started.elapsed().as_secs_f64(), count, result.is_ok());
+    }).await.unwrap_or_else(|_| Err("embedding chunk timed out".into()));
+    state.embeddings.record(member, started, started.elapsed().as_secs_f64(), chunk.count, result.is_ok());
     result
 }
 
@@ -234,40 +302,46 @@ pub(super) async fn run(state: &AppState, class: Class, parts: &axum::http::requ
     }
     let input = request["input"].as_array();
     let split = input.is_some_and(|input| input.len() >= BULK_INPUTS && input.iter().all(Value::is_string)) && healthy.len() >= 2;
-    if split { healthy.sort_by_key(|member| chain.iter().position(|m| m == member)); }
-    let count = input.filter(|input| !input.iter().all(Value::is_number)).map_or(1, Vec::len);
-    let sizes = if split { chunk_sizes(count, &healthy.iter().map(|m| state.embeddings.seconds(m, true)).collect::<Vec<_>>()) } else { vec![count] };
+    if !split {
+        let count = healthy.len();
+        for (i, member) in healthy.into_iter().enumerate() {
+            if !state.embeddings.healthy(&member) { continue }
+            let (name, peer) = split_member(&member);
+            let served = Served { host: peer.unwrap_or(state.fleet.name()).to_string(), model: name.to_string(), position: chain.iter().position(|m| m == &member).unwrap() + 1, of: chain.len(), degraded: false };
+            match unsplit(state, class, parts, &request, &member, served, i + 1 == count).await {
+                Ok(response) => return response,
+                Err(e) => note.tried.push(format!("{member}: {e}")),
+            }
+        }
+        return error(StatusCode::SERVICE_UNAVAILABLE, "embedding_chunk_failed", &format!("embedding request failed: {}", note.tried.join("; ")));
+    }
+    healthy.sort_by_key(|member| chain.iter().position(|m| m == member));
+    let input = input.unwrap();
+    let count = input.len();
+    let sizes = chunk_sizes(count, &healthy.iter().map(|m| state.embeddings.seconds(m, true)).collect::<Vec<_>>());
+    let expected = state.embeddings.fingerprints.lock().unwrap()[asked].clone();
+    let timeout = Duration::from_secs(state.manager.spread_timeout_secs(asked));
     let mut offset = 0;
     let work: Vec<_> = sizes.into_iter().enumerate().map(|(i, size)| {
         let start = offset;
         offset += size;
         let mut body = request.clone();
-        if split { body["input"] = json!(&input.unwrap()[start..offset]) }
+        body["input"] = json!(&input[start..offset]);
         (start, size, body, healthy[i].clone())
     }).collect();
     let results = futures_util::future::join_all(work.into_iter().map(|(offset, size, body, first)| {
         let members = &members;
+        let expected = &expected;
         async move {
-            let result = if split {
-                // A sibling chunk can mark a member failed while this chunk waits for an answer.
-                retry_once(&first, || available(state, members), |member| {
-                    let body = &body;
-                    async move {
-                        if !state.embeddings.healthy(&member) { return Err("embedding member is cooling down".into()) }
-                        attempt(state, class, parts, body, &member, size).await
-                    }
-                }).await
-            } else {
-                let mut result = Err("no embedding member answered".into());
-                for member in available(state, members) {
-                    match attempt(state, class, parts, &body, &member, size).await {
-                        Ok(value) => { result = Ok((member, value)); break }
-                        Err(e) => result = Err(format!("{member}: {e}")),
-                    }
+            let chunk = Chunk { parts, request: &body, count: size, expected, timeout };
+            // A sibling chunk can mark a member failed while this chunk waits for an answer.
+            retry_once(&first, || available(state, members), |member| {
+                let chunk = &chunk;
+                async move {
+                    if !state.embeddings.healthy(&member) { return Err("embedding member is cooling down".into()) }
+                    attempt(state, class, chunk, &member).await
                 }
-                result
-            };
-            result.map(|(member, (value, model))| (offset, size, member, value, model))
+            }).await.map(|(member, (value, model))| (offset, size, member, value, model))
         }
     })).await;
     let mut chunks = Vec::new();
@@ -339,17 +413,32 @@ mod tests {
         let mut members = vec!["a".into(), "b".into()];
         spread.order(&mut members);
         assert_eq!(members, vec!["a", "b"]);
-        spread.record("a", 2.0, 1, true);
+        spread.record("a", Instant::now(), 2.0, 1, true);
         spread.order(&mut members);
         assert_eq!(members, vec!["b", "a"]);
-        spread.record("b", 3.0, 1, true);
+        spread.record("b", Instant::now(), 3.0, 1, true);
         spread.order(&mut members);
         assert_eq!(members, vec!["a", "b"]);
-        spread.record("b", 1.0, 1, true);
+        spread.record("b", Instant::now(), 1.0, 1, true);
         assert!((spread.seconds("b", false) - 2.4).abs() < 0.000001);
-        spread.record("a", 0.0, 1, false);
+        spread.record("a", Instant::now(), 0.0, 1, false);
         assert!(!spread.healthy("a"));
         spread.measurements.lock().unwrap().get_mut("a").unwrap().failed = Some(Instant::now() - COOLDOWN);
+        assert!(spread.healthy("a"));
+    }
+
+    #[test]
+    fn a_success_started_before_a_failure_does_not_clear_its_cooldown() {
+        let spread = Spread::default();
+        let started = Instant::now() - Duration::from_secs(1);
+        spread.record("a", started, 0.0, 1, false);
+        let failed = spread.measurements.lock().unwrap()["a"].failed.unwrap();
+        spread.record("a", started, 2.0, 1, true);
+        assert!(!spread.healthy("a"));
+        assert_eq!(spread.measurements.lock().unwrap()["a"].failed, Some(failed));
+        spread.record("a", failed, 1.0, 1, true);
+        assert!(!spread.healthy("a"));
+        spread.record("a", failed + Duration::from_nanos(1), 1.0, 1, true);
         assert!(spread.healthy("a"));
     }
 
@@ -362,6 +451,10 @@ mod tests {
         assert!(fingerprint(&json!({"models": [{"id": "a", "kind": "embedding", "fingerprint": {"sha256": null}}]}), "a", 0).is_none());
         let doc = json!({"models": [{"id": "a", "kind": "embedding", "fingerprint": {"model": "a", "sha256": "same"}}], "roles": [{"id": "role", "chain": ["a"]}]});
         assert_eq!(fingerprint(&doc, "role", 0), Some(json!({"sha256": "same"})));
+        assert!(expected_model(&doc, "role", "a", 0));
+        assert!(expected_model(&doc, "a", "a", 0));
+        assert!(!expected_model(&doc, "role", "fallback", 0));
+        assert!(!expected_model(&doc, "a", "fallback", 0));
     }
 
     #[tokio::test]

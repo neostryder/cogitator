@@ -2704,7 +2704,7 @@ async fn backups_suggest_reads_peer_catalogs_skips_failed_peers_and_writes_valid
     assert!(stdout.contains("backups = [\"model@remote\"]"), "{stdout}");
     assert!(stdout.contains("same model"));
     assert!(stdout.contains("different model, same kind text, shared use chat"));
-    assert!(stdout.contains("catalog has no ledger budget; capacity is not filtered"));
+    assert!(!stdout.contains("capacity unchecked"));
     assert!(stdout.contains("summary: 2 engine(s) with suggestions"));
     for name in ["infer-only", "offline", "missing-key"] {
         assert_eq!(stderr.lines().filter(|line| line.contains(&format!("peer {name:?}:"))).count(), 1);
@@ -2726,4 +2726,56 @@ async fn backups_suggest_reads_peer_catalogs_skips_failed_peers_and_writes_valid
     let output = command().args(["--max", "3"]).output().await.unwrap();
     assert!(!output.status.success());
     remote.finish().await;
+}
+
+#[tokio::test]
+async fn backups_suggest_checks_peer_ledger_budgets_and_labels_unknown_capacity() {
+    use axum::{Json, Router, http::StatusCode, routing::get};
+    use cogitator_core::config::PeerConfig;
+
+    for (status, ledger, expected, unchecked) in [
+        (StatusCode::OK, json!({"budget_mb": 4000, "free_mb": 0}), "fit", false),
+        (StatusCode::FORBIDDEN, json!({}), "model", true),
+        (StatusCode::OK, json!({}), "model", true),
+        (StatusCode::OK, json!({"budget_mb": "unknown"}), "model", true),
+    ] {
+        let app = Router::new()
+            .route("/api/v1/catalog", get(|| async {
+                Json(json!({"engines": [
+                    {"id": "model", "kind": "text", "memory_mb": 12000, "uses": ["chat"]},
+                    {"id": "fit", "kind": "text", "memory_mb": 4000, "uses": ["chat"]},
+                ]}))
+            }))
+            .route("/api/v1/ledger", get(move || {
+                let ledger = ledger.clone();
+                async move { (status, Json(ledger)) }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let cfg = Config {
+            listen: "127.0.0.1:0".into(), name: Some("local".into()), data_dir: dir.path().to_path_buf(),
+            peers: vec![PeerConfig { name: "remote".into(), url, urls: Vec::new(), key: None, key_file: None }],
+            ledger: LedgerConfig { total_mb: 16000, floor_mb: 1000, preempt_drain_secs: 1, cap_percent: None, warm: Vec::new() },
+            engines: vec![engine("model", 12000, 1, 600)], roles: Vec::new(),
+            register: Default::default(), register_port_base: free_port(), gate: None, media: None, sd: None, access: None,
+        };
+        cfg.validate().unwrap();
+        std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cogitator"));
+        command.arg("--config").arg(&path).args(["backups", "suggest"]);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        let output = command.output().await.unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(&format!("backups = [\"{expected}@remote\"]")), "{stdout}");
+        assert_eq!(stdout.contains("memory budget unavailable"), unchecked, "{stdout}");
+        let reason = stdout.lines().find(|line| line.starts_with("  \"")).unwrap();
+        assert_eq!(reason.contains("capacity unchecked"), unchecked, "{stdout}");
+        assert!(output.stderr.is_empty());
+        server.abort();
+    }
 }

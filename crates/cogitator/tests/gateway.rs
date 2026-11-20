@@ -163,6 +163,12 @@ async fn media_edits_advertise_models_validate_inputs_and_return_downloads() {
     assert_eq!(download.status(), 200);
     assert_eq!(download.headers()["content-type"], "image/png");
     assert!(download.bytes().await.unwrap().starts_with(b"\x89PNG"));
+
+    let gw = cogitator::client::Gateway::new(&base, &guest).unwrap();
+    let created = cogitator::mcp::call(&gw, "cogitator_media_create", &json!({"model": "editor", "prompt": "a fox", "wait_secs": 15})).await.unwrap();
+    assert_eq!(created["state"], "done");
+    let collected = cogitator::mcp::call(&gw, "cogitator_media_job", &json!({"job_id": created["job_id"]})).await.unwrap();
+    assert_eq!(collected["_images"][0]["mime"], "image/png");
     manager.shutdown().await;
     server.abort();
 }

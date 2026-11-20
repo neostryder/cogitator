@@ -5,7 +5,7 @@ use cogitator::installer;
 use cogitator::manager::{self, Manager};
 use cogitator_core::manifest::Manifest;
 use cogitator_core::config::Config;
-use cogitator_core::keys::{Class, KeyStore, Scope};
+use cogitator_core::keys::{Class, KeyStore, Scope, ShareModel};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -34,13 +34,15 @@ enum Cmd {
     #[command(subcommand)]
     Keys(KeysCmd),
     #[command(subcommand)]
+    Share(ShareCmd),
+    #[command(subcommand)]
     Engines(EnginesCmd),
     #[command(subcommand)]
     Models(ModelsCmd),
     /// Review and decide install requests from agents (needs a manage key in COGITATOR_KEY or COGITATOR_KEY_FILE).
     #[command(subcommand)]
     Installs(InstallsCmd),
-    /// Serve the MCP tools over stdio for an AI agent (needs an infer key in COGITATOR_KEY or COGITATOR_KEY_FILE).
+    /// Serve the MCP tools over stdio using COGITATOR_KEY or COGITATOR_KEY_FILE.
     Mcp,
     /// Compare models on the same inputs: run a suite on a model, then read the comparison.
     #[command(subcommand)]
@@ -222,13 +224,40 @@ enum KeysCmd {
         #[arg(long, default_value = "infer", value_parser = parse_scope)]
         scope: Scope,
         /// A low key waits instead of evicting; an interactive key may preempt automated work.
-        #[arg(long, default_value = "normal", value_parser = parse_class)]
+        #[arg(long, default_value = "normal", value_parser = parse_class, conflicts_with = "models")]
         class: Class,
+        #[arg(long, value_delimiter = ',', value_parser = parse_share_model, required_if_eq("scope", "share"))]
+        models: Vec<ShareModel>,
     },
     Ls,
     Revoke {
         id: String,
     },
+}
+
+#[derive(Subcommand)]
+enum ShareCmd {
+    Add {
+        name: String,
+        #[arg(long, value_delimiter = ',', value_parser = parse_share_model, required = true)]
+        models: Vec<ShareModel>,
+        #[arg(long, default_value = "")]
+        url: String,
+    },
+    List,
+    Set {
+        name_or_id: String,
+        #[arg(long, value_delimiter = ',', value_parser = parse_share_model, required = true)]
+        models: Vec<ShareModel>,
+    },
+    Revoke {
+        name_or_id: String,
+    },
+}
+
+fn parse_share_model(s: &str) -> Result<ShareModel, String> {
+    let (id, class) = s.rsplit_once('=').ok_or("use id=low or id=normal")?;
+    Ok(ShareModel { id: id.trim().to_string(), class: parse_class(class.trim())? })
 }
 
 fn parse_class(s: &str) -> Result<Class, String> {
@@ -242,10 +271,11 @@ fn parse_class(s: &str) -> Result<Class, String> {
 
 fn parse_scope(s: &str) -> Result<Scope, String> {
     match s {
+        "share" => Ok(Scope::Share),
         "infer" => Ok(Scope::Infer),
         "manage" => Ok(Scope::Manage),
         "admin" => Ok(Scope::Admin),
-        _ => Err("scope must be infer, manage or admin".into()),
+        _ => Err("scope must be share, infer, manage, or admin".into()),
     }
 }
 
@@ -346,9 +376,14 @@ async fn main() -> Result<()> {
             }
             println!("config ok: {} engine(s)", cfg.engines.len());
         }
-        Cmd::Keys(KeysCmd::New { name, scope, class }) => {
+        Cmd::Keys(KeysCmd::New { name, scope, class, models }) => {
             let mut store = KeyStore::open(&keys_path)?;
-            let secret = store.create_with_class(&name, scope, class)?;
+            let secret = if scope == Scope::Share {
+                store.create_share(&name, models)?
+            } else {
+                anyhow::ensure!(models.is_empty(), "--models requires --scope share");
+                store.create_with_class(&name, scope, class)?
+            };
             println!("{secret}");
             eprintln!("this key is shown once; store it now");
         }
@@ -360,6 +395,25 @@ async fn main() -> Result<()> {
         }
         Cmd::Keys(KeysCmd::Revoke { id }) => {
             KeyStore::open(&keys_path)?.revoke(&id)?;
+            println!("revoked {id}");
+        }
+        Cmd::Share(ShareCmd::Add { name, models, url }) => {
+            let secret = KeyStore::open(&keys_path)?.create_share(&name, models.clone())?;
+            println!("{}", serde_json::json!({"cogitator_share": 1, "url": url, "key": secret, "models": models}));
+        }
+        Cmd::Share(ShareCmd::List) => {
+            let store = KeyStore::open(&keys_path)?;
+            println!("{}", serde_json::to_string(&store.shares().collect::<Vec<_>>())?);
+        }
+        Cmd::Share(ShareCmd::Set { name_or_id, models }) => {
+            let mut store = KeyStore::open(&keys_path)?;
+            let id = store.share_id(&name_or_id)?.to_string();
+            store.set_share_models(&id, models)?;
+        }
+        Cmd::Share(ShareCmd::Revoke { name_or_id }) => {
+            let mut store = KeyStore::open(&keys_path)?;
+            let id = store.share_id(&name_or_id)?.to_string();
+            store.revoke(&id)?;
             println!("revoked {id}");
         }
         Cmd::Engines(EnginesCmd::Ls) => {

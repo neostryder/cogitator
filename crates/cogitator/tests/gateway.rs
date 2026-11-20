@@ -3892,3 +3892,43 @@ async fn app_without_backups_keeps_its_existing_upstream_model_handling() {
     assert_eq!(r.json::<Value>().await.unwrap()["model"], "upstream");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn manage_can_list_and_replace_share_models() {
+    let h = start("share-manage", vec![engine("before", 1000, 1, 600), engine("after", 1000, 1, 600)]).await;
+    let mut keys = KeyStore::open(&h.dir.join("keys.json")).unwrap();
+    let guest = keys.create_share("guest", vec![shared_model("before", Class::Low)]).unwrap();
+    let key = keys.verify(&guest).unwrap();
+    let path = format!("{}/api/v1/shares", h.base);
+    let update = format!("{path}/{}/models", key.id);
+    let replacement = json!({"models": [{"id": "after", "class": "normal"}]});
+
+    for token in [&guest, &h.infer] {
+        let response = h.client.get(&path).bearer_auth(token).send().await.unwrap();
+        assert_error(response, 403, "insufficient_scope").await;
+        let response = h.client.put(&update).bearer_auth(token).json(&replacement).send().await.unwrap();
+        assert_error(response, 403, "insufficient_scope").await;
+    }
+    let list = h.client.get(&path).bearer_auth(&h.manage).send().await.unwrap().text().await.unwrap();
+    assert!(!list.contains(&guest));
+    assert!(!list.contains(&key.hash));
+    assert_eq!(serde_json::from_str::<Value>(&list).unwrap(), json!({"shares": [{
+        "id": key.id, "name": "guest", "created": key.created, "revoked": false,
+        "models": [{"id": "before", "class": "low"}],
+    }]}));
+    for invalid in [json!([]), json!([{"id": "after", "class": "interactive"}])] {
+        let response = h.client.put(&update).bearer_auth(&h.manage).json(&json!({"models": invalid})).send().await.unwrap();
+        assert_error(response, 400, "invalid_share_models").await;
+    }
+    let infer_id = keys.verify(&h.infer).unwrap().id.as_str();
+    let response = h.client.put(format!("{path}/{infer_id}/models")).bearer_auth(&h.manage).json(&replacement).send().await.unwrap();
+    assert_error(response, 404, "share_not_found").await;
+    assert_eq!(h.chat_as(&guest, "before").await.status(), 200);
+    let response = h.client.put(&update).bearer_auth(&h.manage).json(&replacement).send().await.unwrap();
+    assert_eq!(response.status(), 204);
+    assert_error(h.chat_as(&guest, "before").await, 403, "model_not_shared").await;
+    assert_eq!(h.chat_as(&guest, "after").await.status(), 200);
+    let keys = KeyStore::open(&h.dir.join("keys.json")).unwrap();
+    assert_eq!(keys.verify(&guest).unwrap().models, [shared_model("after", Class::Normal)]);
+    h.finish().await;
+}

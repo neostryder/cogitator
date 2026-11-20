@@ -6,7 +6,7 @@ use cogitator::access::{Access, Refusal, TOKEN_HEADER};
 use cogitator::gateway;
 use cogitator::manager::Manager;
 use cogitator_core::config::{AccessAudience, AccessConfig, Config, ConfigError, LedgerConfig};
-use cogitator_core::keys::{KeyStore, Scope};
+use cogitator_core::keys::{Class, KeyStore, Scope, ShareModel};
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use rsa::pkcs1::EncodeRsaPrivateKey;
@@ -141,6 +141,7 @@ async fn a_key_id_cloudflare_does_not_publish_is_refused_when_the_key_set_cannot
 struct Gateway {
     base: String,
     manage_key: String,
+    share_key: String,
     client: reqwest::Client,
 }
 
@@ -166,7 +167,9 @@ async fn gateway(access: Option<AccessConfig>) -> Gateway {
     };
     cfg.validate().unwrap();
     let keys_path = dir.join("keys.json");
-    let manage_key = KeyStore::open(&keys_path).unwrap().create("test-manage", Scope::Manage).unwrap();
+    let mut store = KeyStore::open(&keys_path).unwrap();
+    let manage_key = store.create("test-manage", Scope::Manage).unwrap();
+    let share_key = store.create_share("guest", vec![ShareModel { id: "chat".into(), class: Class::Low }]).unwrap();
     let manager = Manager::new(&cfg);
     let mut state = gateway::app_state(manager, keys_path).unwrap();
     if let Some(access) = &access {
@@ -175,7 +178,7 @@ async fn gateway(access: Option<AccessConfig>) -> Gateway {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });
-    Gateway { base, manage_key, client: reqwest::Client::new() }
+    Gateway { base, manage_key, share_key, client: reqwest::Client::new() }
 }
 
 impl Gateway {
@@ -250,6 +253,23 @@ async fn without_a_token_the_old_key_rules_still_hold() {
     assert_eq!(keyed.status(), 200);
     let me = g.get("/api/v1/whoami", None).await.json::<Value>().await.unwrap();
     assert_eq!(me, json!({"access": true, "signed_in": false, "manage": false}));
+}
+
+#[tokio::test]
+async fn a_share_bearer_takes_precedence_over_access_headers() {
+    let g = gateway(Some(config())).await;
+    let get = |path: &str, token: String| {
+        g.client.get(format!("{}{path}", g.base)).bearer_auth(&g.share_key)
+            .header("cf-access-client-id", "example-test-client")
+            .header("cf-access-client-secret", "example-test-placeholder")
+            .header(TOKEN_HEADER, token)
+    };
+    let service = good(&Claims { email: None, ..Claims::default() });
+    assert_eq!(get("/v1/models", service).send().await.unwrap().status(), 200);
+    let owner = good(&Claims::default());
+    let denied = get("/api/v1/ledger", owner).send().await.unwrap();
+    assert_eq!(denied.status(), 403);
+    assert_eq!(denied.headers()["x-cogitator-error"], "insufficient_scope");
 }
 
 #[tokio::test]

@@ -1,0 +1,204 @@
+use super::{MAX_BODY, MAX_MEDIA_BODY, MAX_UPLOAD, error, fleet, model_of};
+use axum::body::{Body, Bytes, to_bytes};
+use axum::extract::{DefaultBodyLimit, FromRequest, MatchedPath, Multipart, Request};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use cogitator_core::keys::{Class, ShareModel};
+
+#[derive(Clone)]
+pub(super) struct Grant {
+    pub(super) owner: String,
+    pub(super) models: Vec<ShareModel>,
+}
+
+impl Grant {
+    pub(super) fn allows(&self, id: &str) -> bool {
+        self.model_class(id).is_some()
+    }
+
+    fn model_class(&self, id: &str) -> Option<Class> {
+        if id.is_empty() || id.trim() != id {
+            return None;
+        }
+        let mut matches = self.models.iter().filter(|model| model.id == id);
+        let class = matches.next()?.class;
+        (matches.next().is_none() && matches!(class, Class::Low | Class::Normal)).then_some(class)
+    }
+
+    fn class(&self, id: &str, headers: &HeaderMap) -> Option<Class> {
+        let class = self.model_class(id)?;
+        Some(
+            if headers.get(fleet::CLASS_HEADER).is_some_and(|v| v == "low") {
+                Class::Low
+            } else {
+                class
+            },
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Route {
+    Read,
+    Json,
+    Transcription,
+    MediaSubmit,
+}
+
+impl Route {
+    pub(super) fn of(req: &Request) -> Option<Self> {
+        let path = req.uri().path();
+        let matched = req
+            .extensions()
+            .get::<MatchedPath>()
+            .map(MatchedPath::as_str);
+        match (req.method(), path, matched) {
+            (&Method::POST, "/v1/chat/completions" | "/v1/embeddings" | "/v1/audio/speech", _) => {
+                Some(Self::Json)
+            }
+            (&Method::POST, "/v1/audio/transcriptions", _) => Some(Self::Transcription),
+            (&Method::POST, "/api/v1/media/jobs", _) => Some(Self::MediaSubmit),
+            (
+                &Method::GET | &Method::HEAD,
+                "/v1/models"
+                | "/v1/cogitator/capabilities"
+                | "/api/v1/media/jobs"
+                | "/api/v1/media/models"
+                | "/api/v1/media/tasks",
+                _,
+            ) => Some(Self::Read),
+            (
+                &Method::GET | &Method::HEAD,
+                _,
+                Some("/api/v1/media/jobs/{id}" | "/api/v1/media/jobs/{id}/files/{index}"),
+            )
+            | (&Method::POST, _, Some("/api/v1/media/jobs/{id}/cancel")) => Some(Self::Read),
+            (&Method::POST, _, _)
+                if path
+                    .strip_prefix("/v1/images/")
+                    .is_some_and(safe_image_path) =>
+            {
+                Some(Self::Json)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn safe_image_path(rest: &str) -> bool {
+    // The upstream URL parser must see the same path segments as the gateway.
+    rest.split('/').all(|part| {
+        !matches!(part, "" | "." | "..")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+    })
+}
+
+#[derive(Clone)]
+pub(super) struct ValidatedModel(pub(super) String);
+
+pub(super) enum RequestError {
+    BodyTooLarge,
+    ModelNotShared,
+}
+
+impl IntoResponse for RequestError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::BodyTooLarge => error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body_too_large",
+                "request body too large",
+            ),
+            Self::ModelNotShared => error(
+                StatusCode::FORBIDDEN,
+                "model_not_shared",
+                "the request must name a shared model",
+            ),
+        }
+    }
+}
+
+pub(super) async fn prepare_proxy(
+    req: Request,
+    grant: &Grant,
+    route: Route,
+) -> Result<(Request, Class), RequestError> {
+    let (mut parts, body) = req.into_parts();
+    let transcription = matches!(route, Route::Transcription);
+    let limit = match route {
+        Route::Transcription => MAX_UPLOAD,
+        Route::MediaSubmit => MAX_MEDIA_BODY,
+        _ => MAX_BODY,
+    };
+    let bytes = to_bytes(body, limit)
+        .await
+        .map_err(|_| RequestError::BodyTooLarge)?;
+    let model = if transcription {
+        let content_type = parts.headers.get(header::CONTENT_TYPE);
+        multipart_model(content_type, &bytes).await
+    } else {
+        #[derive(serde::Deserialize)]
+        struct ModelField {
+            model: String,
+        }
+        if bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'{') {
+            return Err(RequestError::ModelNotShared);
+        }
+        serde_json::from_slice::<ModelField>(&bytes)
+            .ok()
+            .map(|field| field.model)
+    };
+    let model = model.ok_or(RequestError::ModelNotShared)?;
+    let class = grant
+        .class(&model, &parts.headers)
+        .ok_or(RequestError::ModelNotShared)?;
+    if !transcription {
+        parts.headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+    }
+    parts.extensions.insert(ValidatedModel(model));
+    Ok((Request::from_parts(parts, Body::from(bytes)), class))
+}
+
+async fn multipart_model(content_type: Option<&HeaderValue>, bytes: &Bytes) -> Option<String> {
+    let content_type = content_type?;
+    let ct = content_type
+        .to_str()
+        .ok()?
+        .starts_with("multipart/form-data")
+        .then_some(content_type)?;
+    let mut request = Request::new(Body::from(bytes.clone()));
+    request
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, ct.clone());
+    DefaultBodyLimit::disable().apply(&mut request);
+    let mut form = Multipart::from_request(request, &()).await.ok()?;
+    let mut model = None;
+    while let Some(mut field) = form.next_field().await.ok()? {
+        if field.name() == Some("model") {
+            if model.is_some() || field.file_name().is_some() {
+                return None;
+            }
+            model = Some(String::from_utf8(field.bytes().await.ok()?.to_vec()).ok()?);
+        } else {
+            while field.chunk().await.ok()?.is_some() {}
+        }
+    }
+    let model = model?;
+    // Fleet rewrites use the raw field offset, so it must agree with the multipart parser.
+    let needle = b"name=\"model\"";
+    if bytes
+        .windows(needle.len())
+        .filter(|window| *window == needle)
+        .nth(1)
+        .is_some()
+        || model_of(ct.to_str().ok(), bytes).as_deref() != Some(&model)
+    {
+        return None;
+    }
+    Some(model)
+}

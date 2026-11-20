@@ -1,7 +1,7 @@
 use cogitator::gateway;
 use cogitator::manager::Manager;
 use cogitator_core::config::{Config, EngineConfig, LedgerConfig, RoleConfig};
-use cogitator_core::keys::{Class, KeyStore, Scope};
+use cogitator_core::keys::{Class, KeyStore, Scope, ShareModel};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -68,6 +68,16 @@ fn role(name: &str, chain: &[&str]) -> RoleConfig {
     RoleConfig { name: name.into(), chain: chain.iter().map(|c| c.to_string()).collect(), degrade: Default::default(), spread: false, spread_timeout_secs: 120, trust_unhashed: false }
 }
 
+fn shared_model(id: &str, class: Class) -> ShareModel {
+    ShareModel { id: id.into(), class }
+}
+
+async fn assert_error(resp: reqwest::Response, status: u16, code: &str) {
+    assert_eq!(resp.status(), status);
+    let value = resp.json::<Value>().await.unwrap();
+    assert_eq!(value["error"]["code"], code);
+}
+
 #[tokio::test]
 async fn media_edits_advertise_models_validate_inputs_and_return_downloads() {
     use base64::Engine as _;
@@ -85,6 +95,8 @@ async fn media_edits_advertise_models_validate_inputs_and_return_downloads() {
     let keys_path = dir.path().join("keys.json");
     let mut keys = KeyStore::open(&keys_path).unwrap();
     let key = keys.create("media-test", Scope::Infer).unwrap();
+    let guest = keys.create_share("media-test", vec![shared_model("editor", Class::Low)]).unwrap();
+    let other = keys.create_share("media-test", vec![shared_model("editor", Class::Normal)]).unwrap();
     let manager = Manager::new(&cfg);
     let state = gateway::app_state(manager.clone(), keys_path).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -95,7 +107,11 @@ async fn media_edits_advertise_models_validate_inputs_and_return_downloads() {
     assert_eq!(models, json!({"models": [{"name": "editor", "kind": "image", "engine": "sd", "edit": true}, {"name": "creator", "kind": "image", "engine": "sd", "edit": false}]}));
     let models: Value = client.get(format!("{base}/api/v1/media/models?kind=video")).bearer_auth(&key).send().await.unwrap().json().await.unwrap();
     assert_eq!(models, json!({"models": []}));
+    let models: Value = client.get(format!("{base}/api/v1/media/models")).bearer_auth(&guest).send().await.unwrap().json().await.unwrap();
+    assert_eq!(models, json!({"models": [{"name": "editor", "kind": "image", "engine": "sd", "edit": true}]}));
     let path = format!("{base}/api/v1/media/jobs");
+    let resp = client.post(&path).bearer_auth(&guest).json(&json!({"model": "creator", "prompt": "a fox"})).send().await.unwrap();
+    assert_error(resp, 403, "model_not_shared").await;
     for (body, message) in [
         (json!({"task": "edit", "prompt": "x", "images": ["aGk="]}), "edit jobs need an image-edit model; pick one with \"model\""),
         (json!({"task": "edit", "prompt": "x", "model": "creator", "images": ["aGk="]}), "model creator cannot edit images"),
@@ -111,7 +127,7 @@ async fn media_edits_advertise_models_validate_inputs_and_return_downloads() {
     png.extend(768u32.to_be_bytes());
     png.extend(512u32.to_be_bytes());
     let image = base64::engine::general_purpose::STANDARD.encode(png);
-    let response = client.post(&path).bearer_auth(&key).json(&json!({"task": "edit", "prompt": "a fox", "model": "editor", "images": [format!("data:image/png;base64,{image}"), "aGk="], "seed": 7})).send().await.unwrap();
+    let response = client.post(&path).bearer_auth(&guest).json(&json!({"task": "edit", "prompt": "a fox", "model": "editor", "images": [format!("data:image/png;base64,{image}"), "aGk="], "seed": 7})).send().await.unwrap();
     assert_eq!(response.status(), 202);
     let location = response.headers()["location"].to_str().unwrap().to_string();
     let accepted: Value = response.json().await.unwrap();
@@ -121,7 +137,7 @@ async fn media_edits_advertise_models_validate_inputs_and_return_downloads() {
     assert!(accepted.get("images").is_none());
     let until = std::time::Instant::now() + Duration::from_secs(30);
     let done = loop {
-        let job: Value = client.get(format!("{base}{location}")).bearer_auth(&key).send().await.unwrap().json().await.unwrap();
+        let job: Value = client.get(format!("{base}{location}")).bearer_auth(&guest).send().await.unwrap().json().await.unwrap();
         assert_ne!(job["state"], "failed", "{job}");
         if job["state"] == "done" { break job; }
         assert!(std::time::Instant::now() < until, "the edit job did not finish: {job}");
@@ -133,7 +149,17 @@ async fn media_edits_advertise_models_validate_inputs_and_return_downloads() {
     assert_eq!(sent["body"]["ref_images"], json!([image, "aGk="]));
     assert_eq!((sent["body"]["width"].as_u64(), sent["body"]["height"].as_u64()), (Some(768), Some(512)));
     assert_eq!(sent["body"]["sample_params"], json!({"sample_steps": 8, "custom_sigmas": [1.0, 0.5, 0.0], "scheduler": "discrete"}));
-    let download = client.get(format!("{base}{}", done["files"][0]["url"].as_str().unwrap())).bearer_auth(&key).send().await.unwrap();
+    let mine: Value = client.get(&path).bearer_auth(&guest).send().await.unwrap().json().await.unwrap();
+    assert_eq!(mine["jobs"][0]["id"], done["id"]);
+    for peer in [&key, &other] {
+        let theirs: Value = client.get(&path).bearer_auth(peer).send().await.unwrap().json().await.unwrap();
+        assert_eq!(theirs["jobs"], json!([]));
+        let response = client.get(format!("{base}{location}")).bearer_auth(peer).send().await.unwrap();
+        assert_error(response, 404, "job_not_found").await;
+    }
+    let canceled = client.post(format!("{base}{location}/cancel")).bearer_auth(&guest).send().await.unwrap();
+    assert_eq!(canceled.status(), 200);
+    let download = client.get(format!("{base}{}", done["files"][0]["url"].as_str().unwrap())).bearer_auth(&guest).send().await.unwrap();
     assert_eq!(download.status(), 200);
     assert_eq!(download.headers()["content-type"], "image/png");
     assert!(download.bytes().await.unwrap().starts_with(b"\x89PNG"));
@@ -363,6 +389,147 @@ async fn auth_and_scopes() {
 
     let too_weak = h.client.get(format!("{}/api/v1/ledger", h.base)).bearer_auth(&h.infer).send().await.unwrap();
     assert_eq!(too_weak.status(), 403);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn share_keys_default_to_denied_and_require_a_shared_model() {
+    let h = start_with("share-routes", vec![engine("private", 1000, 1, 600)], vec![role("guest-chat", &["private"])]).await;
+    let mut keys = KeyStore::open(&h.dir.join("keys.json")).unwrap();
+    let guest = keys.create_share("guest", vec![shared_model("guest-chat", Class::Normal)]).unwrap();
+    let revoked = keys.create_share("revoked", vec![shared_model("guest-chat", Class::Low)]).unwrap();
+    let revoked_id = keys.verify(&revoked).unwrap().id.clone();
+    keys.revoke(&revoked_id).unwrap();
+    let get = |path: &str, key: &str| h.client.get(format!("{}{path}", h.base)).bearer_auth(key);
+    for key in ["cog_unknown", &revoked] {
+        assert_error(get("/v1/models", key).send().await.unwrap(), 401, "invalid_key").await;
+    }
+    for path in [
+        "/api/v1/ledger", "/api/v1/hosts", "/api/v1/shares", "/api/v1/media/trending",
+        "/api/v1/browse/search", "/api/v1/media/models/preview", "/v1/anything", "/v1/cogitator/app/private/whoami",
+        "/app/anything", "/", "/ui/", "/favicon.ico", "/health", "/api/v1/whoami",
+    ] {
+        assert_error(get(path, &guest).send().await.unwrap(), 403, "insufficient_scope").await;
+    }
+    let post = |path: &str| h.client.post(format!("{}{path}", h.base)).bearer_auth(&guest);
+    assert_error(post("/v1/cogitator/read").json(&json!({"model": "guest-chat"})).send().await.unwrap(), 403, "insufficient_scope").await;
+    assert_error(get("/v1/chat/completions", &guest).send().await.unwrap(), 403, "insufficient_scope").await;
+    assert_eq!(get("/api/v1/media/tasks", &guest).send().await.unwrap().status(), 200);
+
+    for path in ["/v1/chat/completions", "/v1/embeddings", "/v1/audio/speech", "/v1/images/generations", "/api/v1/media/jobs"] {
+        for body in [json!({"model": "private"}), json!({})] {
+            let resp = post(path).json(&body).send().await.unwrap();
+            assert_error(resp, 403, "model_not_shared").await;
+        }
+    }
+    for body in [r#"{"model":"private","model":"guest-chat"}"#, r#"["guest-chat"]"#] {
+        let resp = post("/v1/chat/completions").header("content-type", "application/json").body(body).send().await.unwrap();
+        assert_error(resp, 403, "model_not_shared").await;
+    }
+    let accepted = h.chat_as(&guest, "guest-chat").await;
+    assert_eq!(accepted.status(), 200);
+    assert_eq!(accepted.headers()["x-cogitator-model"], "private");
+    let resp = post("/v1/embeddings").json(&json!({"model": "guest-chat", "input": "hello"})).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_error(post("/api/v1/media/jobs").send().await.unwrap(), 403, "model_not_shared").await;
+    for path in ["/v1/audio/speech", "/v1/images/generations"] {
+        let resp = post(path).json(&json!({"model": "guest-chat"})).send().await.unwrap();
+        assert_eq!(resp.status(), 404);
+        assert_eq!(resp.headers()["x-cogitator-model"], "private");
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn share_transcriptions_require_one_model_form_field() {
+    let h = start_with("share-audio", vec![engine("asr", 1000, 1, 600)], vec![role("listen", &["asr"])]).await;
+    let guest = KeyStore::open(&h.dir.join("keys.json")).unwrap().create_share("guest", vec![shared_model("listen", Class::Low)]).unwrap();
+    for (models, allowed) in [(&["listen"][..], true), (&["asr"][..], false), (&[][..], false), (&["listen", "asr"][..], false)] {
+        let mut form = reqwest::multipart::Form::new().part("file", reqwest::multipart::Part::text("RIFFfakeaudio").file_name("a.wav"));
+        for model in models {
+            form = form.text("model", *model);
+        }
+        let resp = h.client.post(format!("{}/v1/audio/transcriptions", h.base)).bearer_auth(&guest).multipart(form).send().await.unwrap();
+        if allowed {
+            assert_eq!(resp.status(), 200);
+            assert_eq!(resp.json::<Value>().await.unwrap()["text"], "hello from audio");
+        } else {
+            assert_error(resp, 403, "model_not_shared").await;
+        }
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn share_discovery_omits_other_models_and_fleet_metadata() {
+    let far = node("share-far", "private-peer", vec![engine("remote", 2000, 1, 600)], vec![], vec![]).await;
+    let h = node(
+        "share-near", "private-node",
+        vec![engine("shared", 1000, 1, 600), engine("private", 1000, 1, 600)],
+        vec![role("guest", &["remote@private-peer", "shared"]), role("private-role", &["private"])],
+        vec![peer_of("private-peer", &far)],
+    ).await;
+    wait_for_peer_models(&h, "remote@private-peer").await;
+    let guest = KeyStore::open(&h.dir.join("keys.json")).unwrap().create_share("guest", vec![
+        shared_model("shared", Class::Low), shared_model("guest", Class::Normal),
+    ]).unwrap();
+    let get = |path: &str| h.client.get(format!("{}{path}", h.base)).bearer_auth(&guest);
+    let list: Value = get("/v1/models").send().await.unwrap().json().await.unwrap();
+    assert_eq!(list["data"].as_array().unwrap().len(), 2);
+    assert!(list["data"].as_array().unwrap().iter().any(|m| m["id"] == "shared"));
+    assert!(list["data"].as_array().unwrap().iter().any(|m| m["id"] == "guest" && m["role"] == true));
+    let capabilities: Value = get("/v1/cogitator/capabilities").send().await.unwrap().json().await.unwrap();
+    assert_eq!(capabilities["models"].as_array().unwrap().len(), 1);
+    assert_eq!(capabilities["models"][0]["id"], "shared");
+    assert!(capabilities["models"][0]["settings"][0]["tooltip"].is_string());
+    assert_eq!(capabilities["roles"], json!([{"id": "guest"}]));
+    assert_eq!(capabilities["media"], json!([]));
+    let served = h.chat_as(&guest, "guest").await;
+    assert_eq!(served.status(), 200);
+    assert_eq!(served.headers()["x-cogitator-host"], "private-peer");
+    for doc in [list, capabilities] {
+        let text = doc.to_string();
+        for private in [&far.base, far.base.trim_start_matches("http://"), "private-peer", "private-node", "private-role", "remote", "memory_mb", r#""hosts""#, r#""chain""#] {
+            assert!(!text.contains(private), "discovery exposed {private}");
+        }
+    }
+    h.finish().await;
+    far.finish().await;
+}
+
+#[tokio::test]
+async fn share_classes_control_eviction_and_ignore_hand_edited_interactive_entries() {
+    let h = start_with(
+        "share-class",
+        vec![engine("a", 4000, 1, 600), engine("b", 4000, 1, 600)],
+        vec![role("low-b", &["b"]), role("normal-b", &["b"]), role("disabled", &["b"])],
+    ).await;
+    let path = h.dir.join("keys.json");
+    let mut store = KeyStore::open(&path).unwrap();
+    let guest = store.create_share("guest", vec![
+        shared_model("low-b", Class::Low), shared_model("normal-b", Class::Normal), shared_model("disabled", Class::Low),
+    ]).unwrap();
+    let id = store.share_id("guest").unwrap();
+    let mut records: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let record = records.as_array_mut().unwrap().iter_mut().find(|r| r["id"] == id).unwrap();
+    record["class"] = json!("interactive");
+    record["models"][2]["class"] = json!("interactive");
+    std::fs::write(&path, serde_json::to_vec(&records).unwrap()).unwrap();
+
+    let chat = |model: &str, class: &str| {
+        h.client.post(format!("{}/v1/chat/completions", h.base)).bearer_auth(&guest)
+            .header("x-cogitator-class", class).json(&json!({"model": model, "messages": []}))
+    };
+    assert_error(chat("disabled", "low").send().await.unwrap(), 403, "model_not_shared").await;
+    assert_eq!(h.chat("a", json!({})).await.status(), 200);
+    assert_error(chat("low-b", "normal").send().await.unwrap(), 503, "deferred").await;
+    assert_error(chat("normal-b", "low").send().await.unwrap(), 503, "deferred").await;
+    let hold = h.manager.ensure_loaded("a", Class::Normal).await.unwrap();
+    assert_error(chat("normal-b", "interactive").send().await.unwrap(), 503, "no_capacity").await;
+    assert!(h.manager.is_loaded("a"));
+    drop(hold);
+    assert_eq!(chat("normal-b", "interactive").send().await.unwrap().status(), 200);
+    assert!(!h.manager.is_loaded("a"));
     h.finish().await;
 }
 

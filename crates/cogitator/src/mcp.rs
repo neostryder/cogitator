@@ -35,6 +35,7 @@ pub fn tools() -> Value {
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "cogitator_media_create", "description": "Make an image from a text description on this host's image model, and return the picture inline. Read the media prompting advice from cogitator_capabilities first. Waits for the picture; a busy machine may queue the job.",
          "inputSchema": {"type": "object", "properties": {
+            "model": {"type": "string", "description": "The media model name. A share key requires an explicit model."},
             "prompt": {"type": "string", "description": "What the picture shows, in plain sentences: subject, setting, light, style. No negative prompt."},
             "width": {"type": "integer", "description": "Pixels, a multiple of 16 from 256 to 2048. Default 1024."},
             "height": {"type": "integer", "description": "Pixels, a multiple of 16 from 256 to 2048. Default 1024."},
@@ -115,7 +116,7 @@ pub async fn call(gw: &Gateway, name: &str, args: &Value) -> Result<Value> {
         "cogitator_capabilities" => gw.get("/v1/cogitator/capabilities").await,
         "cogitator_media_create" => {
             let mut body = json!({"task": "create", "prompt": arg(args, "prompt")?});
-            for key in ["width", "height", "steps", "seed"] {
+            for key in ["model", "width", "height", "steps", "seed"] {
                 if let Some(v) = args.get(key) {
                     body[key] = v.clone();
                 }

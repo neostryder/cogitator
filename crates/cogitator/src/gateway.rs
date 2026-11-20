@@ -13,10 +13,10 @@ use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use cogitator_core::config::{MEDIA_ENGINE_ID, split_member};
-use cogitator_core::keys::{Class, KeyStore, Scope};
+use cogitator_core::keys::{Class, KeyError, KeyStore, Scope, ShareModel};
 use futures_util::StreamExt;
 use serde_json::json;
 use sha2::Digest;
@@ -182,6 +182,8 @@ pub fn router(state: AppState) -> Router {
     let manage = Router::new()
         .merge(crate::samples::manage_routes(state.samples.clone()))
         .route("/api/v1/ledger", get(ledger))
+        .route("/api/v1/shares", get(list_shares))
+        .route("/api/v1/shares/{id}/models", put(set_share_models))
         .route("/api/v1/jobs", get(job_events))
         .route("/api/v1/jobs/{id}", get(job_snapshot))
         .route("/api/v1/hosts", get(hosts))
@@ -992,6 +994,29 @@ async fn list_models(State(state): State<AppState>, headers: axum::http::HeaderM
 
 async fn discovery_doc(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(discovery::build(&state.manager, &state.listen))
+}
+
+async fn list_shares(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let mut keys = state.keys.lock().unwrap();
+    keys.refresh();
+    Json(json!({"shares": keys.store.shares().collect::<Vec<_>>()}))
+}
+
+#[derive(serde::Deserialize)]
+struct ShareModels {
+    models: Vec<ShareModel>,
+}
+
+async fn set_share_models(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<ShareModels>) -> Response {
+    let result = state.keys.lock().unwrap().store.set_share_models(&id, body.models);
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(KeyError::ShareNotFound) => error(StatusCode::NOT_FOUND, "share_not_found", "no such share"),
+        Err(err @ (KeyError::EmptyShare | KeyError::InvalidShareModel | KeyError::InvalidShareClass)) => {
+            error(StatusCode::BAD_REQUEST, "invalid_share_models", &err.to_string())
+        }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "share_update_failed", "could not update the share"),
+    }
 }
 
 async fn ledger(State(state): State<AppState>) -> Json<crate::manager::LedgerView> {

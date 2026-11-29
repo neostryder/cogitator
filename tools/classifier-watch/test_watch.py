@@ -1,0 +1,35 @@
+import unittest
+
+import watch
+
+
+def run(rounds):
+    state, sent = {}, []
+    for i, results in enumerate(rounds):
+        state, events = watch.step(state, results, 1000.0 + 60 * i)
+        sent.append([e["severity"] for e in events])
+    return sent
+
+
+class StepTests(unittest.TestCase):
+    def test_one_node_down_never_alerts(self):
+        down_one = {"bilbo": False, "eru": True, "bazzite": True}
+        self.assertEqual(run([down_one] * 10), [[]] * 10)
+
+    def test_all_down_alerts_once_after_three_rounds(self):
+        none = {"bilbo": False, "eru": False, "bazzite": False}
+        self.assertEqual(run([none] * 6), [[], [], ["critical"], [], [], []])
+
+    def test_recovery_sends_one_notice(self):
+        none = {"bilbo": False, "eru": False}
+        up = {"bilbo": False, "eru": True}
+        self.assertEqual(run([none] * 3 + [up, up]), [[], [], ["critical"], ["info"], []])
+
+    def test_short_blip_stays_silent(self):
+        none = {"bilbo": False, "eru": False}
+        up = {"bilbo": True, "eru": False}
+        self.assertEqual(run([none, none, up, none, none]), [[]] * 5)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -114,6 +114,12 @@ impl Drop for LoadHold {
     }
 }
 
+/// An elastic engine is a guest on the GPU, so it gives the whole card back to a game or a pause. One that runs on the
+/// CPU has nothing to give back.
+fn cedes_gpu(cfg: &EngineConfig) -> bool {
+    cfg.elastic && !cfg.cpu_only()
+}
+
 /// An elastic engine is always on too.
 fn always_on(mut cfg: EngineConfig, warm: &HashSet<String>) -> EngineConfig {
     if cfg.elastic {
@@ -488,6 +494,12 @@ impl Manager {
     /// Pressure admission applies to every GPU engine; presence and game gating also apply to gated on-demand engines.
     fn gate_refusal(&self, cfg: &EngineConfig, class: Class, loaded: bool) -> Option<String> {
         let gate = self.gate.as_ref()?;
+        // An elastic guest is always on and weighs nothing, so nothing else holds it off; a game or a pause still does.
+        if cedes_gpu(cfg)
+            && let Some(why) = gate.media_hold()
+        {
+            return Some(why);
+        }
         // Idle engines the ledger would evict for this one are not a reason to refuse it; a background caller evicts nothing.
         let reclaimable: u64 = if class == Class::Low {
             0
@@ -576,6 +588,31 @@ impl Manager {
             if in_flight == 0 && self.unload_with(&id, false).await == Unload::Done {
                 freed.push(id);
             }
+        }
+        freed
+    }
+
+    /// Stops every elastic GPU engine that has nothing in flight, returning the ids. A game or a pause means the GPU is
+    /// the person's: an elastic guest is always on and outside the ledger, so neither the gated unload nor pressure
+    /// shedding reaches it, and its own gate cannot be trusted to recognize every game. The watchdog starts it again
+    /// once nothing holds the gate.
+    pub async fn unload_elastic_for_hold(self: &Arc<Self>) -> Vec<String> {
+        let ids: Vec<String> = {
+            let engines = self.engines.read().unwrap();
+            engines.iter().filter(|(_, e)| cedes_gpu(&e.cfg) && e.child.lock().unwrap().is_some()).map(|(id, _)| id.clone()).collect()
+        };
+        let mut freed = Vec::new();
+        for id in ids {
+            let _admit = self.admit.lock().await;
+            {
+                let mut ledger = self.ledger.lock().unwrap();
+                if ledger.entries().iter().any(|e| e.id == id && e.in_flight > 0) {
+                    continue;
+                }
+                ledger.remove(&id);
+            }
+            self.kill(&id).await;
+            freed.push(id);
         }
         freed
     }
@@ -1355,6 +1392,12 @@ pub fn spawn_gate_watch(manager: Arc<Manager>) {
                 let freed = manager.unload_gated_idle().await;
                 if !freed.is_empty() {
                     tracing::info!(%why, models = %freed.join(", "), "the load gate unloaded idle engines");
+                }
+            }
+            if let Some(why) = gate.media_hold() {
+                let freed = manager.unload_elastic_for_hold().await;
+                if !freed.is_empty() {
+                    tracing::info!(%why, models = %freed.join(", "), "the load gate stopped elastic engines");
                 }
             }
             if gate.config().pressure_shed {

@@ -2188,6 +2188,33 @@ async fn an_elastic_engine_counts_for_nothing_on_the_ledger_and_steps_aside_for_
 }
 
 #[tokio::test]
+async fn an_elastic_engine_leaves_the_gpu_for_a_game_and_returns_after_it() {
+    let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 900, ..Default::default() }));
+    let gate_cfg = cogitator_core::config::GateConfig { games: Vec::new(), game_holdoff_secs: 0, notify: false, yield_urls: Vec::new(), pressure_shed: false, ..Default::default() };
+    let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial.clone()))));
+    let mut guest = engine("guest", 0, 1, 600);
+    guest.elastic = true;
+    let mut cpu = engine("cpu-guest", 0, 1, 600);
+    cpu.elastic = true;
+    cpu.args.extend(["--device".into(), "cpu".into()]);
+    let spare = engine("spare", 500, 1, 600);
+    let h = start_node_gated("elastic-game", "test", vec![guest, cpu, spare], vec![role("pool", &["guest", "spare"])], Default::default(), Vec::new(), Some(gate)).await;
+    assert!(wait_for_state(&h, "guest", "ready", 12).await, "an elastic engine is always on");
+    assert!(wait_for_state(&h, "cpu-guest", "ready", 12).await);
+    dial.lock().unwrap().games = vec!["a Steam game (AppId 1)".into()];
+    assert!(wait_for_state(&h, "guest", "installed", 10).await, "a game stops the elastic engine");
+    assert_eq!(Harness::state_of(&h.ledger().await, "cpu-guest"), "ready", "a CPU engine has no GPU claim to give back");
+    let r = h.chat("pool", json!({})).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(served_by(&r), "spare", "the next member serves while the game runs");
+    tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+    assert_eq!(Harness::state_of(&h.ledger().await, "guest"), "installed", "the watchdog does not restart it during the game");
+    dial.lock().unwrap().games.clear();
+    assert!(wait_for_state(&h, "guest", "ready", 15).await, "it rejoins once the game has exited");
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn a_spread_role_sends_a_second_request_to_the_member_that_is_not_busy() {
     let pool = RoleConfig { spread: true, ..role("pool", &["a", "b"]) };
     let h = start_with("spread", vec![engine("a", 500, 1, 600), engine("b", 500, 1, 600)], vec![pool]).await;

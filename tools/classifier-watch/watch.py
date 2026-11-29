@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 
 ALL_DOWN_ROUNDS = 3
+FINGERPRINT = "cogitator-guard-all-down"
 PROBE_TEXT = "Please confirm the meeting is still on for Thursday."
 PROBE_TIMEOUT = 20
 
@@ -56,7 +57,8 @@ def step(state, results, now):
                 "severity": "info",
                 "title": "Prompt classifier is back",
                 "description": f"The classifier answers again on: {', '.join(ok)}. It was down on every node for {int(now - state.get('since', now)) // 60} minutes.",
-                "fingerprint": "classifier-all-down",
+                "fingerprint": "cogitator-guard-recovered",
+                "recovers": FINGERPRINT,
                 "class": "recovered",
             })
         state.update(rounds_down=0, alerted=False)
@@ -69,8 +71,8 @@ def step(state, results, now):
                 "severity": "critical",
                 "title": "Prompt classifier is down on every node",
                 "description": f"No node answered for {state['rounds_down']} checks: {', '.join(down)}. Mercury cannot screen mail until one comes back.",
-                "fingerprint": "classifier-all-down",
-                "class": "failed",
+                "fingerprint": FINGERPRINT,
+                "class": "all-down",
             })
             state["alerted"] = True
     state["last"] = {name: bool(good) for name, good in results.items()}
@@ -85,9 +87,11 @@ def send(event, notify):
         subprocess.run(notify, input=payload.encode(), shell=True, check=False, timeout=60, **flags)
         return
     kit = os.environ.get("CRESSET_NOTIFY", os.path.expanduser("~/.cresset/cresset_notify.py"))
-    cmd = [sys.executable, kit, "send", "--sender", "cogitator-watch", "--host", "cogitator",
+    cmd = [sys.executable, kit, "send", "--sender", "cogitator-watch", "--host", "Eru",
            "--component", "prompt-guard", "--class", event["class"], "--severity", event["severity"],
            "--title", event["title"], "--description", event["description"], "--fingerprint", event["fingerprint"]]
+    if event.get("recovers"):
+        cmd += ["--recovers", event["recovers"]]
     subprocess.run(cmd, check=False, timeout=60, **flags)
 
 

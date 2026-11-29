@@ -25,6 +25,15 @@ class StepTests(unittest.TestCase):
         up = {"bilbo": False, "eru": True}
         self.assertEqual(run([none] * 3 + [up, up]), [[], [], ["critical"], ["info"], []])
 
+    def test_recovery_names_the_alert_it_ends(self):
+        state = {}
+        for i in range(3):
+            state, events = watch.step(state, {"bilbo": False}, 1000.0 + 60 * i)
+        alert = events[0]
+        state, events = watch.step(state, {"bilbo": True}, 1300.0)
+        self.assertEqual(alert["class"], "all-down")
+        self.assertEqual(events[0]["recovers"], alert["fingerprint"])
+
     def test_short_blip_stays_silent(self):
         none = {"bilbo": False, "eru": False}
         up = {"bilbo": True, "eru": False}

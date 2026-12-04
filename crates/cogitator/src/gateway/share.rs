@@ -26,11 +26,11 @@ impl Grant {
             .any(|grant| grant.id == id && grant.kind == kind)
     }
 
-    fn select(&self, id: &str, prefer: GrantKind) -> Option<&ShareGrant> {
+    fn select(&self, id: &str) -> Option<&ShareGrant> {
         self.grants
             .iter()
             .filter(|grant| grant.id == id)
-            .min_by_key(|grant| grant.kind != prefer)
+            .min_by_key(|grant| grant.kind != GrantKind::Model)
     }
 }
 
@@ -177,6 +177,12 @@ pub(super) async fn prepare_proxy(
 ) -> Result<(Request, Class), RequestError> {
     let (mut parts, body) = req.into_parts();
     let transcription = matches!(route, Route::Transcription);
+    let content_type = parts.headers.get(header::CONTENT_TYPE);
+    let multipart = transcription
+        || (parts.uri.path() == "/v1/images/edits"
+            && content_type
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("multipart/form-data")));
     let limit = match route {
         Route::Transcription => MAX_UPLOAD,
         Route::MediaSubmit => MAX_MEDIA_BODY,
@@ -185,8 +191,7 @@ pub(super) async fn prepare_proxy(
     let bytes = to_bytes(body, limit)
         .await
         .map_err(|_| RequestError::BodyTooLarge)?;
-    let model = if transcription {
-        let content_type = parts.headers.get(header::CONTENT_TYPE);
+    let model = if multipart {
         multipart_model(content_type, &bytes).await
     } else {
         #[derive(serde::Deserialize)]
@@ -201,13 +206,8 @@ pub(super) async fn prepare_proxy(
             .map(|field| field.model)
     };
     let model = model.ok_or(RequestError::ModelNotShared)?;
-    let prefer = if state.manager.is_role(&model) {
-        GrantKind::Role
-    } else {
-        GrantKind::Model
-    };
     let selected = grant
-        .select(&model, prefer)
+        .select(&model)
         .filter(|grant| grant.kind != GrantKind::Role || state.manager.is_role(&model))
         .ok_or(RequestError::ModelNotShared)?;
     let class = if parts
@@ -219,7 +219,7 @@ pub(super) async fn prepare_proxy(
     } else {
         selected.class
     };
-    if !transcription {
+    if !multipart {
         parts.headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),

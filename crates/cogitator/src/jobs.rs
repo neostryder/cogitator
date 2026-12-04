@@ -2,13 +2,15 @@
 
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
+const MINUTE: u64 = 60_000;
 const DAY: u64 = 86_400_000;
 const RETAIN_EVENTS: u64 = 7 * DAY;
 const RETAIN_JOBS: u64 = 30 * DAY;
@@ -445,20 +447,42 @@ struct Inner {
     events: VecDeque<Event>,
     jobs: BTreeMap<String, Job>,
     live: HashMap<String, String>,
+    active: u64,
     bytes: u64,
     compacted_at: u64,
     fault: bool,
+    reported_full: bool,
+}
+
+impl Inner {
+    fn restore_append_position(&mut self) -> io::Result<()> {
+        self.file.set_len(self.bytes)?;
+        self.file.sync_all()?;
+        self.file.seek(SeekFrom::Start(self.bytes))?;
+        Ok(())
+    }
 }
 
 pub struct JobLog {
     path: PathBuf,
     _lock: File,
+    max_jobs: usize,
+    max_bytes: u64,
     inner: Mutex<Inner>,
     summarizer: OnceLock<Weak<crate::manager::Manager>>,
 }
 
 fn invalid() -> io::Error {
     io::Error::other("The job log is invalid.")
+}
+
+pub(crate) fn warn_unavailable(error: &io::Error) {
+    static LAST_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST_WARNING.lock().unwrap();
+    if last.is_none_or(|at| at.elapsed() >= Duration::from_millis(MINUTE)) {
+        *last = Some(Instant::now());
+        tracing::warn!(error = ?error.kind(), "Work is continuing without a complete job record.");
+    }
 }
 
 pub fn cursor(text: &str) -> Option<u64> {
@@ -481,6 +505,10 @@ pub fn valid_id(text: &str) -> bool {
 
 impl JobLog {
     pub fn open(data: &Path) -> io::Result<Arc<Self>> {
+        Self::open_with_limits(data, MAX_JOBS, MAX_BYTES)
+    }
+
+    fn open_with_limits(data: &Path, max_jobs: usize, max_bytes: u64) -> io::Result<Arc<Self>> {
         type Registry = Mutex<HashMap<PathBuf, Weak<JobLog>>>;
         static OPEN: OnceLock<Registry> = OnceLock::new();
         std::fs::create_dir_all(data.join("jobs"))?;
@@ -519,7 +547,7 @@ impl JobLog {
             file.write_all(b"\n")?;
             file.sync_all()?;
         }
-        if file.metadata()?.len() > MAX_BYTES {
+        if file.metadata()?.len() > max_bytes {
             return Err(invalid());
         }
         let mut bytes = Vec::new();
@@ -551,9 +579,11 @@ impl JobLog {
             events: VecDeque::new(),
             jobs: BTreeMap::new(),
             live: HashMap::new(),
+            active: 0,
             bytes: end as u64,
             compacted_at: 0,
             fault: false,
+            reported_full: false,
         };
         for job in checkpoint.jobs {
             if job.node != inner.node
@@ -578,10 +608,17 @@ impl JobLog {
                 .insert(event.job.local_id.clone(), event.job.clone());
             inner.events.push_back(event);
         }
+        inner.active = inner
+            .jobs
+            .values()
+            .filter(|job| !job.state.terminal())
+            .count() as u64;
         inner.file.seek(SeekFrom::End(0))?;
         let log = Arc::new(Self {
             path: path.clone(),
             _lock: lock,
+            max_jobs,
+            max_bytes,
             inner: Mutex::new(inner),
             summarizer: OnceLock::new(),
         });
@@ -625,10 +662,6 @@ impl JobLog {
     ) -> io::Result<Guard> {
         let summarize = !context.suppress_summary;
         let mut inner = self.inner.lock().unwrap();
-        self.compact(&mut inner, crate::activity::now_ms())?;
-        if inner.jobs.len() >= MAX_JOBS {
-            return Err(io::Error::other("The job log has reached its job limit."));
-        }
         let now = crate::activity::now_ms();
         let local_id = inner.last.checked_add(1).ok_or_else(invalid)?.to_string();
         let summary = context.metadata.stamp.summary.clone().unwrap_or_default();
@@ -674,8 +707,10 @@ impl JobLog {
     }
 
     fn append(&self, inner: &mut Inner, mut job: Job) -> io::Result<()> {
-        if inner.fault {
-            return Err(io::Error::other("The job log needs recovery."));
+        let recovering = inner.fault;
+        if recovering {
+            inner.restore_append_position()?;
+            inner.fault = false;
         }
         job.activity_line = None;
         if !valid_job(&job) {
@@ -690,30 +725,48 @@ impl JobLog {
         };
         let mut bytes = serde_json::to_vec(&event)?;
         bytes.push(b'\n');
-        let active = inner
-            .jobs
-            .values()
-            .filter(|j| !j.state.terminal() && j.id != event.job.id)
-            .count() as u64
+        let previous = inner.jobs.get(&event.job.local_id);
+        let new_job = previous.is_none();
+        let active = inner.active - u64::from(previous.is_some_and(|job| !job.state.terminal()))
             + u64::from(!event.job.state.terminal());
-        if inner.bytes + bytes.len() as u64 + active * RESERVE > MAX_BYTES {
-            return Err(io::Error::other(
-                "The job log is full inside its retention window.",
-            ));
+        if new_job {
+            self.compact(inner, at)?;
+        }
+        let needed = bytes.len() as u64 + active * RESERVE;
+        if (new_job && inner.jobs.len() >= self.max_jobs) || inner.bytes + needed > self.max_bytes {
+            self.evict_history(inner, &event.job.local_id, new_job, needed)?;
+        }
+        if (new_job && inner.jobs.len() >= self.max_jobs) || inner.bytes + needed > self.max_bytes {
+            let error = io::Error::other(if new_job {
+                "The job log is full of active jobs."
+            } else {
+                "The job log has no space for this update."
+            });
+            if !inner.reported_full {
+                tracing::error!("{error}");
+                inner.reported_full = true;
+            }
+            return Err(error);
         }
         if let Err(e) = inner
             .file
             .write_all(&bytes)
             .and_then(|_| inner.file.sync_all())
         {
-            let _ = inner
-                .file
-                .set_len(inner.bytes)
-                .and_then(|_| inner.file.sync_all())
-                .and_then(|_| inner.file.seek(SeekFrom::End(0)));
+            if !recovering {
+                tracing::error!(error = %e, "The job log could not append a record.");
+            }
             inner.fault = true;
+            let _ = inner.restore_append_position();
             return Err(e);
         }
+        if recovering {
+            tracing::info!("The job log recovered after an append failure.");
+        }
+        if new_job {
+            inner.reported_full = false;
+        }
+        inner.active = active;
         inner.bytes += bytes.len() as u64;
         inner.last = seq;
         if event.job.state.terminal()
@@ -785,8 +838,8 @@ impl JobLog {
             {
                 job.last_activity_at = Some(now);
                 job.updated_at = now;
-                if self.append(&mut inner, job).is_err() {
-                    tracing::error!("The job log could not record progress time.");
+                if let Err(error) = self.append(&mut inner, job) {
+                    warn_unavailable(&error);
                 }
             }
         }
@@ -838,17 +891,21 @@ impl JobLog {
         )?;
         let next = self.get(&guard.local_id).ok_or_else(invalid)?.id;
         self.patch(&guard.local_id, |job| job.retry_of = Some(prior.id))?;
-        self.patch(id, |job| job.retried_as = Some(next))?;
+        if let Err(error) = self.patch(id, |job| job.retried_as = Some(next))
+            && self.get(id).is_some()
+        {
+            return Err(error);
+        }
         Ok(guard)
     }
 
     pub fn page(&self, since: u64) -> Result<Page, PageError> {
         let mut inner = self.inner.lock().unwrap();
-        self.compact(&mut inner, crate::activity::now_ms())
-            .map_err(|_| PageError::Unavailable)?;
         if inner.fault {
             return Err(PageError::Unavailable);
         }
+        self.compact(&mut inner, crate::activity::now_ms())
+            .map_err(|_| PageError::Unavailable)?;
         if since < inner.floor {
             return Err(PageError::Stale {
                 oldest: inner.floor.to_string(),
@@ -890,22 +947,149 @@ impl JobLog {
     }
 
     fn compact(&self, inner: &mut Inner, now: u64) -> io::Result<()> {
-        if now.saturating_sub(inner.compacted_at) < DAY && inner.bytes < MAX_BYTES / 2 {
+        let elapsed = now.saturating_sub(inner.compacted_at);
+        if elapsed < DAY && (inner.bytes < self.max_bytes / 2 || elapsed < MINUTE) {
             return Ok(());
         }
+        inner.compacted_at = now;
         let drop_count = inner
             .events
             .iter()
             .take_while(|e| now.saturating_sub(e.at) > RETAIN_EVENTS)
             .count();
-        let expired = inner.jobs.values().any(|job| {
-            job.ended_at
-                .is_some_and(|at| now.saturating_sub(at) > RETAIN_JOBS)
-        });
-        if drop_count == 0 && !expired {
-            inner.compacted_at = now;
+        let mut expired: HashSet<_> = inner
+            .jobs
+            .values()
+            .filter(|job| {
+                job.ended_at
+                    .is_some_and(|at| now.saturating_sub(at) > RETAIN_JOBS)
+            })
+            .map(|job| job.local_id.clone())
+            .collect();
+        // A retained event can still replay its snapshot, even after the job's end date ages out.
+        for event in inner.events.iter().skip(drop_count) {
+            if expired.is_empty() {
+                break;
+            }
+            expired.remove(&event.job.local_id);
+        }
+        if drop_count == 0 && expired.is_empty() {
             return Ok(());
         }
+        self.rewrite(inner, self.checkpoint()?, drop_count, &expired)
+    }
+
+    fn evict_history(
+        &self,
+        inner: &mut Inner,
+        pending_id: &str,
+        new_job: bool,
+        needed: u64,
+    ) -> io::Result<()> {
+        let remove_count = if new_job && inner.jobs.len() >= self.max_jobs {
+            inner.jobs.len() - self.max_jobs * 9 / 10
+        } else {
+            0
+        };
+        let byte_pressure = inner.bytes + needed > self.max_bytes;
+        if inner.active as usize == inner.jobs.len() && (!byte_pressure || inner.events.is_empty())
+        {
+            return Ok(());
+        }
+        let target = if byte_pressure {
+            self.max_bytes * 9 / 10
+        } else {
+            self.max_bytes
+        };
+        let mut terminal: Vec<_> = inner
+            .jobs
+            .values()
+            .filter(|job| job.local_id != pending_id)
+            .filter_map(|job| Some((job.ended_at?, cursor(&job.local_id), job.local_id.as_str())))
+            .collect();
+        terminal.sort_unstable();
+
+        let checkpoint = self.checkpoint()?;
+        // The widest possible floor and one separator per job bound the replacement size.
+        let mut bytes = serde_json::to_vec(&Checkpoint {
+            version: 1,
+            node: inner.node.clone(),
+            floor: inner.last.to_string(),
+            jobs: Vec::new(),
+        })?
+        .len() as u64
+            + 1;
+        let mut base_sizes = HashMap::new();
+        for job in &checkpoint.jobs {
+            let size = serde_json::to_vec(job)?.len() as u64 + 1;
+            bytes += size;
+            base_sizes.insert(job.local_id.as_str(), size);
+        }
+        let mut last_event = HashMap::new();
+        let mut event_sizes = Vec::with_capacity(inner.events.len());
+        for (index, event) in inner.events.iter().enumerate() {
+            let size = serde_json::to_vec(event)?.len() as u64 + 1;
+            bytes += size;
+            event_sizes.push(size);
+            last_event.insert(event.job.local_id.as_str(), index + 1);
+        }
+
+        let mut removed = HashSet::new();
+        let mut drop_count = 0;
+        for candidate in terminal.into_iter().map(Some).chain([None]) {
+            if removed.len() >= remove_count && bytes + needed <= target {
+                break;
+            }
+            let through = if let Some((_, _, id)) = candidate {
+                removed.insert(id.to_string());
+                bytes -= base_sizes.remove(id).unwrap_or(0);
+                last_event.get(id).copied().unwrap_or(0)
+            } else if bytes + needed > target {
+                // An active job can keep its snapshot while its event history moves below the floor.
+                inner.events.len()
+            } else {
+                break;
+            };
+            for (index, size) in event_sizes
+                .iter()
+                .enumerate()
+                .take(through)
+                .skip(drop_count)
+            {
+                let job = &inner.events[index].job;
+                let id = job.local_id.as_str();
+                bytes -= size;
+                if !removed.contains(id) {
+                    let size = serde_json::to_vec(job)?.len() as u64 + 1;
+                    bytes += size;
+                    bytes -= base_sizes.insert(id, size).unwrap_or(0);
+                }
+                drop_count = index + 1;
+                if candidate.is_none() && bytes + needed <= target {
+                    break;
+                }
+            }
+        }
+        if drop_count == 0 && removed.is_empty() {
+            return Ok(());
+        }
+        self.rewrite(inner, checkpoint, drop_count, &removed)
+    }
+
+    fn checkpoint(&self) -> io::Result<Checkpoint> {
+        let mut old = BufReader::new(File::open(&self.path)?);
+        let mut bytes = Vec::new();
+        old.read_until(b'\n', &mut bytes)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn rewrite(
+        &self,
+        inner: &mut Inner,
+        checkpoint: Checkpoint,
+        drop_count: usize,
+        removed: &HashSet<String>,
+    ) -> io::Result<()> {
         let floor = if drop_count == 0 {
             inner.floor
         } else {
@@ -913,27 +1097,24 @@ impl JobLog {
         };
         // The checkpoint describes state at the new floor, before the retained events replay.
         let mut base = BTreeMap::new();
-        let mut old = std::io::BufReader::new(File::open(&self.path)?);
-        let mut bytes = Vec::new();
-        std::io::BufRead::read_until(&mut old, b'\n', &mut bytes)?;
-        let checkpoint: Checkpoint =
-            serde_json::from_slice(bytes.split(|b| *b == b'\n').next().ok_or_else(invalid)?)?;
         for job in checkpoint.jobs {
-            base.insert(job.local_id.clone(), job);
+            if !removed.contains(&job.local_id) {
+                base.insert(job.local_id.clone(), job);
+            }
         }
         for event in inner.events.iter().take(drop_count) {
-            base.insert(event.job.local_id.clone(), event.job.clone());
+            if !removed.contains(&event.job.local_id) {
+                base.insert(event.job.local_id.clone(), event.job.clone());
+            }
         }
-        base.retain(|_, job| {
-            !job.state.terminal() || now.saturating_sub(job.ended_at.unwrap()) <= RETAIN_JOBS
-        });
         let tmp = self.path.with_extension("tmp");
-        let mut replacement = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .truncate(true)
             .read(true)
             .write(true)
             .open(&tmp)?;
+        let mut replacement = BufWriter::new(file);
         serde_json::to_writer(
             &mut replacement,
             &Checkpoint {
@@ -948,24 +1129,21 @@ impl JobLog {
             serde_json::to_writer(&mut replacement, event)?;
             replacement.write_all(b"\n")?;
         }
-        replacement.sync_all()?;
+        let replacement = replacement.into_inner()?;
         let length = replacement.metadata()?.len();
-        if length > MAX_BYTES {
+        if length > self.max_bytes {
             return Err(invalid());
         }
-        drop(old);
+        replacement.sync_all()?;
         std::fs::rename(&tmp, &self.path)?;
         inner.file = replacement;
         inner.bytes = length;
         inner.floor = floor;
         inner.events.drain(..drop_count);
-        inner.jobs.retain(|_, job| {
-            !job.state.terminal() || now.saturating_sub(job.ended_at.unwrap()) <= RETAIN_JOBS
-        });
-        inner
-            .live
-            .retain(|id, _| inner.jobs.get(id).is_some_and(|j| !j.state.terminal()));
-        inner.compacted_at = now;
+        for id in removed {
+            inner.jobs.remove(id);
+            inner.live.remove(id);
+        }
         Ok(())
     }
 
@@ -1055,16 +1233,14 @@ async fn fill_summary(
     {
         let summary = summary_line(&text);
         if !summary.is_empty()
-            && log
-                .patch(id, |job| {
-                    if job.summary_source == "none" && !job.compacted {
-                        job.summary = summary;
-                        job.summary_source = "local-model".into();
-                    }
-                })
-                .is_err()
+            && let Err(error) = log.patch(id, |job| {
+                if job.summary_source == "none" && !job.compacted {
+                    job.summary = summary;
+                    job.summary_source = "local-model".into();
+                }
+            })
         {
-            tracing::error!("The job log could not record a summary.");
+            warn_unavailable(&error);
         }
     }
 }
@@ -1295,8 +1471,8 @@ impl UsageReader {
                 .filter(|c| c.is_finite() && *c >= 0.0),
             source: "reported".into(),
         };
-        if log.patch(id, |job| job.usage = Some(usage)).is_err() {
-            tracing::error!("The job log could not record usage.");
+        if let Err(error) = log.patch(id, |job| job.usage = Some(usage)) {
+            warn_unavailable(&error);
         }
     }
 }
@@ -1304,12 +1480,11 @@ impl UsageReader {
 impl Drop for Guard {
     fn drop(&mut self) {
         if !self.finished
-            && self
-                .log
-                .transition(&self.local_id, State::Canceled, Some("interrupted"))
-                .is_err()
+            && let Err(error) =
+                self.log
+                    .transition(&self.local_id, State::Canceled, Some("interrupted"))
         {
-            tracing::error!("The job log could not record an interrupted job.");
+            warn_unavailable(&error);
         }
     }
 }
@@ -1579,37 +1754,219 @@ mod tests {
     }
 
     #[test]
-    fn a_full_window_refuses_new_events_without_advancing_the_cursor() {
-        let (_dir, log) = log();
-        let before = log.page(0).unwrap().next;
-        {
-            let mut inner = log.inner.lock().unwrap();
-            inner.bytes = MAX_BYTES - 1;
+    fn count_pressure_evicts_by_end_time_and_replays_the_retained_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = JobLog::open_with_limits(dir.path(), 10, MAX_BYTES).unwrap();
+        let active = begin(&log, Kind::Install).detach();
+        let recent = begin(&log, Kind::Download).detach();
+        let mut oldest = begin(&log, Kind::Download);
+        oldest.finish(State::Done, "completed").unwrap();
+        let end = log.get(&oldest.local_id).unwrap().ended_at.unwrap() + 1;
+        let floor = cursor(&log.page(0).unwrap().next).unwrap();
+        let oldest = oldest.detach();
+        log.patch(&recent, |job| {
+            job.state = State::Done;
+            job.ended_at = Some(end);
+            job.duration_ms = Some(end - job.created_at);
+        })
+        .unwrap();
+        for _ in 0..7 {
+            let mut job = begin(&log, Kind::Download);
+            job.finish(State::Done, "completed").unwrap();
         }
-        assert!(log.begin(Kind::Download, None, None, "download").is_err());
-        assert_eq!(log.page(0).unwrap().next, before);
+        let next = begin(&log, Kind::Install).detach();
+        assert_eq!(log.inner.lock().unwrap().jobs.len(), 10);
+        assert!(log.get(&oldest).is_none());
+        assert_eq!(log.get(&active).unwrap().state, State::Queued);
+        assert_eq!(log.get(&recent).unwrap().state, State::Done);
+        assert!(
+            matches!(log.page(floor - 1), Err(PageError::Stale { oldest }) if oldest == floor.to_string())
+        );
+        let page = log.page(floor).unwrap();
+        assert_eq!(page.next, next);
+        assert_eq!(page.events[0].seq, (floor + 1).to_string());
+
+        drop(log);
+        let log = JobLog::open(dir.path()).unwrap();
+        assert!(
+            matches!(log.page(floor - 1), Err(PageError::Stale { oldest }) if oldest == floor.to_string())
+        );
+        assert_eq!(log.get(&active).unwrap().state, State::Queued);
+        assert_eq!(log.get(&recent).unwrap().state, State::Done);
+        assert!(log.get(&oldest).is_none());
+        assert_eq!(
+            serde_json::to_vec(&log.page(floor).unwrap()).unwrap(),
+            serde_json::to_vec(&page).unwrap()
+        );
     }
 
     #[test]
-    fn a_failed_write_makes_the_feed_unavailable_without_publishing_a_sequence() {
+    fn an_active_job_limit_preserves_the_cursor_until_a_job_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = JobLog::open_with_limits(dir.path(), 2, MAX_BYTES).unwrap();
+        let active = begin(&log, Kind::Install).detach();
+        let mut finishing = begin(&log, Kind::Install);
+        let before = log.page(0).unwrap().next;
+        let error = log
+            .begin(Kind::Download, None, None, "download")
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "The job log is full of active jobs.");
+        assert_eq!(log.page(0).unwrap().next, before);
+        finishing.finish(State::Done, "completed").unwrap();
+        let next = begin(&log, Kind::Install);
+        assert!(log.get(&finishing.local_id).is_none());
+        assert_eq!(log.get(&active).unwrap().state, State::Queued);
+        assert_eq!(log.get(&next.local_id).unwrap().state, State::Queued);
+    }
+
+    #[test]
+    fn byte_pressure_clears_history_and_keeps_space_for_active_jobs() {
         let (dir, log) = log();
-        let job = begin(&log, Kind::Download);
-        let id = job.detach();
-        let before = log.inner.lock().unwrap().last;
-        {
-            let mut inner = log.inner.lock().unwrap();
-            inner.file = File::open(&log.path).unwrap();
-        }
-        assert!(log.transition(&id, State::Running, None).is_err());
-        assert_eq!(log.inner.lock().unwrap().last, before);
-        assert!(matches!(log.page(0), Err(PageError::Unavailable)));
+        let active = begin(&log, Kind::Install).detach();
+        let finished: Vec<_> = (0..12)
+            .map(|_| {
+                let mut job = begin(&log, Kind::Download);
+                job.finish(State::Done, "completed").unwrap();
+                job.detach()
+            })
+            .collect();
+        let limit = log.inner.lock().unwrap().bytes + 2 * RESERVE;
         drop(log);
+        let log = JobLog::open_with_limits(dir.path(), MAX_JOBS, limit).unwrap();
+        let next = begin(&log, Kind::Install).detach();
+        assert!(log.get(&finished[0]).is_none());
+        assert!(log.get(finished.last().unwrap()).is_some());
+        assert_eq!(log.get(&active).unwrap().state, State::Queued);
+        assert!(log.inner.lock().unwrap().bytes + 2 * RESERVE <= limit * 9 / 10);
+        drop(log);
+
+        let log = JobLog::open_with_limits(dir.path(), MAX_JOBS, limit).unwrap();
+        assert!(matches!(log.page(0), Err(PageError::Stale { .. })));
+        assert_eq!(log.get(&active).unwrap().state, State::Queued);
+        assert_eq!(log.get(&next).unwrap().state, State::Queued);
+    }
+
+    #[test]
+    fn compaction_scans_at_most_once_a_minute_above_half_the_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = JobLog::open_with_limits(dir.path(), MAX_JOBS, 32 * 1024).unwrap();
+        while log.inner.lock().unwrap().bytes < log.max_bytes / 2 {
+            let mut job = begin(&log, Kind::Download);
+            job.finish(State::Done, "completed").unwrap();
+        }
+        let now = crate::activity::now_ms();
+        let mut inner = log.inner.lock().unwrap();
+        inner.compacted_at = 0;
+        log.compact(&mut inner, now).unwrap();
+        assert_eq!(inner.compacted_at, now);
+        assert_eq!(inner.floor, 0);
+        inner.events[0].at = now - RETAIN_EVENTS - 1;
+        log.compact(&mut inner, now + MINUTE - 1).unwrap();
+        assert_eq!(inner.compacted_at, now);
+        assert_eq!(inner.floor, 0);
+        log.compact(&mut inner, now + MINUTE).unwrap();
+        assert_eq!(inner.compacted_at, now + MINUTE);
+        assert_eq!(inner.floor, 1);
+    }
+
+    #[test]
+    fn a_log_with_sixty_thousand_finished_jobs_accepts_new_work() {
+        let (dir, log) = log();
+        let mut job = begin(&log, Kind::Download);
+        job.finish(State::Done, "completed").unwrap();
+        let template = log.get(&job.local_id).unwrap();
+        let path = log.path.clone();
+        drop(job);
+        drop(log);
+
+        let start = crate::activity::now_ms() - 60_001;
+        let snapshot = |seq: u64| {
+            let mut job = template.clone();
+            let at = start + seq;
+            job.local_id = seq.to_string();
+            job.id = format!("{}:{}", job.node, job.local_id);
+            job.created_at = at;
+            job.ended_at = Some(at);
+            job.duration_ms = Some(0);
+            job.updated_at = at;
+            job.last_activity_at = Some(at);
+            job
+        };
+        let mut file = BufWriter::new(File::create(path).unwrap());
+        serde_json::to_writer(
+            &mut file,
+            &Checkpoint {
+                version: 1,
+                node: template.node.clone(),
+                floor: "10000".into(),
+                jobs: (1..=10_000).map(snapshot).collect(),
+            },
+        )
+        .unwrap();
+        file.write_all(b"\n").unwrap();
+        for seq in 10_001..=60_000 {
+            serde_json::to_writer(
+                &mut file,
+                &Event {
+                    seq: seq.to_string(),
+                    at: start + seq,
+                    job: snapshot(seq),
+                },
+            )
+            .unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        file.into_inner().unwrap().sync_all().unwrap();
+
         let log = JobLog::open(dir.path()).unwrap();
-        assert_eq!(log.get(&id).unwrap().state, State::Failed);
-        assert_eq!(
-            log.page(before).unwrap().events[0].seq,
-            (before + 1).to_string()
-        );
+        assert_eq!(log.inner.lock().unwrap().jobs.len(), 60_000);
+        let next = begin(&log, Kind::Install).detach();
+        assert_eq!(next, "60001");
+        assert_eq!(log.inner.lock().unwrap().jobs.len(), 45_001);
+        assert!(log.get("15000").is_none());
+        assert!(log.get("15001").is_some());
+        assert!(matches!(log.page(10_000), Err(PageError::Stale { oldest }) if oldest == "15000"));
+    }
+
+    #[test]
+    fn a_failed_write_can_recover_on_the_next_begin_or_update() {
+        for recover_with_begin in [false, true] {
+            let (dir, log) = log();
+            let id = begin(&log, Kind::Install).detach();
+            let before = log.inner.lock().unwrap().last;
+            let writable = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&log.path)
+                .unwrap();
+            log.inner.lock().unwrap().file = File::open(&log.path).unwrap();
+            assert!(log.transition(&id, State::Running, None).is_err());
+            assert!(log.begin(Kind::Install, None, None, "install").is_err());
+            assert_eq!(log.inner.lock().unwrap().last, before);
+            assert!(matches!(log.page(0), Err(PageError::Unavailable)));
+
+            OpenOptions::new()
+                .append(true)
+                .open(&log.path)
+                .unwrap()
+                .write_all(b"{\"seq\":")
+                .unwrap();
+            log.inner.lock().unwrap().file = writable;
+            if recover_with_begin {
+                begin(&log, Kind::Install).detach();
+            } else {
+                log.patch(&id, |job| job.model = Some("updated-model".into()))
+                    .unwrap();
+            }
+            assert!(!log.inner.lock().unwrap().fault);
+            let page = log.page(before).unwrap();
+            assert_eq!(page.events.len(), 1);
+            assert_eq!(page.next, (before + 1).to_string());
+            drop(log);
+            let log = JobLog::open(dir.path()).unwrap();
+            assert_eq!(log.page(before).unwrap().next, page.next);
+        }
     }
 
     #[test]

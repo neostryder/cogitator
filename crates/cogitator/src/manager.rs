@@ -326,6 +326,28 @@ impl Manager {
         Ok(log)
     }
 
+    pub(crate) fn start_job(
+        self: &Arc<Self>,
+        kind: crate::jobs::Kind,
+        route: Option<&str>,
+        model: Option<&str>,
+        activity: &str,
+    ) -> Option<crate::jobs::Guard> {
+        let result = self.jobs().and_then(|log| {
+            log.attach(self);
+            let job = log.begin(kind, route, model, activity)?;
+            job.running()?;
+            Ok(job)
+        });
+        match result {
+            Ok(job) => Some(job),
+            Err(error) => {
+                crate::jobs::warn_unavailable(&error);
+                None
+            }
+        }
+    }
+
     pub fn usage(&self) -> &crate::usage::UsageLog {
         &self.usage
     }
@@ -1047,10 +1069,10 @@ impl Manager {
         if let Some(why) = self.gate_refusal_yielding(&engine.cfg, class, false).await {
             return Err(LoadError::GateClosed(why));
         }
-        let log = self.jobs().map_err(|_| LoadError::StartFailed("The job log is unavailable.".into()))?;
-        let mut job = log.begin(crate::jobs::Kind::ModelLoad, None, Some(id), "load model").map_err(|_| LoadError::StartFailed("The job log is unavailable.".into()))?;
-        job.running().map_err(|_| LoadError::StartFailed("The job log is unavailable.".into()))?;
-        log.progress(&job.local_id, "The model is starting.");
+        let mut job = self.start_job(crate::jobs::Kind::ModelLoad, None, Some(id), "load model");
+        if let Some(job) = &job {
+            job.log.progress(&job.local_id, "The model is starting.");
+        }
         let victims = {
             let mut ledger = self.ledger.lock().unwrap();
             let planning_class = if class == Class::Low { Class::Normal } else { class };
@@ -1058,12 +1080,16 @@ impl Manager {
             let victims = match ledger.plan_reclaiming(id, engine.cfg.ledger_mb(), engine.cfg.priority, planning_class, reclaim) {
                 Admission::Fits => Vec::new(),
                 Admission::Evict(_) if class == Class::Low => {
-                    let _ = job.finish(crate::jobs::State::Failed, "deferred");
+                    if let Some(job) = &mut job {
+                        let _ = job.finish(crate::jobs::State::Failed, "deferred");
+                    }
                     return Err(LoadError::Deferred);
                 }
                 Admission::Evict(v) => v,
                 Admission::NoCapacity => {
-                    let _ = job.finish(crate::jobs::State::Failed, "no_capacity");
+                    if let Some(job) = &mut job {
+                        let _ = job.finish(crate::jobs::State::Failed, "no_capacity");
+                    }
                     return Err(LoadError::NoCapacity);
                 }
             };
@@ -1073,7 +1099,7 @@ impl Manager {
             victims
         };
         let deadline = Instant::now() + Duration::from_secs(self.preempt_drain_secs);
-        let load_context = job.context();
+        let load_context = job.as_ref().map_or_else(crate::jobs::current, crate::jobs::Guard::context);
         let load_context = &load_context;
         futures_util::future::join_all(victims.iter().map(|v| async move {
             while self.is_busy(v) && Instant::now() < deadline {
@@ -1107,17 +1133,19 @@ impl Manager {
         }
         match self.spawn_and_wait(&engine).await {
             Ok(()) => {
-                if job.finish(crate::jobs::State::Done, "loaded").is_err() {
-                    self.ledger.lock().unwrap().remove(id);
-                    self.kill(id).await;
-                    return Err(LoadError::StartFailed("The job log is unavailable.".into()));
+                if let Some(job) = &mut job
+                    && let Err(error) = job.finish(crate::jobs::State::Done, "loaded")
+                {
+                    crate::jobs::warn_unavailable(&error);
                 }
                 self.usage.touch(id);
                 Ok(Lease { manager: self.clone(), id: id.to_string(), port: engine.cfg.port, class, run })
             }
             Err(e) => {
-                if job.finish(crate::jobs::State::Failed, "load_failed").is_err() {
-                    tracing::error!("The job log could not record a failed load.");
+                if let Some(job) = &mut job
+                    && let Err(error) = job.finish(crate::jobs::State::Failed, "load_failed")
+                {
+                    crate::jobs::warn_unavailable(&error);
                 }
                 self.ledger.lock().unwrap().remove(id);
                 self.kill(id).await;

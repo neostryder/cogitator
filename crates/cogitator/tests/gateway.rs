@@ -3942,3 +3942,333 @@ async fn manage_can_list_and_replace_share_models() {
     assert_eq!(json!(keys.person(&key.id).unwrap().grants(|_| false)), replacement["grants"]);
     h.finish().await;
 }
+
+const PUBLIC_SHARE_URL: &str = "https://share.example.invalid";
+
+async fn share_listener(h: &Harness, tokens: Option<std::sync::Arc<dyn cogitator::cloudflare::ServiceTokens>>) -> String {
+    let config = cogitator_core::config::ShareConfig {
+        public_base_url: Some(PUBLIC_SHARE_URL.into()),
+        trust_cloudflare_connecting_ip: true,
+        ..Default::default()
+    };
+    let state = gateway::app_state(h.manager.clone(), h.dir.join("keys.json")).unwrap().with_sharing(config, tokens);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, gateway::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+    });
+    base
+}
+
+async fn share_invite(h: &Harness, base: &str, person: &str, grants: Value) -> Value {
+    let response = h.client.post(format!("{base}/api/v1/shares/invites")).bearer_auth(&h.manage)
+        .json(&json!({"person": person, "grants": grants})).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    response.json().await.unwrap()
+}
+
+fn share_redeem(h: &Harness, base: &str, invite: &Value, device: &str) -> reqwest::RequestBuilder {
+    h.client.post(format!("{base}/v1/cogitator/share/redeem"))
+        .json(&json!({"code": invite["code"], "device": device}))
+}
+
+async fn share_get(h: &Harness, base: &str, key: &str, path: &str) -> Value {
+    let response = h.client.get(format!("{base}{path}")).bearer_auth(key).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn share_invites_are_opaque_single_use_and_expire() {
+    use base64::Engine as _;
+    let h = start("share-invite", vec![]).await;
+    let base = share_listener(&h, None).await;
+    let path = h.dir.join("keys.json");
+    let grant = json!([{"id": "chat", "kind": "role"}]);
+    let invite = share_invite(&h, &base, "guest", grant.clone()).await;
+    let code = invite["code"].as_str().unwrap();
+    let parts: Vec<_> = code.split('.').collect();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0], "cgs1");
+    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(parts[1]).unwrap(), PUBLIC_SHARE_URL.as_bytes());
+    assert!(hex::decode(parts[2]).unwrap().len() >= 16);
+    assert!(invite["expires_at"].as_u64().unwrap().abs_diff(cogitator::usage::now_secs() + 86400) <= 2);
+    assert!(!std::fs::read_to_string(&path).unwrap().contains(code));
+    assert_error(share_redeem(&h, &base, &invite, code).send().await.unwrap(), 400, "invalid_invite").await;
+
+    let (a, b) = tokio::join!(share_redeem(&h, &base, &invite, "laptop").send(), share_redeem(&h, &base, &invite, "desktop").send());
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let (success, failure) = if a.status() == 200 { (a, b) } else { (b, a) };
+    assert_eq!(success.status(), 200);
+    assert_eq!(success.headers()["cache-control"], "no-store");
+    let redeemed: Value = success.json().await.unwrap();
+    let key = redeemed["key"].as_str().unwrap();
+    assert_eq!(redeemed["cogitator_share"], 2);
+    assert_eq!(redeemed["access"], Value::Null);
+    assert_eq!(redeemed["url"], PUBLIC_SHARE_URL);
+    assert_eq!(redeemed["grants"], json!([{"id": "chat", "kind": "role", "class": "low"}]));
+    assert!(!std::fs::read_to_string(&path).unwrap().contains(key));
+    assert_eq!(failure.status(), 400);
+    let invalid: Value = failure.json().await.unwrap();
+
+    let expired = share_invite(&h, &base, "expired", grant).await;
+    let mut data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    data["invites"][0]["expires_at"] = json!(0);
+    std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    for offer in [&invite, &expired, &json!({"code": "cgs1.unknown.forged"})] {
+        let response = share_redeem(&h, &base, offer, "replay").send().await.unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(response.json::<Value>().await.unwrap(), invalid);
+    }
+    for body in ["{".to_string(), "x".repeat(17 * 1024)] {
+        let response = h.client.post(format!("{base}/v1/cogitator/share/redeem")).body(body).send().await.unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(response.json::<Value>().await.unwrap(), invalid);
+    }
+    for (method, suffix) in [(reqwest::Method::GET, "me"), (reqwest::Method::POST, "requests"), (reqwest::Method::POST, "redeem/unknown")] {
+        assert_error(h.client.request(method, format!("{base}/v1/cogitator/share/{suffix}")).send().await.unwrap(), 401, "missing_key").await;
+    }
+    assert_error(h.client.get(format!("{base}/v1/cogitator/share/me")).bearer_auth(&h.manage).send().await.unwrap(), 403, "insufficient_scope").await;
+    let me = share_get(&h, &base, key, "/v1/cogitator/share/me").await;
+    let readable = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"{").unwrap();
+    assert_eq!(share_get(&h, &base, key, "/v1/cogitator/share/me").await, me);
+    let response = h.client.post(format!("{base}/api/v1/shares/invites")).bearer_auth(&h.manage)
+        .json(&json!({"person": "unavailable"})).send().await.unwrap();
+    assert_error(response, 503, "share_unavailable").await;
+    std::fs::write(&path, readable).unwrap();
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn share_redemption_limits_failures_by_address_and_globally() {
+    let h = start("share-rate", vec![]).await;
+    let base = share_listener(&h, None).await;
+    let invite = json!({"code": "forged"});
+    for index in 1..=8 {
+        let response = share_redeem(&h, &h.base, &invite, "desktop").header("cf-connecting-ip", format!("192.0.2.{index}")).send().await.unwrap();
+        assert_error(response, 400, "invalid_invite").await;
+    }
+    assert_error(share_redeem(&h, &h.base, &invite, "desktop").header("cf-connecting-ip", "192.0.2.99")
+        .send().await.unwrap(), 429, "redeem_limited").await;
+    for group in 1..=8 {
+        let ip = format!("192.0.2.{group}");
+        for _ in 0..8 {
+            let response = share_redeem(&h, &base, &invite, "desktop").header("cf-connecting-ip", &ip).send().await.unwrap();
+            assert_error(response, 400, "invalid_invite").await;
+        }
+        let response = share_redeem(&h, &base, &invite, "desktop").header("cf-connecting-ip", &ip).send().await.unwrap();
+        assert_eq!(response.headers()["retry-after"], "60");
+        assert_error(response, 429, "redeem_limited").await;
+    }
+    let response = share_redeem(&h, &base, &invite, "desktop").header("cf-connecting-ip", "192.0.2.99").send().await.unwrap();
+    assert_error(response, 429, "redeem_limited").await;
+    h.finish().await;
+}
+
+#[derive(Default)]
+struct FakeTokens {
+    minted: std::sync::atomic::AtomicUsize,
+    deleted: std::sync::Mutex<Vec<String>>,
+    fail_delete: std::sync::atomic::AtomicBool,
+}
+
+impl cogitator::cloudflare::ServiceTokens for FakeTokens {
+    fn create<'a>(&'a self, _: &'a str) -> std::pin::Pin<Box<dyn Future<Output = Result<cogitator::cloudflare::MintedToken, cogitator::cloudflare::TokenError>> + Send + 'a>> {
+        Box::pin(async move {
+            let id = self.minted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(cogitator::cloudflare::MintedToken {
+                id: format!("provider-{id}"),
+                access: cogitator::cloudflare::TokenAccess {
+                    client_id: format!("test-client-{id}"),
+                    client_secret: format!("test-secret-{id}"),
+                },
+            })
+        })
+    }
+
+    fn delete<'a>(&'a self, id: &'a str) -> std::pin::Pin<Box<dyn Future<Output = Result<(), cogitator::cloudflare::TokenError>> + Send + 'a>> {
+        Box::pin(async move {
+            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(cogitator::cloudflare::TokenError);
+            }
+            self.deleted.lock().unwrap().push(id.to_string());
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn share_devices_follow_grant_edits_and_revoke_service_tokens() {
+    let h = start_with("share-devices", vec![engine("local", 1000, 1, 600), engine("other", 1000, 1, 600)], vec![role("chat", &["local"])]).await;
+    let tokens = std::sync::Arc::new(FakeTokens::default());
+    let base = share_listener(&h, Some(tokens.clone())).await;
+    let grants = json!([{"id": "chat", "kind": "role"}]);
+    let first = share_invite(&h, &base, "guest", grants).await;
+    let second = share_invite(&h, &base, "guest", json!([])).await;
+    assert_eq!(tokens.minted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let laptop: Value = share_redeem(&h, &base, &first, "laptop").send().await.unwrap().json().await.unwrap();
+    let desktop: Value = share_redeem(&h, &base, &second, "desktop").send().await.unwrap().json().await.unwrap();
+    let third = share_invite(&h, &base, "guest", json!([])).await;
+    let tablet: Value = share_redeem(&h, &base, &third, "tablet").send().await.unwrap().json().await.unwrap();
+    let key = |device: &Value| device["key"].as_str().unwrap().to_string();
+    assert_eq!(laptop["access"]["client_id"], "test-client-0");
+    assert!(laptop["access"]["client_secret"].as_str().unwrap() == "test-secret-0");
+    assert!(desktop["access"]["client_secret"].as_str().unwrap() == "test-secret-1");
+    let disk = std::fs::read_to_string(h.dir.join("keys.json")).unwrap();
+    assert!(disk.contains("provider-0"));
+    assert!(!disk.contains("test-client") && !disk.contains("test-secret") && !disk.contains(&key(&laptop)));
+    let chat = |model: &str, key: String| h.client.post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(key).json(&json!({"model": model, "messages": []}));
+    let answer = chat("chat", key(&laptop)).send().await.unwrap();
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.headers()["x-cogitator-model"], "local");
+    assert_error(chat("local", key(&laptop)).send().await.unwrap(), 403, "model_not_shared").await;
+    let path = "/api/v1/shares";
+    let listed = share_get(&h, &base, &h.manage, path).await;
+    let person = listed["shares"][0]["id"].as_str().unwrap();
+    let device = listed["shares"][0]["devices"][0]["id"].as_str().unwrap();
+    assert!(listed["shares"][0]["devices"][0]["last_seen"].is_u64());
+    assert_eq!(listed["shares"][0]["usage"][0]["last_24h"], 1);
+    assert_eq!(listed["shares"][0]["usage"][0]["last_7d"], 1);
+    let chat_request = chat("chat", key(&laptop)).header("x-augur-summary", "private-content-marker")
+        .json(&json!({"model": "chat", "messages": [{"role": "user", "content": "private-content-marker"}]}));
+    assert_eq!(chat_request.send().await.unwrap().status(), 200);
+    assert!(!serde_json::to_string(&h.manager.jobs().unwrap().page(0).unwrap()).unwrap().contains("private-content-marker"));
+    for (method, path) in [
+        ("GET", path.to_string()), ("POST", format!("{path}/invites")),
+        ("GET", format!("{path}/requests")), ("PUT", format!("{path}/{person}/grants")),
+        ("DELETE", format!("{path}/{person}/devices/{device}")), ("DELETE", format!("{path}/{person}")),
+        ("POST", format!("{path}/requests/example/approve")), ("POST", format!("{path}/requests/example/deny")),
+    ] {
+        let response = h.client.request(method.parse().unwrap(), format!("{base}{path}")).bearer_auth(key(&laptop)).send().await.unwrap();
+        assert_error(response, 403, "insufficient_scope").await;
+    }
+    let response = h.client.put(format!("{base}{path}/{person}/grants")).bearer_auth(&h.manage)
+        .json(&json!({"grants": [{"id": "other", "kind": "model", "class": "normal"}]})).send().await.unwrap();
+    assert_eq!(response.status(), 204);
+    for device in [&laptop, &desktop] {
+        assert_error(chat("chat", key(device)).send().await.unwrap(), 403, "model_not_shared").await;
+        assert_eq!(chat("other", key(device)).send().await.unwrap().status(), 200);
+    }
+
+    let me = format!("{base}/v1/cogitator/share/me");
+    assert_eq!(h.client.delete(&me).bearer_auth(key(&laptop)).send().await.unwrap().status(), 204);
+    assert_error(h.client.get(&me).bearer_auth(key(&laptop)).send().await.unwrap(), 401, "invalid_key").await;
+    assert_eq!(h.client.get(&me).bearer_auth(key(&desktop)).send().await.unwrap().status(), 200);
+    assert_eq!(*tokens.deleted.lock().unwrap(), ["provider-0"]);
+
+    let delete = format!("{base}{path}/{person}/devices/{}", listed["shares"][0]["devices"][1]["id"].as_str().unwrap());
+    tokens.fail_delete.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_error(h.client.delete(&delete).bearer_auth(&h.manage).send().await.unwrap(), 503, "token_delete_failed").await;
+    assert_error(h.client.get(&me).bearer_auth(key(&desktop)).send().await.unwrap(), 401, "invalid_key").await;
+    tokens.fail_delete.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(h.client.delete(&delete).bearer_auth(&h.manage).send().await.unwrap().status(), 204);
+    assert_eq!(h.client.delete(format!("{base}{path}/{person}")).bearer_auth(&h.manage).send().await.unwrap().status(), 204);
+    assert_error(h.client.get(&me).bearer_auth(key(&tablet)).send().await.unwrap(), 401, "invalid_key").await;
+    assert_eq!(*tokens.deleted.lock().unwrap(), ["provider-0", "provider-1", "provider-2"]);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn an_exact_share_grant_cannot_enter_a_role_with_the_same_name() {
+    let h = start_with("share-exact", vec![engine("chat", 1000, 1, 600), engine("private", 1000, 1, 600)],
+        vec![role("chat", &["private", "chat"])]).await;
+    let base = share_listener(&h, None).await;
+    let invite = share_invite(&h, &base, "guest", json!([{"id": "chat", "kind": "model"}])).await;
+    let data: Value = share_redeem(&h, &base, &invite, "desktop").send().await.unwrap().json().await.unwrap();
+    let key = data["key"].as_str().unwrap();
+    let response = h.chat_as(key, "chat").await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-cogitator-model"], "chat");
+    assert!(!h.manager.is_loaded("private"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn share_requests_cap_pending_across_devices_and_keep_decisions_private() {
+    let h = start_with("share-requests", vec![engine("local", 1000, 1, 600)], vec![role("chat", &["local"])]).await;
+    let base = share_listener(&h, None).await;
+    let mut keys = Vec::new();
+    for (person, device) in [("guest", "desktop"), ("guest", "laptop"), ("someone else", "phone")] {
+        let invite = share_invite(&h, &base, person, json!([])).await;
+        let bundle: Value = share_redeem(&h, &base, &invite, device).send().await.unwrap().json().await.unwrap();
+        keys.push(bundle["key"].as_str().unwrap().to_string());
+    }
+    let path = "/v1/cogitator/share/requests";
+    let request = |key: &str, want: &str| h.client.post(format!("{base}{path}"))
+        .bearer_auth(key).json(&json!({"want": want, "note": "please"}));
+    let mut ids = Vec::new();
+    for (i, want) in ["chat", "model:local", "custom request", "another request", "one more"].iter().enumerate() {
+        let response = request(&keys[i % 2], want).send().await.unwrap();
+        assert_eq!(response.status(), 201);
+        let entry: Value = response.json().await.unwrap();
+        assert_eq!(entry["state"], "pending");
+        ids.push(entry["id"].as_str().unwrap().to_string());
+    }
+    assert_error(request(&keys[1], "sixth").send().await.unwrap(), 409, "too_many_requests").await;
+    assert_eq!(share_get(&h, &base, &keys[0], path).await["requests"].as_array().unwrap().len(), 5);
+    assert_eq!(share_get(&h, &base, &keys[2], path).await["requests"], json!([]));
+    let owner = "/api/v1/shares/requests";
+    let rows = share_get(&h, &base, &h.manage, owner).await;
+    assert_eq!(rows["requests"][0]["person"], "guest");
+    let decision = |id: &str, how: &str, body: Value| h.client.post(format!("{base}{owner}/{id}/{how}"))
+        .bearer_auth(&h.manage).json(&body);
+    let approved: Value = decision(&ids[0], "approve", json!({})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(approved["state"], "approved");
+    assert_eq!(approved["grant"]["class"], "low");
+    let denied: Value = decision(&ids[1], "deny", json!({"note": "use chat"})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(denied["state"], "denied");
+    assert_eq!(denied["owner_note"], "use chat");
+    assert_error(decision(&ids[2], "approve", json!({})).send().await.unwrap(), 400, "invalid_share_input").await;
+    let approved: Value = decision(&ids[2], "approve", json!({"class": "normal", "grant": {"id": "local", "kind": "model"}}))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(approved["grant"]["class"], "normal");
+    assert_error(decision(&ids[0], "deny", json!({})).send().await.unwrap(), 404, "request_not_found").await;
+    assert_error(request(&keys[1], "chat").send().await.unwrap(), 409, "already_granted").await;
+    assert_eq!(request(&keys[1], "sixth").send().await.unwrap().status(), 201);
+    let me = share_get(&h, &base, &keys[1], "/v1/cogitator/share/me").await;
+    assert_eq!(me["grants"], json!([{"id": "chat", "kind": "role", "class": "low"}, {"id": "local", "kind": "model", "class": "normal"}]));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn share_status_reports_loading_busy_and_backup_without_host_details() {
+    let mut primary = engine("private-primary", 5000, 1, 600);
+    primary.args[5] = "1600".into();
+    let h = start_with("share-status", vec![primary, engine("private-backup", 1000, 1, 600), engine("other", 3000, 1, 600)],
+        vec![role("chat", &["private-primary", "private-backup"])]).await;
+    let guest = KeyStore::open(&h.dir.join("keys.json")).unwrap().create_share("guest", vec![
+        shared_model("chat", Class::Low), shared_model("private-primary", Class::Low), shared_model("absent", Class::Low),
+    ]).unwrap();
+    let me = || share_get(&h, &h.base, &guest, "/v1/cogitator/share/me");
+    let initial = me().await;
+    assert_eq!(initial["status"][0]["state"], "ready");
+    assert_eq!(initial["status"][2]["state"], "unavailable");
+    let work = slow_chat(&h, &h.infer, "private-primary", 1200);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if me().await["status"][1]["state"] == "loading" { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if me().await["status"][1]["state"] == "busy" { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(work.await.unwrap().status(), 200);
+    assert_eq!(me().await["status"][1]["state"], "ready");
+    assert_eq!(h.manager.unload("private-primary").await, cogitator::manager::Unload::Done);
+    assert_eq!(h.chat("other", json!({})).await.status(), 200);
+    let backup = me().await;
+    assert_eq!(backup["status"][0], json!({"id": "chat", "kind": "role", "state": "ready", "serving": "backup", "detail": "can serve requests"}));
+    assert_eq!(backup["status"][1]["state"], "busy");
+    assert!(!backup.to_string().contains("private-backup"));
+    let response = h.chat_as(&guest, "chat").await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-cogitator-model"], "private-backup");
+    h.finish().await;
+}

@@ -128,3 +128,146 @@ fn both_share_creation_commands_require_valid_models() {
         cogitator_core::keys::Class::Low
     );
 }
+
+#[test]
+fn share_cli_manages_invites_grants_and_requests() {
+    use base64::Engine as _;
+    use cogitator_core::keys::{Class, GrantKind, KeyStore, ShareGrant};
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("cogitator.toml");
+    let path = dir.path().join("keys.json");
+    let data_dir = dir.path().to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        &config,
+        format!(
+            "data_dir = {}\npublic_base_url = 'https://share.example.invalid'\n",
+            json!(data_dir)
+        ),
+    )
+    .unwrap();
+    let invite = run(
+        &config,
+        &[
+            "share",
+            "invite",
+            "guest",
+            "--grants",
+            "chat,images=low,model:gemma-4-12b=normal",
+        ],
+    );
+    assert!(invite.status.success());
+    let stdout = std::str::from_utf8(&invite.stdout).unwrap();
+    let mut lines = stdout.lines();
+    let code = lines.next().unwrap();
+    assert!(
+        lines
+            .next()
+            .is_some_and(|line| line.strip_prefix("augur share join ") == Some(code))
+    );
+    assert!(lines.next().is_none());
+    let override_invite = run(
+        &config,
+        &[
+            "share",
+            "invite",
+            "other",
+            "--url",
+            "https://override.example.invalid",
+        ],
+    );
+    assert!(override_invite.status.success());
+    let stdout = std::str::from_utf8(&override_invite.stdout).unwrap();
+    let host = stdout.lines().next().unwrap().split('.').nth(1).unwrap();
+    assert_eq!(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(host)
+            .unwrap(),
+        b"https://override.example.invalid"
+    );
+
+    let mut store = KeyStore::open(&path).unwrap();
+    let claim = store.claim_invite(code).unwrap();
+    assert_eq!(claim.url, "https://share.example.invalid");
+    let secret = store.add_device(&claim.person_id, "desktop", None).unwrap();
+    let device = store.verify(&secret).unwrap().id.clone();
+    let grant = ShareGrant {
+        id: "embed".into(),
+        kind: GrantKind::Role,
+        class: Class::Low,
+    };
+    let approve = store
+        .request(
+            &claim.person_id,
+            &device,
+            "embed".into(),
+            None,
+            Some(grant),
+            |_| false,
+        )
+        .unwrap();
+    let deny = store
+        .request(
+            &claim.person_id,
+            &device,
+            "free text".into(),
+            None,
+            None,
+            |_| false,
+        )
+        .unwrap();
+    assert!(
+        run(&config, &["share", "grant", "guest", "model:foo"])
+            .status
+            .success()
+    );
+    assert!(
+        run(&config, &["share", "ungrant", "guest", "images"])
+            .status
+            .success()
+    );
+    let requests = run(&config, &["share", "requests"]);
+    assert!(requests.status.success());
+    let requests: Value = serde_json::from_slice(&requests.stdout).unwrap();
+    assert_eq!(requests[0]["id"], approve.id);
+    let approved = run(
+        &config,
+        &["share", "approve", &approve.id, "--class", "normal"],
+    );
+    assert!(approved.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&approved.stdout).unwrap()["grant"]["class"],
+        "normal"
+    );
+    let denied = run(&config, &["share", "deny", &deny.id, "--note", "later"]);
+    assert!(denied.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&denied.stdout).unwrap()["owner_note"],
+        "later"
+    );
+    let people = run(&config, &["share", "list"]);
+    assert!(people.status.success());
+    let people: Value = serde_json::from_slice(&people.stdout).unwrap();
+    let guest = people
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|person| person["name"] == "guest")
+        .unwrap();
+    assert_eq!(
+        guest["grants"],
+        json!([
+            {"id": "chat", "kind": "role", "class": "low"},
+            {"id": "gemma-4-12b", "kind": "model", "class": "normal"},
+            {"id": "foo", "kind": "model", "class": "low"},
+            {"id": "embed", "kind": "role", "class": "normal"},
+        ])
+    );
+    assert!(
+        run(&config, &["share", "revoke", "guest", "--device", &device])
+            .status
+            .success()
+    );
+    let store = KeyStore::open(&path).unwrap();
+    assert!(store.verify(&secret).is_none());
+    assert!(store.person(&claim.person_id).is_some());
+}

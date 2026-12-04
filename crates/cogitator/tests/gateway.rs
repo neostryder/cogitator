@@ -4,7 +4,9 @@ use cogitator_core::config::{Config, EngineConfig, LedgerConfig, RoleConfig};
 use cogitator_core::keys::{Class, KeyStore, Scope};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 
 struct Harness {
     base: String,
@@ -23,11 +25,15 @@ fn free_port() -> u16 {
 }
 
 fn engine(id: &str, mb: u64, priority: u8, idle: u64) -> EngineConfig {
+    engine_on_port(id, mb, priority, idle, free_port())
+}
+
+fn engine_on_port(id: &str, mb: u64, priority: u8, idle: u64, port: u16) -> EngineConfig {
     EngineConfig {
         id: id.into(),
         command: env!("CARGO_BIN_EXE_fake_engine").into(),
         args: vec!["--port".into(), "${PORT}".into(), "--name".into(), id.into(), "--startup-delay-ms".into(), "150".into()],
-        port: free_port(),
+        port,
         memory_mb: mb,
         priority,
         idle_ttl_secs: idle,
@@ -560,12 +566,12 @@ fn slow_chat(h: &Harness, key: &str, model: &str, sleep_ms: u64) -> tokio::task:
 async fn wait_for_model(h: &Harness, id: &str, draining: bool, in_flight: u32) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if h.manager.view().models.iter().any(|m| m.id == id && m.draining == draining && m.in_flight == in_flight) {
+            if h.manager.loaded_entries().iter().any(|m| m.id == id && m.draining == draining && m.in_flight == in_flight) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
+    }).await.unwrap_or_else(|_| panic!("model {id} did not reach draining={draining}, in_flight={in_flight}"));
 }
 
 async fn assert_preempted(resp: reqwest::Response) {
@@ -625,20 +631,66 @@ async fn normal_and_low_keys_cannot_raise_their_class_with_a_header() {
 
 #[tokio::test]
 async fn preempted_and_draining_candidates_fall_through_a_role_chain() {
-    let h = start_with("preempt-chain", vec![engine("a", 4000, 1, 600), engine("b", 4000, 1, 600), engine("c", 0, 1, 600)], vec![role("work", &["a", "c"])]).await;
-    assert_eq!(h.chat("a", json!({})).await.status(), 200);
-    let long = slow_chat(&h, &h.infer, "work", 2000);
-    wait_for_model(&h, "a", false, 1).await;
-    let newcomer = slow_chat(&h, &h.interactive, "b", 0);
-    wait_for_model(&h, "a", true, 1).await;
-    let next = h.chat("work", json!({})).await;
-    assert_eq!(next.status(), 200);
-    assert_eq!(next.headers()["x-cogitator-model"], "c");
-    assert_eq!(newcomer.await.unwrap().status(), 200);
-    let next = long.await.unwrap();
-    assert_eq!(next.status(), 200);
-    assert_eq!(next.headers()["x-cogitator-model"], "c");
+    let (gate, dial) = pressure_gate(pressure_config());
+    let started = Arc::new(Notify::new());
+    let engines =
+        vec![preemption_engine("a", 4000, Some(started.clone())).await, preemption_engine("b", 4000, None).await, preemption_engine("c", 0, None).await];
+    let h = start_node_gated("preempt-chain", "test", engines, vec![role("work", &["a", "c"])], Default::default(), vec![], Some(gate)).await;
+    drop(h.manager.ensure_loaded("c", Class::Normal).await.unwrap());
+    let retried = preempt_role_request(&h, &started).await;
+    assert_eq!(retried.status(), 200);
+    assert_eq!(retried.headers()["x-cogitator-model"], "c");
+    let fresh = chat_while_primary_drains(&h, &dial).await;
+    assert_eq!(fresh.status(), 200);
+    assert_eq!(fresh.headers()["x-cogitator-model"], "c");
     h.finish().await;
+}
+
+async fn preemption_engine(id: &str, mb: u64, started: Option<Arc<Notify>>) -> EngineConfig {
+    use axum::{
+        Router,
+        http::StatusCode,
+        routing::{get, post},
+    };
+
+    // A bound fixture keeps engine startup and port allocation out of the preemption sequence.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = engine_on_port(id, mb, 1, 600, listener.local_addr().unwrap().port());
+    config.args = vec!["--port".into(), "0".into()];
+    let app = Router::new().route("/health", get(|| async { StatusCode::OK })).route(
+        "/v1/chat/completions",
+        post(move || async move {
+            if let Some(started) = started {
+                started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            StatusCode::OK
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    config
+}
+
+async fn preempt_role_request(h: &Harness, started: &Notify) -> reqwest::Response {
+    drop(h.manager.ensure_loaded("a", Class::Normal).await.unwrap());
+    let running = slow_chat(h, &h.infer, "work", 0);
+    tokio::time::timeout(Duration::from_secs(30), started.notified()).await.expect("the primary must receive the original request");
+    let (newcomer, retried) = tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(h.chat_as(&h.interactive, "b"), running) })
+        .await
+        .expect("interactive admission and its preempted request must finish");
+    assert_eq!(newcomer.status(), 200);
+    newcomer.bytes().await.unwrap();
+    retried.unwrap()
+}
+
+async fn chat_while_primary_drains(h: &Harness, dial: &std::sync::Mutex<cogitator::gate::Sample>) -> reqwest::Response {
+    // Pressure keeps the drain open until this lease drops, so the chat can enter at any time.
+    let primary = h.manager.ensure_loaded("a", Class::Normal).await.unwrap();
+    dial.lock().unwrap().vram_free_mb = Some(2000);
+    wait_for_model(h, "a", true, 1).await;
+    let fresh = tokio::time::timeout(Duration::from_secs(30), h.chat("work", json!({}))).await.expect("the fallback must answer while the primary drains");
+    drop(primary);
+    fresh
 }
 
 #[tokio::test]
@@ -671,20 +723,20 @@ async fn a_preempted_stream_ends_without_a_body_error() {
 
 #[tokio::test]
 async fn preempted_work_fails_over_to_a_peer_copy() {
-    let far = node("preempt-peer-far", "far", vec![engine("a", 4000, 1, 600)], vec![], vec![]).await;
-    let near = node("preempt-peer-near", "near", vec![engine("a", 4000, 1, 600), engine("b", 4000, 1, 600)], vec![role("work", &["a", "a@far"])], vec![peer_of("far", &far)]).await;
-    assert_eq!(near.chat("a", json!({})).await.status(), 200);
-    let long = slow_chat(&near, &near.infer, "work", 2000);
-    wait_for_model(&near, "a", false, 1).await;
-    let newcomer = slow_chat(&near, &near.interactive, "b", 0);
-    wait_for_model(&near, "a", true, 1).await;
-    let refused = near.chat("work", json!({})).await;
-    assert_eq!(refused.status(), 200);
-    assert_eq!(refused.headers()["x-cogitator-host"], "far");
-    assert_eq!(newcomer.await.unwrap().status(), 200);
-    let retried = long.await.unwrap();
+    let far = node("preempt-peer-far", "far", vec![preemption_engine("a", 4000, None).await], vec![], vec![]).await;
+    drop(far.manager.ensure_loaded("a", Class::Normal).await.unwrap());
+    let (gate, dial) = pressure_gate(pressure_config());
+    let started = Arc::new(Notify::new());
+    let engines = vec![preemption_engine("a", 4000, Some(started.clone())).await, preemption_engine("b", 4000, None).await];
+    let near =
+        start_node_gated("preempt-peer-near", "near", engines, vec![role("work", &["a", "a@far"])], Default::default(), vec![peer_of("far", &far)], Some(gate))
+            .await;
+    let retried = preempt_role_request(&near, &started).await;
     assert_eq!(retried.status(), 200);
     assert_eq!(retried.headers()["x-cogitator-host"], "far");
+    let fresh = chat_while_primary_drains(&near, &dial).await;
+    assert_eq!(fresh.status(), 200);
+    assert_eq!(fresh.headers()["x-cogitator-host"], "far");
     near.finish().await;
     far.finish().await;
 }
@@ -2334,6 +2386,14 @@ async fn pressure_node(
     engines: Vec<EngineConfig>,
     roles: Vec<RoleConfig>,
 ) -> (Harness, std::sync::Arc<std::sync::Mutex<cogitator::gate::Sample>>) {
+    let (gate, dial) = pressure_gate(cfg);
+    let h = start_node_gated(tag, "test", engines, roles, Default::default(), Vec::new(), Some(gate)).await;
+    (h, dial)
+}
+
+fn pressure_gate(
+    cfg: cogitator_core::config::GateConfig,
+) -> (std::sync::Arc<cogitator::gate::Gate>, std::sync::Arc<std::sync::Mutex<cogitator::gate::Sample>>) {
     let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample {
         idle_secs: 900,
         vram_total_mb: Some(16000),
@@ -2342,8 +2402,7 @@ async fn pressure_node(
         ..Default::default()
     }));
     let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(cfg, Box::new(Dial(dial.clone()))));
-    let h = start_node_gated(tag, "test", engines, roles, Default::default(), Vec::new(), Some(gate)).await;
-    (h, dial)
+    (gate, dial)
 }
 
 async fn pressure_view(h: &Harness) -> Value {

@@ -650,14 +650,10 @@ async fn preemption_engine(id: &str, mb: u64, started: Option<Arc<Notify>>) -> E
     use axum::{
         Router,
         http::StatusCode,
-        routing::{get, post},
+        routing::post,
     };
 
-    // A bound fixture keeps engine startup and port allocation out of the preemption sequence.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut config = engine_on_port(id, mb, 1, 600, listener.local_addr().unwrap().port());
-    config.args = vec!["--port".into(), "0".into()];
-    let app = Router::new().route("/health", get(|| async { StatusCode::OK })).route(
+    let app = Router::new().route(
         "/v1/chat/completions",
         post(move || async move {
             if let Some(started) = started {
@@ -667,6 +663,15 @@ async fn preemption_engine(id: &str, mb: u64, started: Option<Arc<Notify>>) -> E
             StatusCode::OK
         }),
     );
+    bound_engine(id, mb, app).await
+}
+
+async fn bound_engine(id: &str, mb: u64, app: axum::Router) -> EngineConfig {
+    // Keeping the listener open prevents another socket from taking the fixture's port before startup.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = engine_on_port(id, mb, 1, 600, listener.local_addr().unwrap().port());
+    config.args = vec!["--port".into(), "0".into()];
+    let app = app.route("/health", axum::routing::get(|| async { axum::http::StatusCode::OK }));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     config
 }
@@ -3150,7 +3155,13 @@ async fn requests_can_start_a_cold_engine_while_the_job_log_is_unavailable() {
     std::fs::create_dir(dir.path().join("jobs")).unwrap();
     std::fs::write(dir.path().join("jobs/events.jsonl"), b"invalid checkpoint\n").unwrap();
     let mut cfg: Config = serde_json::from_value(json!({"data_dir": dir.path()})).unwrap();
-    cfg.engines = vec![reader("small", "The cold engine answered.")];
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            axum::Json(json!({"choices": [{"message": {"role": "assistant", "content": "The cold engine answered."}}]}))
+        }),
+    );
+    cfg.engines = vec![bound_engine("small", 500, app).await];
     cfg.roles = vec![role("read-fast", &["small"])];
     cfg.validate().unwrap();
     let keys_path = dir.path().join("keys.json");
@@ -3169,14 +3180,23 @@ async fn requests_can_start_a_cold_engine_while_the_job_log_is_unavailable() {
 
     let response = client.post(format!("{base}/v1/chat/completions")).bearer_auth(&manage)
         .json(&json!({"model": "small", "messages": []})).send().await.unwrap();
-    assert_eq!(response.status(), 200);
-    assert!(response.text().await.unwrap().contains("The cold engine answered."));
+    let status = response.status();
+    let error = response.headers().get("x-cogitator-error").cloned();
+    let body = response.text().await.unwrap();
+    assert_eq!(error, None, "HTTP {status}: {body}\n{}", std::fs::read_to_string(dir.path().join("logs/small.log")).unwrap_or_default());
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("The cold engine answered."));
+    assert!(manager.is_loaded("small"));
 
     let response = client.post(format!("{base}/v1/cogitator/read")).bearer_auth(&manage)
         .json(&json!({"effort": "fast", "regions": [{"id": "a", "kind": "text", "image": PIXEL}]}))
         .send().await.unwrap();
-    assert_eq!(response.status(), 200);
-    assert!(response.text().await.unwrap().contains("The cold engine answered."));
+    let status = response.status();
+    let error = response.headers().get("x-cogitator-error").cloned();
+    let body = response.text().await.unwrap();
+    assert_eq!(error, None, "HTTP {status}: {body}\n{}", std::fs::read_to_string(dir.path().join("logs/small.log")).unwrap_or_default());
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("The cold engine answered."));
     manager.shutdown().await;
     server.abort();
     let _ = server.await;

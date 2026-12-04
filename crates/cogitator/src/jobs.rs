@@ -447,9 +447,11 @@ struct Inner {
     events: VecDeque<Event>,
     jobs: BTreeMap<String, Job>,
     live: HashMap<String, String>,
+    interrupted: VecDeque<String>,
     active: u64,
     bytes: u64,
     compacted_at: u64,
+    compaction_failed_at: Option<u64>,
     fault: bool,
     reported_full: bool,
 }
@@ -526,6 +528,11 @@ impl JobLog {
             .open(path.with_extension("lock"))?;
         lock.try_lock()
             .map_err(|_| io::Error::other("The job log is already open in another process."))?;
+        if let Err(error) = std::fs::remove_file(path.with_extension("tmp"))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(error = ?error.kind(), "The job log could not remove its stale rewrite file.");
+        }
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -579,9 +586,11 @@ impl JobLog {
             events: VecDeque::new(),
             jobs: BTreeMap::new(),
             live: HashMap::new(),
+            interrupted: VecDeque::new(),
             active: 0,
             bytes: end as u64,
             compacted_at: 0,
+            compaction_failed_at: None,
             fault: false,
             reported_full: false,
         };
@@ -614,6 +623,15 @@ impl JobLog {
             .filter(|job| !job.state.terminal())
             .count() as u64;
         inner.file.seek(SeekFrom::End(0))?;
+        // A dead process cannot finish its in-flight work. A retry receives a separate id.
+        inner.interrupted = inner
+            .jobs
+            .values()
+            .filter(|j| {
+                !j.state.terminal() && !(j.kind == Kind::Install && j.state == State::Queued)
+            })
+            .map(|j| j.local_id.clone())
+            .collect();
         let log = Arc::new(Self {
             path: path.clone(),
             _lock: lock,
@@ -622,20 +640,8 @@ impl JobLog {
             inner: Mutex::new(inner),
             summarizer: OnceLock::new(),
         });
-        // A dead process cannot finish its in-flight work. A retry receives a separate id.
-        let interrupted: Vec<String> = log
-            .inner
-            .lock()
-            .unwrap()
-            .jobs
-            .values()
-            .filter(|j| {
-                !j.state.terminal() && !(j.kind == Kind::Install && j.state == State::Queued)
-            })
-            .map(|j| j.local_id.clone())
-            .collect();
-        for id in interrupted {
-            log.transition(&id, State::Failed, Some("host_stopped"))?;
+        if let Err(error) = log.retry_interrupted(&mut log.inner.lock().unwrap()) {
+            tracing::warn!(error = ?error.kind(), "The job log will retry interrupted transitions on a later write.");
         }
         registry.insert(path, Arc::downgrade(&log));
         Ok(log)
@@ -662,6 +668,7 @@ impl JobLog {
     ) -> io::Result<Guard> {
         let summarize = !context.suppress_summary;
         let mut inner = self.inner.lock().unwrap();
+        let _ = self.retry_interrupted(&mut inner);
         let now = crate::activity::now_ms();
         let local_id = inner.last.checked_add(1).ok_or_else(invalid)?.to_string();
         let summary = context.metadata.stamp.summary.clone().unwrap_or_default();
@@ -786,6 +793,16 @@ impl JobLog {
 
     pub fn patch(&self, id: &str, change: impl FnOnce(&mut Job)) -> io::Result<()> {
         let mut inner = self.inner.lock().unwrap();
+        let _ = self.retry_interrupted(&mut inner);
+        self.patch_locked(&mut inner, id, change)
+    }
+
+    fn patch_locked(
+        &self,
+        inner: &mut Inner,
+        id: &str,
+        change: impl FnOnce(&mut Job),
+    ) -> io::Result<()> {
         let mut job = inner.jobs.get(id).cloned().ok_or_else(invalid)?;
         let previous = job.clone();
         change(&mut job);
@@ -805,26 +822,45 @@ impl JobLog {
             return Ok(());
         }
         job.updated_at = crate::activity::now_ms().max(previous.updated_at);
-        self.append(&mut inner, job)
+        self.append(inner, job)
     }
 
     pub fn transition(&self, id: &str, state: State, reason: Option<&str>) -> io::Result<()> {
-        self.patch(id, |job| {
-            if job.state.terminal() {
-                return;
+        self.patch(id, |job| Self::set_state(job, state, reason))
+    }
+
+    fn set_state(job: &mut Job, state: State, reason: Option<&str>) {
+        if job.state.terminal() {
+            return;
+        }
+        let now = crate::activity::now_ms().max(job.updated_at);
+        job.state = state;
+        if state == State::Running && job.started_at.is_none() {
+            job.started_at = Some(now);
+        }
+        job.last_activity_at = Some(now);
+        if state.terminal() {
+            job.ended_at = Some(now);
+            job.duration_ms = Some(now - job.started_at.unwrap_or(job.created_at));
+            job.exit_reason = reason.map(|s| clean(s, 256));
+        }
+    }
+
+    fn retry_interrupted(&self, inner: &mut Inner) -> io::Result<()> {
+        while let Some(id) = inner.interrupted.pop_front() {
+            if inner.jobs.contains_key(&id)
+                && let Err(error) = self.patch_locked(inner, &id, |job| {
+                    Self::set_state(job, State::Failed, Some("host_stopped"));
+                })
+            {
+                inner.interrupted.push_back(id);
+                if inner.fault && inner.restore_append_position().is_ok() {
+                    inner.fault = false;
+                }
+                return Err(error);
             }
-            let now = crate::activity::now_ms().max(job.updated_at);
-            job.state = state;
-            if state == State::Running && job.started_at.is_none() {
-                job.started_at = Some(now);
-            }
-            job.last_activity_at = Some(now);
-            if state.terminal() {
-                job.ended_at = Some(now);
-                job.duration_ms = Some(now - job.started_at.unwrap_or(job.created_at));
-                job.exit_reason = reason.map(|s| clean(s, 256));
-            }
-        })
+        }
+        Ok(())
     }
 
     pub fn progress(&self, id: &str, text: &str) {
@@ -836,6 +872,10 @@ impl JobLog {
                 .last_activity_at
                 .is_none_or(|at| now.saturating_sub(at) >= 1000)
             {
+                let _ = self.retry_interrupted(&mut inner);
+                if inner.jobs.get(id).is_none_or(|job| job.state.terminal()) {
+                    return;
+                }
                 job.last_activity_at = Some(now);
                 job.updated_at = now;
                 if let Err(error) = self.append(&mut inner, job) {
@@ -947,11 +987,14 @@ impl JobLog {
     }
 
     fn compact(&self, inner: &mut Inner, now: u64) -> io::Result<()> {
-        let elapsed = now.saturating_sub(inner.compacted_at);
-        if elapsed < DAY && (inner.bytes < self.max_bytes / 2 || elapsed < MINUTE) {
+        let (last, interval) = match inner.compaction_failed_at {
+            Some(failed_at) => (failed_at, MINUTE),
+            None if inner.bytes >= self.max_bytes / 2 => (inner.compacted_at, MINUTE),
+            None => (inner.compacted_at, DAY),
+        };
+        if now.saturating_sub(last) < interval {
             return Ok(());
         }
-        inner.compacted_at = now;
         let drop_count = inner
             .events
             .iter()
@@ -973,10 +1016,17 @@ impl JobLog {
             }
             expired.remove(&event.job.local_id);
         }
-        if drop_count == 0 && expired.is_empty() {
-            return Ok(());
+        let result = if drop_count == 0 && expired.is_empty() {
+            Ok(())
+        } else {
+            self.checkpoint()
+                .and_then(|checkpoint| self.rewrite(inner, checkpoint, drop_count, &expired))
+        };
+        inner.compaction_failed_at = result.is_err().then_some(now);
+        if result.is_ok() {
+            inner.compacted_at = now;
         }
-        self.rewrite(inner, self.checkpoint()?, drop_count, &expired)
+        result
     }
 
     fn evict_history(
@@ -1362,17 +1412,15 @@ pub struct Guard {
 
 impl Guard {
     pub fn context(&self) -> Context {
-        let job = self.log.get(&self.local_id).expect("new job");
-        let mut stamp = job.stamp;
-        stamp.summary = None;
-        Context {
-            metadata: Metadata {
-                stamp,
-                attribution: job.attribution,
-            },
-            parent_id: Some(job.id),
-            suppress_summary: self.suppress_summary,
-        }
+        let Some(mut context) = self.log.context(&self.local_id) else {
+            return Context {
+                metadata: Metadata::default(),
+                parent_id: None,
+                suppress_summary: self.suppress_summary,
+            };
+        };
+        context.suppress_summary = self.suppress_summary;
+        context
     }
 
     pub fn running(&self) -> io::Result<()> {
@@ -1611,8 +1659,11 @@ mod tests {
         let pending = begin(&log, Kind::Install).detach();
         let before = log.page(0).unwrap();
         let bytes = std::fs::read(&log.path).unwrap();
+        let tmp = log.path.with_extension("tmp");
+        std::fs::write(&tmp, b"partial rewrite").unwrap();
         drop(log);
         let log = JobLog::open(dir.path()).unwrap();
+        assert!(!tmp.exists());
         let after = log.page(0).unwrap();
         assert_eq!(before.node, after.node);
         assert_eq!(
@@ -1628,6 +1679,33 @@ mod tests {
         assert!(std::fs::read(&log.path).unwrap().starts_with(&bytes));
         let next = begin(&log, Kind::MediaJob);
         assert!(cursor(&next.local_id).unwrap() > cursor(&after.next).unwrap());
+    }
+
+    #[test]
+    fn a_failed_interrupted_transition_is_retried_on_a_later_write() {
+        let (dir, log) = log();
+        for _ in 0..12 {
+            let mut job = begin(&log, Kind::Download);
+            job.finish(State::Done, "completed").unwrap();
+        }
+        let pending = begin(&log, Kind::Install).detach();
+        let interrupted = begin(&log, Kind::Download);
+        interrupted.running().unwrap();
+        let interrupted = interrupted.detach();
+        let limit = log.inner.lock().unwrap().bytes + RESERVE;
+        let tmp = log.path.with_extension("tmp");
+        drop(log);
+
+        std::fs::create_dir(&tmp).unwrap();
+        let log = JobLog::open_with_limits(dir.path(), MAX_JOBS, limit).unwrap();
+        assert_eq!(log.get(&interrupted).unwrap().state, State::Running);
+        assert!(log.page(0).is_ok());
+        std::fs::remove_dir(&tmp).unwrap();
+
+        log.transition(&pending, State::Running, None).unwrap();
+        let stopped = log.get(&interrupted).unwrap();
+        assert_eq!(stopped.state, State::Failed);
+        assert_eq!(stopped.exit_reason.as_deref(), Some("host_stopped"));
     }
 
     #[test]
@@ -1816,6 +1894,9 @@ mod tests {
         finishing.finish(State::Done, "completed").unwrap();
         let next = begin(&log, Kind::Install);
         assert!(log.get(&finishing.local_id).is_none());
+        let context = finishing.context();
+        assert_eq!(context.metadata.stamp, Stamp::default());
+        assert!(context.parent_id.is_none());
         assert_eq!(log.get(&active).unwrap().state, State::Queued);
         assert_eq!(log.get(&next.local_id).unwrap().state, State::Queued);
     }
@@ -1864,6 +1945,31 @@ mod tests {
         inner.events[0].at = now - RETAIN_EVENTS - 1;
         log.compact(&mut inner, now + MINUTE - 1).unwrap();
         assert_eq!(inner.compacted_at, now);
+        assert_eq!(inner.floor, 0);
+        log.compact(&mut inner, now + MINUTE).unwrap();
+        assert_eq!(inner.compacted_at, now + MINUTE);
+        assert_eq!(inner.floor, 1);
+    }
+
+    #[test]
+    fn failed_retention_compaction_retries_after_a_minute_below_half_the_limit() {
+        let (_dir, log) = log();
+        let mut job = begin(&log, Kind::Download);
+        job.finish(State::Done, "completed").unwrap();
+        let tmp = log.path.with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+
+        let mut inner = log.inner.lock().unwrap();
+        let previous = inner.compacted_at;
+        let now = previous + DAY;
+        assert!(inner.bytes < log.max_bytes / 2);
+        inner.events[0].at = now - RETAIN_EVENTS - 1;
+        assert!(log.compact(&mut inner, now).is_err());
+        assert_eq!(inner.compacted_at, previous);
+        assert_eq!(inner.floor, 0);
+        std::fs::remove_dir(&tmp).unwrap();
+
+        log.compact(&mut inner, now + MINUTE - 1).unwrap();
         assert_eq!(inner.floor, 0);
         log.compact(&mut inner, now + MINUTE).unwrap();
         assert_eq!(inner.compacted_at, now + MINUTE);

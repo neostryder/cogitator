@@ -10,6 +10,7 @@ use cogitator_core::keys::Class;
 use cogitator_core::ledger::{Admission, Entry, Ledger};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
@@ -60,6 +61,12 @@ struct Engine {
     run: Mutex<Arc<tokio::sync::watch::Sender<bool>>>,
 }
 
+enum JobLogState {
+    Unopened,
+    Open(Arc<crate::jobs::JobLog>),
+    Unavailable { retry_at: Instant, error: Arc<io::Error> },
+}
+
 pub struct Manager {
     data_dir: PathBuf,
     started: Instant,
@@ -96,7 +103,7 @@ pub struct Manager {
     warm_names: HashSet<String>,
     /// When each model last served a request, kept across restarts.
     usage: crate::usage::UsageLog,
-    jobs: std::sync::OnceLock<Arc<crate::jobs::JobLog>>,
+    jobs: Mutex<JobLogState>,
 }
 
 /// How long a manual unload or yield keeps the warm keeper from loading a warm engine again.
@@ -263,7 +270,7 @@ impl Manager {
             warm_hold: Mutex::new(HashMap::new()),
             warm_names: warm,
             usage: crate::usage::UsageLog::open(&cfg.data_dir),
-            jobs: std::sync::OnceLock::new(),
+            jobs: Mutex::new(JobLogState::Unopened),
             http: reqwest::Client::builder().no_proxy().build().expect("http client"),
             last_yield_ask: Mutex::new(HashMap::new()),
             pressure_shedding: Mutex::new(HashSet::new()),
@@ -317,13 +324,33 @@ impl Manager {
         &self.data_dir
     }
 
-    pub fn jobs(&self) -> std::io::Result<Arc<crate::jobs::JobLog>> {
-        if let Some(log) = self.jobs.get() {
-            return Ok(log.clone());
+    pub fn jobs(&self) -> io::Result<Arc<crate::jobs::JobLog>> {
+        let mut state = self.jobs.lock().unwrap();
+        match &*state {
+            JobLogState::Open(log) => return Ok(log.clone()),
+            JobLogState::Unavailable { retry_at, error } if Instant::now() < *retry_at => {
+                return Err(io::Error::new(error.kind(), error.clone()));
+            }
+            _ => {}
         }
-        let log = crate::jobs::JobLog::open(&self.data_dir)?;
-        let _ = self.jobs.set(log.clone());
-        Ok(log)
+        let was_unavailable = matches!(*state, JobLogState::Unavailable { .. });
+        match crate::jobs::JobLog::open(&self.data_dir) {
+            Ok(log) => {
+                if was_unavailable {
+                    tracing::info!("The job log is available again.");
+                }
+                *state = JobLogState::Open(log.clone());
+                Ok(log)
+            }
+            Err(error) => {
+                if !was_unavailable {
+                    tracing::warn!(error = ?error.kind(), "The job log is unavailable.");
+                }
+                let error = Arc::new(error);
+                *state = JobLogState::Unavailable { retry_at: Instant::now() + Duration::from_secs(30), error: error.clone() };
+                Err(io::Error::new(error.kind(), error))
+            }
+        }
     }
 
     pub(crate) fn start_job(
@@ -333,12 +360,13 @@ impl Manager {
         model: Option<&str>,
         activity: &str,
     ) -> Option<crate::jobs::Guard> {
-        let result = self.jobs().and_then(|log| {
-            log.attach(self);
+        let log = self.jobs().ok()?;
+        log.attach(self);
+        let result = (|| {
             let job = log.begin(kind, route, model, activity)?;
             job.running()?;
             Ok(job)
-        });
+        })();
         match result {
             Ok(job) => Some(job),
             Err(error) => {
@@ -1609,6 +1637,25 @@ mod pressure_notice_tests {
         assert_eq!(view.reserved_mb, 14100);
         assert_eq!(view.warm_unfit, ["embeddings", "humanizer"]);
         assert_eq!(manager.ledger.lock().unwrap().plan("optional", 1, 0), Admission::NoCapacity);
+    }
+
+    #[test]
+    fn job_log_open_failure_is_cached_until_the_retry_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs/events.jsonl");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"invalid checkpoint\n").unwrap();
+        let cfg: Config = serde_json::from_value(serde_json::json!({ "data_dir": dir.path() })).unwrap();
+        let manager = Manager::new(&cfg);
+
+        let first_error = manager.jobs().err().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(manager.jobs().err().unwrap().to_string(), first_error.to_string());
+        if let JobLogState::Unavailable { retry_at, .. } = &mut *manager.jobs.lock().unwrap() {
+            *retry_at = Instant::now();
+        }
+        let log = manager.jobs().unwrap();
+        assert!(Arc::ptr_eq(&log, &manager.jobs().unwrap()));
     }
 
     #[test]

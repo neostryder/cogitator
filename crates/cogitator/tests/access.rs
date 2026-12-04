@@ -1,11 +1,11 @@
-//! Cloudflare Access sign-in: a token is accepted only when Cloudflare's published key signed it for this application
+//! Cloudflare Access sign-in: a token is accepted only when Cloudflare's published key signed it for a trusted application
 //! and its email is on the allow list. Everything else is the same as having no token. The signing keys are generated
 //! fresh for each test run and never leave it.
 
 use cogitator::access::{Access, Refusal, TOKEN_HEADER};
 use cogitator::gateway;
 use cogitator::manager::Manager;
-use cogitator_core::config::{AccessConfig, Config, LedgerConfig};
+use cogitator_core::config::{AccessAudience, AccessConfig, Config, ConfigError, LedgerConfig};
 use cogitator_core::keys::{KeyStore, Scope};
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
@@ -18,6 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const TEAM: &str = "example.cloudflareaccess.com";
 const AUD: &str = "test-application-audience-tag";
+const SECOND_AUD: &str = "second-application-audience-tag";
 const KID: &str = "test-kid";
 
 /// Cloudflare's key (the one the verifier trusts) and a stranger's key, as signing keys plus the published key set.
@@ -40,7 +41,14 @@ fn keys() -> &'static Keys {
 }
 
 fn config() -> AccessConfig {
-    AccessConfig { team_domain: TEAM.into(), aud: AUD.into(), manage_emails: vec!["Owner@Example.com".into()] }
+    AccessConfig { team_domain: TEAM.into(), aud: AccessAudience::Multiple(vec![AUD.into(), SECOND_AUD.into()]), manage_emails: vec!["Owner@Example.com".into()] }
+}
+
+fn load_access(aud_line: &str) -> Result<AccessConfig, ConfigError> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cogitator.toml");
+    std::fs::write(&path, format!("data_dir = 'data'\n[access]\nteam_domain = '{TEAM}'\nmanage_emails = ['Owner@Example.com']\n{aud_line}\n")).unwrap();
+    Ok(Config::load(&path)?.access.unwrap())
 }
 
 fn now() -> u64 {
@@ -48,7 +56,7 @@ fn now() -> u64 {
 }
 
 struct Claims {
-    aud: &'static str,
+    aud: Option<&'static [&'static str]>,
     iss: String,
     exp: u64,
     email: Option<&'static str>,
@@ -56,12 +64,15 @@ struct Claims {
 
 impl Default for Claims {
     fn default() -> Self {
-        Claims { aud: AUD, iss: format!("https://{TEAM}"), exp: now() + 600, email: Some("owner@example.com") }
+        Claims { aud: Some(&[AUD]), iss: format!("https://{TEAM}"), exp: now() + 600, email: Some("owner@example.com") }
     }
 }
 
 fn sign(claims: &Claims, der: &[u8], kid: &str, alg: Algorithm) -> String {
-    let mut body = json!({"aud": [claims.aud], "iss": claims.iss, "exp": claims.exp, "iat": now()});
+    let mut body = json!({"iss": claims.iss, "exp": claims.exp, "iat": now()});
+    if let Some(aud) = claims.aud {
+        body["aud"] = json!(aud);
+    }
     if let Some(email) = claims.email {
         body["email"] = json!(email);
     }
@@ -101,7 +112,7 @@ async fn an_expired_token_is_refused() {
 
 #[tokio::test]
 async fn a_token_for_another_application_or_team_is_refused() {
-    assert_eq!(verifier().verify(&good(&Claims { aud: "another-application", ..Claims::default() })).await, Err(Refusal::Invalid));
+    assert_eq!(verifier().verify(&good(&Claims { aud: Some(&["another-application"]), ..Claims::default() })).await, Err(Refusal::Invalid));
     assert_eq!(verifier().verify(&good(&Claims { iss: "https://evil.cloudflareaccess.com".into(), ..Claims::default() })).await, Err(Refusal::Invalid));
 }
 
@@ -179,25 +190,53 @@ impl Gateway {
 
 #[tokio::test]
 async fn the_gateway_lets_an_allowed_person_manage_without_a_key() {
-    let g = gateway(Some(config())).await;
+    let access = load_access(&format!("aud = [' {AUD} ', '{SECOND_AUD}', '{AUD}']")).unwrap();
+    let g = gateway(Some(access)).await;
     let me = g.get("/api/v1/whoami", Some(&good(&Claims::default()))).await.json::<Value>().await.unwrap();
     assert_eq!(me, json!({"access": true, "signed_in": true, "email": "owner@example.com", "manage": true}));
     assert_eq!(g.get("/api/v1/ledger", Some(&good(&Claims::default()))).await.status(), 200);
     assert_eq!(g.get("/v1/models", Some(&good(&Claims::default()))).await.status(), 200);
+    let second = good(&Claims { aud: Some(&[SECOND_AUD]), ..Claims::default() });
+    assert_eq!(g.get("/v1/models", Some(&second)).await.status(), 200);
+    let multiple = good(&Claims { aud: Some(&["another-application", SECOND_AUD]), ..Claims::default() });
+    assert_eq!(g.get("/v1/models", Some(&multiple)).await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_config_with_one_audience_string_still_loads_and_verifies() {
+    let access = load_access(&format!("aud = '{AUD}'")).unwrap();
+    let g = gateway(Some(access)).await;
+    assert_eq!(g.get("/api/v1/ledger", Some(&good(&Claims::default()))).await.status(), 200);
+    let second = good(&Claims { aud: Some(&[SECOND_AUD]), ..Claims::default() });
+    assert_eq!(g.get("/api/v1/ledger", Some(&second)).await.status(), 401);
+}
+
+#[test]
+fn access_requires_at_least_one_tag_and_rejects_blank_tags() {
+    assert!(load_access("").unwrap_err().to_string().contains("missing field `aud`"));
+    assert_eq!(load_access("aud = []").unwrap_err().to_string(), "invalid config: access.aud must contain at least one audience tag");
+    for line in ["aud = '  '", "aud = ['', '  ']", "aud = ['valid-tag', '  ']"] {
+        assert_eq!(load_access(line).unwrap_err().to_string(), "invalid config: access.aud must not contain blank audience tags");
+    }
 }
 
 #[tokio::test]
 async fn the_gateway_refuses_forged_expired_foreign_and_unlisted_sign_ins() {
     let g = gateway(Some(config())).await;
     let forged = sign(&Claims::default(), &keys().stranger, KID, Algorithm::RS256);
-    let expired = good(&Claims { exp: now() - 3600, ..Claims::default() });
-    let foreign = good(&Claims { aud: "another-application", ..Claims::default() });
-    for token in [forged, expired, foreign] {
-        assert_eq!(g.get("/api/v1/ledger", Some(&token)).await.status(), 401);
+    let expired = good(&Claims { aud: Some(&[SECOND_AUD]), exp: now() - 3600, ..Claims::default() });
+    let foreign = good(&Claims { aud: Some(&["another-application"]), ..Claims::default() });
+    let wrong_issuer = good(&Claims { aud: Some(&[SECOND_AUD]), iss: "https://evil.cloudflareaccess.com".into(), ..Claims::default() });
+    let missing_aud = good(&Claims { aud: None, ..Claims::default() });
+    let empty_aud = good(&Claims { aud: Some(&[]), ..Claims::default() });
+    for token in [forged, expired, foreign, wrong_issuer, missing_aud, empty_aud] {
+        let denied = g.get("/api/v1/ledger", Some(&token)).await;
+        assert_eq!(denied.status(), 401);
+        assert_eq!(denied.json::<Value>().await.unwrap()["error"]["code"], "invalid_access_token");
         let me = g.get("/api/v1/whoami", Some(&token)).await.json::<Value>().await.unwrap();
         assert_eq!(me["signed_in"], false);
     }
-    let stranger = good(&Claims { email: Some("stranger@example.com"), ..Claims::default() });
+    let stranger = good(&Claims { aud: Some(&[SECOND_AUD]), email: Some("stranger@example.com"), ..Claims::default() });
     assert_eq!(g.get("/api/v1/ledger", Some(&stranger)).await.status(), 403);
     let me = g.get("/api/v1/whoami", Some(&stranger)).await.json::<Value>().await.unwrap();
     assert_eq!(me, json!({"access": true, "signed_in": true, "email": "stranger@example.com", "manage": false}));
@@ -223,7 +262,7 @@ async fn a_gateway_with_no_access_config_ignores_the_header_entirely() {
 
 #[tokio::test]
 async fn wildcard_entries_match_before_the_at_sign_only() {
-    let cfg = AccessConfig { team_domain: TEAM.into(), aud: AUD.into(), manage_emails: vec!["aaron*@example.com".into(), "*@*".into(), "anyone@*.com".into()] };
+    let cfg = AccessConfig { manage_emails: vec!["aaron*@example.com".into(), "*@*".into(), "anyone@*.com".into()], ..config() };
     let access = Access::with_keys(&cfg, serde_json::from_str::<JwkSet>(&keys().jwks).unwrap());
     let token = |email: &'static str| good(&Claims { email: Some(email), ..Claims::default() });
     assert_eq!(access.verify(&token("aaron@example.com")).await, Ok("aaron@example.com".to_string()));

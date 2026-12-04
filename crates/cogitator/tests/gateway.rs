@@ -3921,13 +3921,27 @@ async fn manage_can_list_and_replace_share_models() {
     let list = h.client.get(&path).bearer_auth(&h.manage).send().await.unwrap().text().await.unwrap();
     assert!(!list.contains(&guest));
     assert!(!list.contains(&key.hash));
-    assert_eq!(serde_json::from_str::<Value>(&list).unwrap()["shares"], json!([{
-        "id": key.id, "name": "guest", "devices": [{"id": key.id, "name": "guest", "created": key.created, "last_seen": null, "revoked": false}],
-        "grants": [{"id": "before", "kind": "model", "class": "low"}],
-        "usage": [{"id": "before", "kind": "model", "last_24h": 0, "last_7d": 0}],
-    }]));
-    for invalid in [json!([{"id": "", "kind": "model"}]), json!([{"id": "after", "kind": "model", "class": "interactive"}])] {
-        let response = h.client.put(&update).bearer_auth(&h.manage).json(&json!({"grants": invalid})).send().await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&list).unwrap()["shares"],
+        json!([{
+            "id": key.id, "name": "guest", "devices": [{"id": key.id, "name": "guest", "created": key.created, "last_seen": null, "revoked": false}],
+            "grants": [{"id": "before", "kind": "model", "class": "low"}],
+            "usage": [{"id": "before", "kind": "model", "last_24h": 0, "last_7d": 0}],
+        }])
+    );
+    for invalid in [
+        json!([{"id": "", "kind": "model"}]),
+        json!([{"id": "after", "kind": "model", "class": "interactive"}]),
+        json!([{"id": "after", "kind": "model"}, {"id": "after", "kind": "model", "class": "normal"}]),
+    ] {
+        let response = h
+            .client
+            .put(&update)
+            .bearer_auth(&h.manage)
+            .json(&json!({"grants": invalid}))
+            .send()
+            .await
+            .unwrap();
         assert_error(response, 400, "invalid_share_input").await;
     }
     let infer_id = keys.verify(&h.infer).unwrap().id.as_str();
@@ -4072,12 +4086,24 @@ struct FakeTokens {
     minted: std::sync::atomic::AtomicUsize,
     deleted: std::sync::Mutex<Vec<String>>,
     fail_delete: std::sync::atomic::AtomicBool,
+    first_mint: Option<(tokio::sync::Semaphore, tokio::sync::Semaphore, bool)>,
 }
 
 impl cogitator::cloudflare::ServiceTokens for FakeTokens {
     fn create<'a>(&'a self, _: &'a str) -> std::pin::Pin<Box<dyn Future<Output = Result<cogitator::cloudflare::MintedToken, cogitator::cloudflare::TokenError>> + Send + 'a>> {
         Box::pin(async move {
-            let id = self.minted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let id = self
+                .minted
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if id == 0
+                && let Some((started, resume, fail)) = &self.first_mint
+            {
+                started.add_permits(1);
+                resume.acquire().await.unwrap().forget();
+                if *fail {
+                    return Err(cogitator::cloudflare::TokenError);
+                }
+            }
             Ok(cogitator::cloudflare::MintedToken {
                 id: format!("provider-{id}"),
                 access: cogitator::cloudflare::TokenAccess {
@@ -4097,6 +4123,136 @@ impl cogitator::cloudflare::ServiceTokens for FakeTokens {
             Ok(())
         })
     }
+}
+
+#[tokio::test]
+async fn a_failed_mint_restores_the_single_use_invite() {
+    use tokio::sync::Semaphore;
+
+    let h = start("share-mint-retry", vec![]).await;
+    let tokens = std::sync::Arc::new(FakeTokens {
+        first_mint: Some((Semaphore::new(0), Semaphore::new(0), true)),
+        ..Default::default()
+    });
+    let base = share_listener(&h, Some(tokens.clone())).await;
+    let invite = share_invite(&h, &base, "guest", json!([])).await;
+    let path = h.dir.join("keys.json");
+    let stored_invite = || {
+        serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap()["invites"].clone()
+    };
+    let original = stored_invite();
+    let (started, resume, _) = tokens.first_mint.as_ref().unwrap();
+    let first = tokio::spawn(share_redeem(&h, &base, &invite, "desktop").send());
+    started.acquire().await.unwrap().forget();
+    assert_error(
+        share_redeem(&h, &base, &invite, "competing device")
+            .send()
+            .await
+            .unwrap(),
+        400,
+        "invalid_invite",
+    )
+    .await;
+    resume.add_permits(1);
+    assert_error(first.await.unwrap().unwrap(), 503, "share_unavailable").await;
+    assert!(stored_invite() == original);
+    assert_eq!(
+        share_redeem(&h, &base, &invite, "desktop")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_error(
+        share_redeem(&h, &base, &invite, "replay")
+            .send()
+            .await
+            .unwrap(),
+        400,
+        "invalid_invite",
+    )
+    .await;
+    assert_eq!(tokens.minted.load(std::sync::atomic::Ordering::SeqCst), 2);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn redeem_cleans_up_the_mint_and_restores_the_invite_after_person_removal() {
+    use tokio::sync::Semaphore;
+
+    let h = start("share-mint-revoked", vec![]).await;
+    let tokens = std::sync::Arc::new(FakeTokens {
+        first_mint: Some((Semaphore::new(0), Semaphore::new(0), false)),
+        ..Default::default()
+    });
+    let base = share_listener(&h, Some(tokens.clone())).await;
+    let invite = share_invite(&h, &base, "guest", json!([])).await;
+    let path = h.dir.join("keys.json");
+    let stored_invite = || {
+        serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap()["invites"].clone()
+    };
+    let original = stored_invite();
+    let (started, resume, _) = tokens.first_mint.as_ref().unwrap();
+    let redeem = tokio::spawn(share_redeem(&h, &base, &invite, "desktop").send());
+    started.acquire().await.unwrap().forget();
+    let revoke = h
+        .client
+        .delete(format!("{base}/api/v1/shares/guest"))
+        .bearer_auth(&h.manage)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke.status(), 204);
+    resume.add_permits(1);
+    assert_error(redeem.await.unwrap().unwrap(), 503, "share_unavailable").await;
+    assert!(stored_invite() == original);
+    assert_eq!(*tokens.deleted.lock().unwrap(), ["provider-0"]);
+    share_invite(&h, &base, "guest", json!([])).await;
+    assert_error(
+        share_redeem(&h, &base, &invite, "desktop")
+            .send()
+            .await
+            .unwrap(),
+        400,
+        "invalid_invite",
+    )
+    .await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn share_invites_reject_existing_person_grants_and_duplicate_grants() {
+    let h = start("share-invite-grants", vec![]).await;
+    let base = share_listener(&h, None).await;
+    let request = |body: Value| {
+        h.client
+            .post(format!("{base}/api/v1/shares/invites"))
+            .bearer_auth(&h.manage)
+            .json(&body)
+    };
+    let grant = json!({"id": "chat", "kind": "role"});
+    let duplicate = request(json!({"person": "guest", "grants": [grant, grant]}))
+        .send()
+        .await
+        .unwrap();
+    assert_error(duplicate, 400, "invalid_share_input").await;
+    share_invite(&h, &base, "guest", json!([grant])).await;
+    let conflict = request(json!({"person": "guest", "grants": [grant]}))
+        .send()
+        .await
+        .unwrap();
+    assert_error(conflict, 400, "existing_person_grants").await;
+    assert_eq!(
+        request(json!({"person": "guest"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    share_invite(&h, &base, "guest", json!([])).await;
+    h.finish().await;
 }
 
 #[tokio::test]

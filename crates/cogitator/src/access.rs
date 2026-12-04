@@ -68,7 +68,7 @@ impl Access {
         let audiences: Vec<_> = cfg.aud.tags().iter().map(|tag| tag.trim()).filter(|tag| !tag.is_empty()).collect();
         let mut rules = Validation::new(Algorithm::RS256);
         rules.set_audience(&audiences);
-        rules.set_required_spec_claims(&["exp", "aud"]);
+        rules.set_required_spec_claims(&["exp", "aud", "iss"]);
         rules.set_issuer(&[format!("https://{team}")]);
         rules.leeway = 30;
         Access {

@@ -1,5 +1,5 @@
 //! Cloudflare Access sign-in for people. A browser that reached the gateway through Access carries a signed token in
-//! `Cf-Access-Jwt-Assertion`. The gateway checks Cloudflare's signature, the application audience, the issuer and the
+//! `Cf-Access-Jwt-Assertion`. The gateway checks Cloudflare's signature, the configured audiences, the issuer, and the
 //! expiry, and then looks the email up in the allow list. The header alone proves nothing: a request that reaches the
 //! gateway some other way can send any header it likes, so a token that fails the signature check is the same as no token.
 
@@ -43,7 +43,7 @@ struct Cache {
 
 pub struct Access {
     team: String,
-    aud: String,
+    rules: Validation,
     emails: HashSet<String>,
     /// Allow-list entries with a `*` in the part before the `@` (`aaron*@example.com`), as (local pattern, domain).
     patterns: Vec<(String, String)>,
@@ -64,9 +64,16 @@ impl Access {
                 }
             }
         }
+        let team = cfg.team_domain.trim().trim_start_matches("https://").trim_end_matches('/').to_string();
+        let audiences: Vec<_> = cfg.aud.tags().iter().map(|tag| tag.trim()).filter(|tag| !tag.is_empty()).collect();
+        let mut rules = Validation::new(Algorithm::RS256);
+        rules.set_audience(&audiences);
+        rules.set_required_spec_claims(&["exp", "aud"]);
+        rules.set_issuer(&[format!("https://{team}")]);
+        rules.leeway = 30;
         Access {
-            team: cfg.team_domain.trim().trim_start_matches("https://").trim_end_matches('/').to_string(),
-            aud: cfg.aud.trim().to_string(),
+            team,
+            rules,
             emails,
             patterns,
             http: reqwest::Client::builder().timeout(FETCH_TIMEOUT).build().expect("http client"),
@@ -89,11 +96,7 @@ impl Access {
         }
         let kid = header.kid.ok_or(Refusal::Invalid)?;
         let key = self.key_for(&kid).await?;
-        let mut rules = Validation::new(Algorithm::RS256);
-        rules.set_audience(&[self.aud.as_str()]);
-        rules.set_issuer(&[format!("https://{}", self.team)]);
-        rules.leeway = 30;
-        let claims = decode::<Claims>(token, &key, &rules).map_err(|_| Refusal::Invalid)?.claims;
+        let claims = decode::<Claims>(token, &key, &self.rules).map_err(|_| Refusal::Invalid)?.claims;
         let email = claims.email.map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty());
         match email {
             Some(e) if self.allows(&e) => Ok(e),

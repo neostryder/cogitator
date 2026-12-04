@@ -45,10 +45,26 @@ pub struct Config {
 pub struct AccessConfig {
     /// The Zero Trust team domain, such as `rpgm.cloudflareaccess.com`.
     pub team_domain: String,
-    /// The Access application's audience tag; a token minted for any other application is refused.
-    pub aud: String,
+    /// One audience tag or a list of tags for the Access applications this gateway trusts.
+    pub aud: AccessAudience,
     /// Emails that may manage this machine. An Access sign-in by anyone else gets no rights here.
     pub manage_emails: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum AccessAudience {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl AccessAudience {
+    pub fn tags(&self) -> &[String] {
+        match self {
+            Self::Single(tag) => std::slice::from_ref(tag),
+            Self::Multiple(tags) => tags,
+        }
+    }
 }
 
 /// The ComfyUI engine behind media generation. Cogitator starts it on demand on 127.0.0.1, keeps it for `idle_ttl_secs`
@@ -877,6 +893,15 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(access) = &self.access {
+            let tags = access.aud.tags();
+            if tags.is_empty() {
+                return Err(ConfigError::Invalid("access.aud must contain at least one audience tag".into()));
+            }
+            if tags.iter().any(|tag| tag.trim().is_empty()) {
+                return Err(ConfigError::Invalid("access.aud must not contain blank audience tags".into()));
+            }
+        }
         if let Some(media) = &self.media {
             media.samples.validate()?;
         }

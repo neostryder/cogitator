@@ -3,6 +3,9 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
 
+mod share;
+pub use share::*;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
@@ -57,15 +60,12 @@ pub struct KeyRecord {
     pub created: u64,
     #[serde(default)]
     pub revoked: bool,
-}
-
-#[derive(Serialize)]
-pub struct ShareInfo<'a> {
-    pub id: &'a str,
-    pub name: &'a str,
-    pub models: &'a [ShareModel],
-    pub revoked: bool,
-    pub created: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    access_token: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -88,13 +88,25 @@ pub enum KeyError {
     InvalidShareModel,
     #[error("share classes must be low or normal")]
     InvalidShareClass,
+    #[error("invalid share input")]
+    InvalidShareInput,
+    #[error("invalid or expired invite")]
+    InvalidInvite,
+    #[error("five requests are already pending")]
+    TooManyRequests,
+    #[error("no such pending request")]
+    RequestNotFound,
+    #[error("approval needs a role or model grant")]
+    GrantRequired,
+    #[error("that grant is already shared")]
+    AlreadyGranted,
 }
 
 /// Stores only a SHA-256 of each secret. Secrets carry 256 bits of randomness, so a fast hash is sufficient.
 #[derive(Debug)]
 pub struct KeyStore {
     path: PathBuf,
-    records: Vec<KeyRecord>,
+    data: share::Data,
 }
 
 fn hash_secret(secret: &str) -> String {
@@ -110,39 +122,17 @@ fn now() -> u64 {
 
 impl KeyStore {
     pub fn open(path: &Path) -> Result<Self, KeyError> {
-        let records = match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        let mut data = match std::fs::read_to_string(path) {
+            Ok(text) => share::Data::read(&text)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => share::Data::default(),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { path: path.to_path_buf(), records })
+        data.migrate();
+        Ok(Self { path: path.to_path_buf(), data })
     }
 
     pub fn list(&self) -> &[KeyRecord] {
-        &self.records
-    }
-
-    pub fn shares(&self) -> impl Iterator<Item = ShareInfo<'_>> {
-        self.records.iter().filter(|r| r.scope == Scope::Share).map(|r| ShareInfo {
-            id: &r.id,
-            name: &r.name,
-            models: &r.models,
-            revoked: r.revoked,
-            created: r.created,
-        })
-    }
-
-    pub fn share_id(&self, reference: &str) -> Result<&str, KeyError> {
-        let mut shares = self.shares();
-        if let Some(share) = shares.find(|r| r.id == reference) {
-            return Ok(share.id);
-        }
-        let mut named = self.shares().filter(|r| r.name == reference);
-        let share = named.next().ok_or(KeyError::ShareNotFound)?;
-        if named.next().is_some() {
-            return Err(KeyError::AmbiguousShare);
-        }
-        Ok(share.id)
+        &self.data.keys
     }
 
     /// Returns the secret once; it is never stored.
@@ -154,64 +144,17 @@ impl KeyStore {
         if scope == Scope::Share {
             return Err(KeyError::EmptyShare);
         }
-        self.create_record(name, scope, class, Vec::new())
-    }
-
-    pub fn create_share(&mut self, name: &str, models: Vec<ShareModel>) -> Result<String, KeyError> {
-        Self::validate_share_models(&models)?;
-        self.create_record(name, Scope::Share, Class::Normal, models)
-    }
-
-    pub fn set_share_models(&mut self, id: &str, models: Vec<ShareModel>) -> Result<(), KeyError> {
-        Self::validate_share_models(&models)?;
-        self.update(|records| {
-            let rec = records.iter_mut().find(|r| r.scope == Scope::Share && r.id == id).ok_or(KeyError::ShareNotFound)?;
-            rec.models = models;
-            Ok(())
-        })
-    }
-
-    fn validate_share_models(models: &[ShareModel]) -> Result<(), KeyError> {
-        if models.is_empty() {
-            return Err(KeyError::EmptyShare);
-        }
-        let mut ids = std::collections::HashSet::new();
-        for model in models {
-            if model.class == Class::Interactive {
-                return Err(KeyError::InvalidShareClass);
-            }
-            if model.id.is_empty() || model.id.trim() != model.id || !ids.insert(&model.id) {
-                return Err(KeyError::InvalidShareModel);
-            }
-        }
-        Ok(())
-    }
-
-    fn create_record(&mut self, name: &str, scope: Scope, class: Class, models: Vec<ShareModel>) -> Result<String, KeyError> {
-        let mut raw = [0u8; 32];
-        getrandom::fill(&mut raw).map_err(|e| KeyError::Random(e.to_string()))?;
-        let secret = format!("cog_{}", hex::encode(raw));
-        let id = hex::encode(&Sha256::digest(secret.as_bytes())[..6]);
-        self.update(|records| {
-            records.push(KeyRecord {
-                id,
-                name: name.to_string(),
-                scope,
-                class,
-                models,
-                prefix: secret[..10].to_string(),
-                hash: hash_secret(&secret),
-                created: now(),
-                revoked: false,
-            });
+        let (secret, record) = new_key(name, scope, class)?;
+        self.update(|data| {
+            data.keys.push(record);
             Ok(())
         })?;
         Ok(secret)
     }
 
     pub fn revoke(&mut self, id: &str) -> Result<(), KeyError> {
-        self.update(|records| {
-            let rec = records.iter_mut().find(|r| r.id == id).ok_or_else(|| KeyError::NotFound(id.to_string()))?;
+        self.update(|data| {
+            let rec = data.keys.iter_mut().find(|r| r.id == id).ok_or_else(|| KeyError::NotFound(id.to_string()))?;
             rec.revoked = true;
             Ok(())
         })
@@ -219,26 +162,52 @@ impl KeyStore {
 
     pub fn verify(&self, secret: &str) -> Option<&KeyRecord> {
         let h = hash_secret(secret);
-        self.records
+        self.data.keys
             .iter()
             .find(|r| !r.revoked && bool::from(r.hash.as_bytes().ct_eq(h.as_bytes())))
     }
 
-    fn update(&mut self, edit: impl FnOnce(&mut Vec<KeyRecord>) -> Result<(), KeyError>) -> Result<(), KeyError> {
+    fn update<T>(&mut self, edit: impl FnOnce(&mut share::Data) -> Result<T, KeyError>) -> Result<T, KeyError> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         // CLI and gateway writers must reload under the same lock to preserve concurrent edits.
         let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(self.path.with_extension("lock"))?;
         lock.lock()?;
-        let mut records = Self::open(&self.path)?.records;
-        edit(&mut records)?;
+        let mut data = Self::open(&self.path)?.data;
+        let result = edit(&mut data)?;
         let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&records)?)?;
+        std::fs::write(&tmp, serde_json::to_vec(&data)?)?;
         std::fs::rename(&tmp, &self.path)?;
-        self.records = records;
-        Ok(())
+        self.data = data;
+        Ok(result)
     }
+}
+
+fn random_hex<const N: usize>() -> Result<String, KeyError> {
+    let mut raw = [0u8; N];
+    getrandom::fill(&mut raw).map_err(|e| KeyError::Random(e.to_string()))?;
+    Ok(hex::encode(raw))
+}
+
+fn new_key(name: &str, scope: Scope, class: Class) -> Result<(String, KeyRecord), KeyError> {
+    let secret = format!("cog_{}", random_hex::<32>()?);
+    let hash = hash_secret(&secret);
+    let record = KeyRecord {
+        id: hash[..if scope == Scope::Share { 24 } else { 12 }].to_string(),
+        name: name.to_string(),
+        scope,
+        class,
+        models: Vec::new(),
+        prefix: if scope == Scope::Share { String::new() } else { secret[..10].to_string() },
+        hash,
+        created: now(),
+        revoked: false,
+        person: None,
+        last_seen: None,
+        access_token: None,
+    };
+    Ok((secret, record))
 }
 
 #[cfg(test)]
@@ -302,8 +271,8 @@ mod tests {
         let legacy = store.create("legacy", Scope::Infer).unwrap();
         let path = dir.join("keys.json");
         let mut records: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        records[0].as_object_mut().unwrap().remove("class");
-        std::fs::write(&path, serde_json::to_vec(&records).unwrap()).unwrap();
+        records["keys"][0].as_object_mut().unwrap().remove("class");
+        std::fs::write(&path, serde_json::to_vec(&records["keys"]).unwrap()).unwrap();
         let mut store = KeyStore::open(&path).unwrap();
         assert_eq!(store.verify(&legacy).unwrap().class, Class::Normal);
         assert!(store.verify(&legacy).unwrap().models.is_empty());
@@ -330,14 +299,40 @@ mod tests {
         let other = store.create("other", Scope::Infer).unwrap();
         assert!(matches!(stale.set_share_models(&id, vec![]), Err(KeyError::EmptyShare)));
         assert!(matches!(stale.set_share_models(&id, vec![model(Class::Interactive)]), Err(KeyError::InvalidShareClass)));
-        assert_eq!(stale.verify(&secret).unwrap().models, [model(Class::Low)]);
+        assert_eq!(stale.person(&id).unwrap().grants(|_| false)[0].class, Class::Low);
         stale.set_share_models(&id, vec![model(Class::Normal)]).unwrap();
-        assert_eq!(stale.verify(&secret).unwrap().models, [model(Class::Normal)]);
+        assert_eq!(stale.person(&id).unwrap().grants(|_| false)[0].class, Class::Normal);
         assert!(stale.verify(&other).is_some());
 
         store.revoke(&id).unwrap();
         assert!(store.verify(&secret).is_none());
-        assert_eq!(store.shares().next().unwrap().models, [model(Class::Normal)]);
+        assert_eq!(store.person(&id).unwrap().grants(|_| false)[0].class, Class::Normal);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn legacy_shares_migrate_without_changing_their_secrets_or_combining_names() {
+        let (mut store, dir) = temp_store();
+        let first = store.create("guest", Scope::Infer).unwrap();
+        let second = store.create("guest", Scope::Infer).unwrap();
+        let path = dir.join("keys.json");
+        let mut keys = serde_json::to_value(store.list()).unwrap();
+        keys[0]["scope"] = serde_json::json!("share");
+        keys[0]["models"] = serde_json::json!([{"id": "chat", "class": "low"}]);
+        keys[1]["scope"] = serde_json::json!("share");
+        keys[1]["models"] = serde_json::json!([{"id": "private", "class": "normal"}]);
+        std::fs::write(&path, serde_json::to_vec(&keys).unwrap()).unwrap();
+        let mut store = KeyStore::open(&path).unwrap();
+        let a = store.verify(&first).unwrap().person.clone().unwrap();
+        let b = store.verify(&second).unwrap().person.clone().unwrap();
+        assert_ne!(a, b);
+        assert!(matches!(store.share_id("guest"), Err(KeyError::AmbiguousShare)));
+        store.seen(&a, None).unwrap();
+        let store = KeyStore::open(&path).unwrap();
+        assert_eq!(store.person(&a).unwrap().grants(|id| id == "chat")[0].kind, GrantKind::Role);
+        assert_eq!(store.person(&b).unwrap().grants(|_| false)[0].id, "private");
+        assert!(store.verify(&first).unwrap().models.is_empty());
+        assert!(store.verify(&second).is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

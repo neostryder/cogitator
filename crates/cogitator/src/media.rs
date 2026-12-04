@@ -26,6 +26,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long one job may run before it is stopped.
 const JOB_DEADLINE: Duration = Duration::from_secs(30 * 60);
+const MAX_SHARED_JOBS: usize = 8;
+const MAX_SHARED_RESULT: u64 = 64 * 1024 * 1024;
 /// The wait before a held job asks again, by how many times it has been held: 5 s, then 10, 20, 40 and 60.
 fn hold_backoff(attempts: u32) -> Duration {
     Duration::from_secs((5u64 << attempts.saturating_sub(1).min(4)).min(60))
@@ -53,6 +55,8 @@ struct StoredFile {
     name: String,
     bytes: u64,
     content_type: String,
+    #[serde(skip)]
+    content: Option<bytes::Bytes>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -67,6 +71,8 @@ struct Job {
     params: CreateParams,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_count: Option<usize>,
     state: JobState,
     held: Option<String>,
     error: Option<String>,
@@ -80,6 +86,16 @@ struct Job {
     cancel: Arc<AtomicBool>,
     #[serde(skip, default = "Instant::now")]
     retry_at: Instant,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shared: bool,
+    #[serde(skip)]
+    on_served: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Job {
+    fn shared(&self) -> bool {
+        self.shared
+    }
 }
 
 /// What a client sees of a job.
@@ -342,6 +358,14 @@ impl MediaQueue {
 
     /// Accepts a request. The job starts as soon as the engine can take it.
     pub fn submit(&self, caller: &str, class: Class, request: &Value) -> Result<JobView, SubmitError> {
+        self.submit_job(caller, class, request, None)
+    }
+
+    pub(crate) fn submit_shared(&self, caller: &str, class: Class, request: &Value, on_served: Arc<dyn Fn() + Send + Sync>) -> Result<JobView, SubmitError> {
+        self.submit_job(caller, class, request, Some(on_served))
+    }
+
+    fn submit_job(&self, caller: &str, class: Class, request: &Value, on_served: Option<Arc<dyn Fn() + Send + Sync>>) -> Result<JobView, SubmitError> {
         let (task, mut params, images) = task_params(request).map_err(SubmitError::Invalid)?;
         let backend = if task == "edit" {
             let model = params.model.as_deref().and_then(|name| self.inner.sd.as_ref()?.model(name))
@@ -357,6 +381,15 @@ impl MediaQueue {
             apply_sd_defaults(&mut params, &model, request);
             params.validate().map_err(SubmitError::Invalid)?;
         }
+        let shared = on_served.is_some();
+        let mut jobs = self.inner.jobs.lock().unwrap();
+        if shared && jobs.values().filter(|job| job.shared()).count() >= MAX_SHARED_JOBS {
+            let oldest = jobs.values().filter(|job| job.shared() && job.state.finished()).min_by_key(|job| job.seq);
+            let Some(oldest) = oldest.map(|job| job.id.clone()) else {
+                return Err(SubmitError::Invalid("the shared media queue is full".into()));
+            };
+            jobs.remove(&oldest);
+        }
         let now = unix_now();
         let job = Job {
             id: new_id(),
@@ -366,6 +399,7 @@ impl MediaQueue {
             seq: self.inner.seq.fetch_add(1, Ordering::SeqCst),
             task: task.to_string(),
             params,
+            input_count: shared.then_some(images.len()),
             images,
             state: JobState::Queued,
             held: None,
@@ -377,10 +411,13 @@ impl MediaQueue {
             attempts: 0,
             cancel: Arc::default(),
             retry_at: Instant::now(),
+            shared,
+            on_served,
         };
         let view = self.inner.view_of(&job);
         self.inner.save(&job);
-        self.inner.jobs.lock().unwrap().insert(job.id.clone(), job);
+        jobs.insert(job.id.clone(), job);
+        drop(jobs);
         self.ensure_worker();
         self.inner.wake.notify_one();
         Ok(view)
@@ -407,6 +444,9 @@ impl MediaQueue {
             let job = jobs.get(id).filter(|j| j.caller == caller)?;
             job.files.get(index)?.clone()
         };
+        if let Some(content) = stored.content {
+            return Some((content.to_vec(), stored.content_type));
+        }
         let bytes = std::fs::read(self.inner.dir.join(id).join(&stored.name)).ok()?;
         Some((bytes, stored.content_type))
     }
@@ -451,10 +491,10 @@ impl Inner {
         JobView {
             id: j.id.clone(),
             task: j.task.clone(),
-            inputs: j.images.len(),
+            inputs: j.input_count.unwrap_or(j.images.len()),
             state: j.state,
-            held_reason: if j.state == JobState::Held { j.held.clone() } else { None },
-            error: j.error.clone(),
+            held_reason: if j.state != JobState::Held { None } else if j.shared() { Some("temporarily busy".into()) } else { j.held.clone() },
+            error: if j.shared() { j.error.as_ref().map(|_| "media job failed".into()) } else { j.error.clone() },
             created: j.created,
             updated: j.updated,
             files: j
@@ -468,6 +508,9 @@ impl Inner {
     }
 
     fn save(&self, job: &Job) {
+        if job.shared() {
+            return;
+        }
         let dir = self.dir.join(&job.id);
         if std::fs::create_dir_all(&dir).is_err() {
             return;
@@ -483,13 +526,17 @@ impl Inner {
     /// Changes a job under the lock, then writes it to disk. A change that would move a finished job to another state is
     /// dropped whole, so a late result never overwrites a cancel.
     fn update(&self, id: &str, change: impl FnOnce(&mut Job)) {
-        let snapshot = {
+        let (snapshot, on_served) = {
             let mut jobs = self.jobs.lock().unwrap();
             let Some(job) = jobs.get_mut(id) else { return };
             let mut next = job.clone();
             change(&mut next);
             if job.state.finished() && next.state != job.state {
                 return;
+            }
+            if next.shared() && next.state.finished() {
+                next.params.prompt.clear();
+                next.images.clear();
             }
             if self.record_job(&mut next).is_err() {
                 tracing::error!("The job log could not record a media job.");
@@ -502,10 +549,14 @@ impl Inner {
                 }
             }
             next.updated = unix_now();
+            let on_served = if next.state.finished() { next.on_served.take() } else { None };
             *job = next.clone();
-            next
+            (next, on_served)
         };
         self.save(&snapshot);
+        if snapshot.state == JobState::Done && let Some(on_served) = on_served {
+            on_served();
+        }
     }
 
     fn record_job(&self, job: &mut Job) -> std::io::Result<()> {
@@ -529,7 +580,7 @@ impl Inner {
         };
         log.transition(id, state, state.terminal().then_some(match state { State::Done => "completed", State::Canceled => "canceled", _ => "media_failed" }))?;
         if let Some(reason) = &job.held {
-            log.progress(id, reason);
+            log.progress(id, if job.shared() { "temporarily busy" } else { reason });
         }
         Ok(())
     }
@@ -545,6 +596,10 @@ impl Inner {
         for entry in entries.flatten() {
             let Ok(text) = std::fs::read(entry.path().join("job.json")) else { continue };
             let Ok(mut job) = serde_json::from_slice::<Job>(&text) else { continue };
+            if job.shared() || job.caller.strip_prefix("share:").is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+                let _ = std::fs::remove_dir_all(entry.path());
+                continue;
+            }
             if !job.state.finished() {
                 job.state = JobState::Queued;
                 job.held = None;
@@ -594,9 +649,9 @@ impl Inner {
     }
 
     async fn process_job(self: &Arc<Self>, id: &str) {
-        let Some((class, params, cancel)) = ({
+        let Some((class, params, cancel, shared)) = ({
             let jobs = self.jobs.lock().unwrap();
-            jobs.get(id).map(|j| (j.class, j.params.clone(), j.cancel.clone()))
+            jobs.get(id).map(|j| (j.class, j.params.clone(), j.cancel.clone(), j.shared()))
         }) else {
             return;
         };
@@ -669,7 +724,7 @@ impl Inner {
                 self.hold(id, "preempted: interactive work needs the memory; retry elsewhere".to_string());
                 return;
             }
-            outcome = self.generate(&backend, lease.port, id, &params, &cancel, &preempted) => outcome,
+            outcome = self.generate(&backend, lease.port, id, &params, &cancel, &preempted, shared) => outcome,
         };
         if lease.is_preempted() {
             self.hold(id, "preempted: interactive work needs the memory; retry elsewhere".to_string());
@@ -685,14 +740,22 @@ impl Inner {
             return;
         }
         match outcome {
+            Ok((files, _)) if shared && files.iter().map(|file| file.bytes).sum::<u64>() > MAX_SHARED_RESULT => {
+                self.update(id, |j| {
+                    j.state = JobState::Failed;
+                    j.error = Some("shared media result is too large".into());
+                });
+            }
             Ok((files, provenance)) => {
                 self.update(id, |j| {
                     j.state = JobState::Done;
                     j.files = files;
-                    j.provenance = Some(provenance);
+                    j.provenance = provenance;
                     j.error = None;
                 });
-                self.hash_models_in_background(id, self.model_paths(&backend));
+                if !shared {
+                    self.hash_models_in_background(id, self.model_paths(&backend));
+                }
             }
             Err(ComfyError::Cancelled) => self.update(id, |j| j.state = JobState::Cancelled),
             Err(e) => self.update(id, |j| {
@@ -833,14 +896,16 @@ impl Inner {
         }
     }
 
-    async fn generate(&self, backend: &Backend, port: u16, id: &str, params: &CreateParams, cancel: &Arc<AtomicBool>, preempted: &Arc<AtomicBool>) -> Result<(Vec<StoredFile>, Value), ComfyError> {
+    #[allow(clippy::too_many_arguments)]
+    async fn generate(&self, backend: &Backend, port: u16, id: &str, params: &CreateParams, cancel: &Arc<AtomicBool>, preempted: &Arc<AtomicBool>, shared: bool) -> Result<(Vec<StoredFile>, Option<Value>), ComfyError> {
+        let stop = self.stop_check(cancel, preempted);
         match backend {
-            Backend::Comfy => self.generate_comfy(&ComfyClient::local(port), id, params, cancel, preempted).await,
-            Backend::Sd(model) => self.generate_sd(&SdClient::local(port), model, id, params, cancel, preempted).await,
+            Backend::Comfy => self.generate_comfy(&ComfyClient::local(port), id, params, stop, shared).await,
+            Backend::Sd(model) => self.generate_sd(&SdClient::local(port), model, id, params, stop, shared).await,
         }
     }
 
-    async fn generate_sd(&self, client: &SdClient, model: &SdModel, id: &str, params: &CreateParams, cancel: &Arc<AtomicBool>, preempted: &Arc<AtomicBool>) -> Result<(Vec<StoredFile>, Value), ComfyError> {
+    async fn generate_sd(&self, client: &SdClient, model: &SdModel, id: &str, params: &CreateParams, stop: impl Fn() -> bool, shared: bool) -> Result<(Vec<StoredFile>, Option<Value>), ComfyError> {
         let sample = sdcpp::Sample { prompt: &params.prompt, width: params.width, height: params.height, steps: params.steps, seed: params.seed, cfg: model.cfg, sampler: model.sampler.as_deref() };
         let images = self.jobs.lock().unwrap().get(id).map(|j| j.images.clone()).unwrap_or_default();
         let mut body = match model.kind {
@@ -850,16 +915,12 @@ impl Inner {
         };
         sdcpp::sampling_extras(&mut body, model.sigmas.as_deref(), model.scheduler.as_deref());
         let job = client.submit(model.kind, &body).await?;
-        let made = client.wait(&job, JOB_DEADLINE, self.stop_check(cancel, preempted)).await?;
-        let job_dir = self.dir.join(id);
-        std::fs::create_dir_all(&job_dir).map_err(|e| ComfyError::Failed(format!("cannot keep the result: {e}")))?;
+        let made = client.wait(&job, JOB_DEADLINE, stop).await?;
         let mut stored = Vec::new();
-        for (i, file) in made.iter().enumerate() {
-            let name = format!("{i}.{}", file.ext);
-            std::fs::write(job_dir.join(&name), &file.bytes).map_err(|e| ComfyError::Failed(format!("cannot keep the result: {e}")))?;
-            stored.push(StoredFile { content_type: content_type(&name).to_string(), bytes: file.bytes.len() as u64, name });
+        for (i, file) in made.into_iter().enumerate() {
+            stored.push(self.keep_file(id, format!("{i}.{}", file.ext), file.bytes.into(), shared)?);
         }
-        Ok((stored, self.sd_provenance(model, params)))
+        Ok((stored, (!shared).then(|| self.sd_provenance(model, params))))
     }
 
     fn sd_provenance(&self, model: &SdModel, params: &CreateParams) -> Value {
@@ -887,35 +948,52 @@ impl Inner {
         })
     }
 
-    async fn generate_comfy(&self, client: &ComfyClient, id: &str, params: &CreateParams, cancel: &Arc<AtomicBool>, preempted: &Arc<AtomicBool>) -> Result<(Vec<StoredFile>, Value), ComfyError> {
-        let graph = recipes::create_graph(params, &format!("cogitator/{id}"));
+    async fn generate_comfy(&self, client: &ComfyClient, id: &str, params: &CreateParams, stop: impl Fn() -> bool, shared: bool) -> Result<(Vec<StoredFile>, Option<Value>), ComfyError> {
+        let mut graph = recipes::create_graph(params, &format!("cogitator/{id}"));
+        if shared {
+            graph["save"] = json!({"class_type": "PreviewImage", "inputs": {"images": ["dec", 0]}});
+        }
         let prompt_id = client.submit(&graph).await?;
-        let outputs = client.wait(&prompt_id, JOB_DEADLINE, self.stop_check(cancel, preempted)).await?;
+        let outputs = client.wait(&prompt_id, JOB_DEADLINE, stop).await?;
         if outputs.is_empty() {
             return Err(ComfyError::Failed("the job finished without saving anything".into()));
         }
-        let job_dir = self.dir.join(id);
-        std::fs::create_dir_all(&job_dir).map_err(|e| ComfyError::Failed(format!("cannot keep the result: {e}")))?;
         let mut stored = Vec::new();
         for (i, file) in outputs.iter().enumerate() {
-            let bytes = client.fetch(file).await?;
+            let bytes = client.fetch(file).await;
+            if shared {
+                self.remove_engine_copy(file, "temp");
+            }
+            let bytes = bytes?;
             let ext = Path::new(&file.filename).extension().and_then(|e| e.to_str()).unwrap_or("bin");
-            let name = format!("{i}.{ext}");
-            std::fs::write(job_dir.join(&name), &bytes).map_err(|e| ComfyError::Failed(format!("cannot keep the result: {e}")))?;
-            stored.push(StoredFile { content_type: content_type(&name).to_string(), bytes: bytes.len() as u64, name });
-            self.remove_engine_copy(file);
+            stored.push(self.keep_file(id, format!("{i}.{ext}"), bytes.into(), shared)?);
+            self.remove_engine_copy(file, "output");
+        }
+        if shared {
+            return Ok((stored, None));
         }
         let engine_version = client.system_stats().await.ok().and_then(|s| s["system"]["comfyui_version"].as_str().map(str::to_string));
-        Ok((stored, self.provenance(params, engine_version)))
+        Ok((stored, Some(self.provenance(params, engine_version))))
     }
 
-    /// ComfyUI keeps the file it saved; the job folder holds the copy that matters, so the engine's is removed.
-    fn remove_engine_copy(&self, file: &OutputFile) {
+    fn keep_file(&self, id: &str, name: String, bytes: bytes::Bytes, shared: bool) -> Result<StoredFile, ComfyError> {
+        let size = bytes.len() as u64;
+        if !shared {
+            let job_dir = self.dir.join(id);
+            std::fs::create_dir_all(&job_dir).and_then(|()| std::fs::write(job_dir.join(&name), &bytes))
+                .map_err(|e| ComfyError::Failed(format!("cannot keep the result: {e}")))?;
+        }
+        Ok(StoredFile { content_type: content_type(&name).to_string(), bytes: size, name, content: shared.then_some(bytes) })
+    }
+
+    /// The gateway already has the result by the time it removes the engine's copy.
+    fn remove_engine_copy(&self, file: &OutputFile, kind: &str) {
         let escapes = file.subfolder.contains("..") || file.subfolder.starts_with(['/', '\\']) || file.subfolder.contains(':');
-        if file.kind != "output" || file.filename.contains(['/', '\\']) || escapes {
+        if file.kind != kind || file.filename.contains(['/', '\\', ':']) || escapes {
             return;
         }
-        let _ = std::fs::remove_file(self.comfy_output.join(&file.subfolder).join(&file.filename));
+        let dir = self.comfy_output.with_file_name(kind);
+        let _ = std::fs::remove_file(dir.join(&file.subfolder).join(&file.filename));
     }
 
     fn provenance(&self, params: &CreateParams, engine_version: Option<String>) -> Value {

@@ -38,6 +38,27 @@ pub struct Config {
     /// without a key. Unset, only keys open the gateway.
     #[serde(default)]
     pub access: Option<AccessConfig>,
+    #[serde(flatten)]
+    pub sharing: ShareConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ShareConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare: Option<CloudflareConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_share_request: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_cloudflare_connecting_ip: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CloudflareConfig {
+    pub account_id: String,
+    pub api_token_env: Option<String>,
+    pub api_token_file: Option<PathBuf>,
 }
 
 /// Cloudflare Access sign-in for people. Machines keep using keys.

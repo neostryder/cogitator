@@ -145,6 +145,8 @@ async fn media_edits_advertise_models_validate_inputs_and_return_downloads() {
     };
     assert_eq!(done["inputs"], 2);
     assert!(done.get("images").is_none());
+    assert!(done.get("provenance").is_none());
+    assert!(!dir.path().join("media/jobs").join(done["id"].as_str().unwrap()).exists());
     let sent: Value = client.get(format!("http://127.0.0.1:{port}/sdcpp/v1/last")).send().await.unwrap().json().await.unwrap();
     assert_eq!(sent["body"]["ref_images"], json!([image, "aGk="]));
     assert_eq!((sent["body"]["width"].as_u64(), sent["body"]["height"].as_u64()), (Some(768), Some(512)));
@@ -267,6 +269,7 @@ async fn start_node_gated(
         media: None,
         sd: None,
         access: None,
+        sharing: Default::default(),
     };
     cfg.validate().unwrap();
     let keys_path = dir.join("keys.json");
@@ -517,9 +520,9 @@ async fn share_classes_control_eviction_and_ignore_hand_edited_interactive_entri
     ]).unwrap();
     let id = store.share_id("guest").unwrap();
     let mut records: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let record = records.as_array_mut().unwrap().iter_mut().find(|r| r["id"] == id).unwrap();
+    let record = records["keys"].as_array_mut().unwrap().iter_mut().find(|r| r["id"] == id).unwrap();
     record["class"] = json!("interactive");
-    record["models"][2]["class"] = json!("interactive");
+    records["people"][id]["grants"][2]["class"] = json!("interactive");
     std::fs::write(&path, serde_json::to_vec(&records).unwrap()).unwrap();
 
     let chat = |model: &str, class: &str| {
@@ -3541,7 +3544,7 @@ async fn backups_suggest_reads_full_and_reduced_peers_and_writes_valid_config() 
         listen: "127.0.0.1:0".into(), name: Some("local".into()), peers, data_dir: dir.path().to_path_buf(),
         ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000, preempt_drain_secs: 1, cap_percent: None, warm: Vec::new() },
         engines: vec![engine("model", 100, 1, 600), engine("different", 110, 1, 600)], roles: Vec::new(),
-        register: Default::default(), register_port_base: free_port(), gate: None, media: None, sd: None, access: None,
+        register: Default::default(), register_port_base: free_port(), gate: None, media: None, sd: None, access: None, sharing: Default::default(),
     };
     cfg.validate().unwrap();
     let original = toml::to_string(&cfg).unwrap().replace('\n', "\r\n");
@@ -3634,7 +3637,7 @@ async fn backups_suggest_checks_peer_ledger_budgets_and_labels_unknown_capacity(
             peers: vec![PeerConfig { name: "remote".into(), url, urls: Vec::new(), key: None, key_file: None }],
             ledger: LedgerConfig { total_mb: 16000, floor_mb: 1000, preempt_drain_secs: 1, cap_percent: None, warm: Vec::new() },
             engines: vec![engine("model", 12000, 1, 600)], roles: Vec::new(),
-            register: Default::default(), register_port_base: free_port(), gate: None, media: None, sd: None, access: None,
+            register: Default::default(), register_port_base: free_port(), gate: None, media: None, sd: None, access: None, sharing: Default::default(),
         };
         cfg.validate().unwrap();
         std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
@@ -3906,8 +3909,8 @@ async fn manage_can_list_and_replace_share_models() {
     let guest = keys.create_share("guest", vec![shared_model("before", Class::Low)]).unwrap();
     let key = keys.verify(&guest).unwrap();
     let path = format!("{}/api/v1/shares", h.base);
-    let update = format!("{path}/{}/models", key.id);
-    let replacement = json!({"models": [{"id": "after", "class": "normal"}]});
+    let update = format!("{path}/{}/grants", key.id);
+    let replacement = json!({"grants": [{"id": "after", "kind": "model", "class": "normal"}]});
 
     for token in [&guest, &h.infer] {
         let response = h.client.get(&path).bearer_auth(token).send().await.unwrap();
@@ -3918,16 +3921,17 @@ async fn manage_can_list_and_replace_share_models() {
     let list = h.client.get(&path).bearer_auth(&h.manage).send().await.unwrap().text().await.unwrap();
     assert!(!list.contains(&guest));
     assert!(!list.contains(&key.hash));
-    assert_eq!(serde_json::from_str::<Value>(&list).unwrap(), json!({"shares": [{
-        "id": key.id, "name": "guest", "created": key.created, "revoked": false,
-        "models": [{"id": "before", "class": "low"}],
-    }]}));
-    for invalid in [json!([]), json!([{"id": "after", "class": "interactive"}])] {
-        let response = h.client.put(&update).bearer_auth(&h.manage).json(&json!({"models": invalid})).send().await.unwrap();
-        assert_error(response, 400, "invalid_share_models").await;
+    assert_eq!(serde_json::from_str::<Value>(&list).unwrap()["shares"], json!([{
+        "id": key.id, "name": "guest", "devices": [{"id": key.id, "name": "guest", "created": key.created, "last_seen": null, "revoked": false}],
+        "grants": [{"id": "before", "kind": "model", "class": "low"}],
+        "usage": [{"id": "before", "kind": "model", "last_24h": 0, "last_7d": 0}],
+    }]));
+    for invalid in [json!([{"id": "", "kind": "model"}]), json!([{"id": "after", "kind": "model", "class": "interactive"}])] {
+        let response = h.client.put(&update).bearer_auth(&h.manage).json(&json!({"grants": invalid})).send().await.unwrap();
+        assert_error(response, 400, "invalid_share_input").await;
     }
     let infer_id = keys.verify(&h.infer).unwrap().id.as_str();
-    let response = h.client.put(format!("{path}/{infer_id}/models")).bearer_auth(&h.manage).json(&replacement).send().await.unwrap();
+    let response = h.client.put(format!("{path}/{infer_id}/grants")).bearer_auth(&h.manage).json(&replacement).send().await.unwrap();
     assert_error(response, 404, "share_not_found").await;
     assert_eq!(h.chat_as(&guest, "before").await.status(), 200);
     let response = h.client.put(&update).bearer_auth(&h.manage).json(&replacement).send().await.unwrap();
@@ -3935,6 +3939,6 @@ async fn manage_can_list_and_replace_share_models() {
     assert_error(h.chat_as(&guest, "before").await, 403, "model_not_shared").await;
     assert_eq!(h.chat_as(&guest, "after").await.status(), 200);
     let keys = KeyStore::open(&h.dir.join("keys.json")).unwrap();
-    assert_eq!(keys.verify(&guest).unwrap().models, [shared_model("after", Class::Normal)]);
+    assert_eq!(json!(keys.person(&key.id).unwrap().grants(|_| false)), replacement["grants"]);
     h.finish().await;
 }

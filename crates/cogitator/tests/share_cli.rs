@@ -60,7 +60,13 @@ fn share_cli_mints_lists_updates_and_revokes() {
     let list: Value = serde_json::from_str(stdout).unwrap();
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["name"], "guest");
-    assert_eq!(list[0]["models"], bundle["models"]);
+    assert_eq!(
+        list[0]["grants"],
+        json!([
+            {"id": "chat", "kind": "model", "class": "normal"},
+            {"id": "embed", "kind": "model", "class": "low"},
+        ])
+    );
     let id = list[0]["id"].as_str().unwrap();
 
     assert!(
@@ -71,9 +77,7 @@ fn share_cli_mints_lists_updates_and_revokes() {
     assert!(run(&config, &["share", "revoke", id]).status.success());
     let store = cogitator_core::keys::KeyStore::open(&dir.path().join("keys.json")).unwrap();
     assert!(store.verify(secret).is_none());
-    let revoked = store.shares().next().unwrap();
-    assert!(revoked.revoked);
-    assert_eq!(revoked.models[0].class, cogitator_core::keys::Class::Low);
+    assert!(store.person(id).is_none());
 }
 
 #[test]
@@ -118,5 +122,9 @@ fn both_share_creation_commands_require_valid_models() {
     let store = cogitator_core::keys::KeyStore::open(&dir.path().join("keys.json")).unwrap();
     let key = store.verify(secret).expect("valid share key");
     assert_eq!(key.scope, cogitator_core::keys::Scope::Share);
-    assert_eq!(key.models[0].class, cogitator_core::keys::Class::Low);
+    let person = store.person(key.person.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        person.grants(|_| false)[0].class,
+        cogitator_core::keys::Class::Low
+    );
 }

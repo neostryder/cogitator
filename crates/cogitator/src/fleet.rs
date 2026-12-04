@@ -18,6 +18,7 @@ use tokio::sync::watch;
 /// Set on a request one Cogitator forwards to another. The receiver serves it from its own models only, so two
 /// machines whose chains name each other can never pass a request back and forth.
 pub const VIA_HEADER: &str = "x-cogitator-via";
+pub(crate) const PRIVATE_HEADER: &str = "x-cogitator-share-private";
 
 /// The peer honors interactive work only when its configured key already permits that class; any key may lower its class.
 pub const CLASS_HEADER: &str = "x-cogitator-class";
@@ -73,6 +74,27 @@ impl Peer {
 
     pub fn is_up(&self) -> bool {
         !self.state.lock().unwrap().down
+    }
+
+    pub(crate) fn share_availability(&self, id: &str) -> crate::manager::ShareAvailability {
+        use crate::manager::ShareAvailability::*;
+        let state = self.state.lock().unwrap();
+        if state.down {
+            return Unavailable;
+        }
+        let Some(model) = state.models.iter().find(|model| model["id"] == id) else {
+            return Unavailable;
+        };
+        let ledger_model = state.ledger.as_ref().and_then(|ledger| ledger["models"].as_array())
+            .and_then(|models| models.iter().find(|model| model["id"] == id));
+        if ledger_model.is_some_and(|model| model["draining"] == true || model["yielded"].is_array()) {
+            return Busy;
+        }
+        match model["state"].as_str() {
+            Some("busy") => Working,
+            Some("loading") => Loading,
+            _ => Ready,
+        }
     }
 
     pub(crate) fn capabilities(&self) -> Option<Value> {
@@ -333,7 +355,7 @@ impl Fleet {
             let mut req = self.http.request(method.clone(), format!("{}{path}", peer.urls[i])).body(body.clone());
             if path.starts_with("/v1/cogitator/app/") {
                 let mut forwarded = app_headers(headers);
-                for name in [VIA_HEADER, CLASS_HEADER, "x-cogitator-job-parent", "content-type"] {
+                for name in [VIA_HEADER, CLASS_HEADER, PRIVATE_HEADER, "x-cogitator-job-parent", "content-type"] {
                     forwarded.remove(name);
                 }
                 for (_, name) in &crate::jobs::STAMP_HEADERS {
@@ -342,12 +364,17 @@ impl Fleet {
                 req = req.headers(forwarded);
             }
             req = req.header(VIA_HEADER, &self.name);
-            if let Some(parent) = crate::jobs::current().parent_id {
+            let context = crate::jobs::current();
+            if let Some(parent) = context.parent_id {
                 req = req.header("x-cogitator-job-parent", parent);
             }
-            for (_, name) in &crate::jobs::STAMP_HEADERS {
-                if let Some(value) = headers.get(*name) {
-                    req = req.header(*name, value);
+            if context.suppress_summary {
+                req = req.header(PRIVATE_HEADER, "1");
+            } else {
+                for (_, name) in &crate::jobs::STAMP_HEADERS {
+                    if let Some(value) = headers.get(*name) {
+                        req = req.header(*name, value);
+                    }
                 }
             }
             req = req.header(CLASS_HEADER, match class { Class::Low => "low", Class::Normal => "normal", Class::Interactive => "interactive" });

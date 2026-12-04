@@ -718,11 +718,31 @@ async fn main() -> Result<()> {
             let doc = cogitator::discovery::build(&manager, &cfg.listen);
             cogitator::discovery::write(&cfg.data_dir, &doc).context("writing the discovery file")?;
             let listener = tokio::net::TcpListener::bind(&cfg.listen).await.with_context(|| format!("binding {}", cfg.listen))?;
+            if cfg.sharing.trust_cloudflare_connecting_ip
+                && !listener.local_addr()?.ip().to_canonical().is_loopback()
+            {
+                tracing::warn!(listen = %cfg.listen, "trust_cloudflare_connecting_ip is enabled on a non-loopback listener. Only loopback proxies can supply the client IP.");
+            }
+            let usage_state = state.clone();
+            let usage_flusher = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                loop {
+                    interval.tick().await;
+                    usage_state.flush_share_usage(false);
+                }
+            });
             tracing::info!(listen = %cfg.listen, "cogitator is up");
-            axum::serve(listener, gateway::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>())
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
+            let result = axum::serve(
+                listener,
+                gateway::router(state.clone())
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown_signal())
+            .await;
             manager.shutdown().await;
+            usage_flusher.abort();
+            state.flush_share_usage(true);
+            result?;
         }
     }
     Ok(())

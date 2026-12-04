@@ -89,6 +89,12 @@ impl AppState {
         self.sharing = Arc::new(share_api::Settings::new(config, tokens));
         self
     }
+
+    pub fn flush_share_usage(&self, force: bool) {
+        if self.keys.lock().unwrap().store.flush_seen(force).is_err() {
+            tracing::warn!("could not flush share usage");
+        }
+    }
 }
 
 struct KeyCache {
@@ -107,10 +113,7 @@ impl KeyCache {
     /// Picks up keys created or revoked by the CLI while the agent runs.
     fn refresh(&mut self) {
         let mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
-        if mtime != self.mtime
-            && let Ok(store) = KeyStore::open(&self.path)
-        {
-            self.store = store;
+        if mtime != self.mtime && self.store.reload().is_ok() {
             self.mtime = mtime;
         }
     }

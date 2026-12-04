@@ -105,6 +105,11 @@ fn share_error(key: KeyError) -> Response {
             "already_granted",
             "that grant is already shared",
         ),
+        KeyError::ExistingPersonGrants => error(
+            StatusCode::BAD_REQUEST,
+            "existing_person_grants",
+            "omit grants when inviting an existing person",
+        ),
         KeyError::AmbiguousShare
         | KeyError::EmptyShare
         | KeyError::InvalidShareInput
@@ -244,31 +249,39 @@ pub(super) async fn redeem(State(state): State<AppState>, req: Request) -> Respo
             })
             .ok_or(KeyError::InvalidInvite)
             .and_then(|body| {
-                let claim = store(&state)?.claim_invite(&body.code)?;
-                Ok((claim, body.device))
+                let mut store = store(&state)?;
+                let claim = store.claim_invite(&body.code)?;
+                Ok((store, claim, body.device))
             });
         if matches!(claim, Err(KeyError::InvalidInvite)) {
             failures.record(ip, now);
         }
         claim
     };
-    let (claim, device) = match claim {
+    let (mut store, claim, device) = match claim {
         Ok(claim) => claim,
         Err(KeyError::InvalidInvite) => return invalid_invite(),
         Err(err) => return share_error(err),
     };
     // Once claimed, finish minting and saving the device even if the HTTP caller disconnects.
     let task = tokio::spawn(async move {
-        let mut store = store(&state).map_err(|_| ())?;
         let tokens = state.sharing.tokens.as_deref();
-        let token = match tokens {
-            Some(client) => {
+        let token = async {
+            if let Some(client) = tokens {
                 let mut nonce = [0; 12];
                 getrandom::fill(&mut nonce).map_err(|_| ())?;
                 let label = format!("Cogitator share {}", hex::encode(nonce));
-                Some(client.create(&label).await.map_err(|_| ())?)
+                return client.create(&label).await.map(Some).map_err(|_| ());
             }
-            None => None,
+            Ok(None)
+        }
+        .await;
+        let token = match token {
+            Ok(token) => token,
+            Err(()) => {
+                restore_invite(&mut store, claim);
+                return Err(());
+            }
         };
         let token_id = token.as_ref().map(|token| token.id.clone());
         let key = match store.add_device(&claim.person_id, &device, token_id) {
@@ -279,6 +292,7 @@ pub(super) async fn redeem(State(state): State<AppState>, req: Request) -> Respo
                 {
                     tracing::warn!("could not clean up an unpaired Cloudflare service token");
                 }
+                restore_invite(&mut store, claim);
                 return Err(());
             }
         };
@@ -296,6 +310,12 @@ pub(super) async fn redeem(State(state): State<AppState>, req: Request) -> Respo
     match task.await {
         Ok(Ok(redeemed)) => no_store(redeemed),
         _ => unavailable(),
+    }
+}
+
+fn restore_invite(store: &mut KeyStore, claim: cogitator_core::keys::ClaimedInvite) {
+    if store.restore_invite(claim).is_err() {
+        tracing::warn!("could not restore a share invite");
     }
 }
 

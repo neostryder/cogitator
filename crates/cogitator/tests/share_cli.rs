@@ -3,18 +3,18 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn run(config: &Path, args: &[&str]) -> Output {
+    command(config, args).output().unwrap()
+}
+
+fn command(config: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cogitator"));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
+    command.arg("--config").arg(config).args(args);
     command
-        .arg("--config")
-        .arg(config)
-        .args(args)
-        .output()
-        .unwrap()
 }
 
 #[test]
@@ -165,6 +165,10 @@ fn share_cli_manages_invites_grants_and_requests() {
             .is_some_and(|line| line.strip_prefix("augur share join ") == Some(code))
     );
     assert!(lines.next().is_none());
+    let rejected = run(&config, &["share", "invite", "guest", "--grants", "chat"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("existing_person_grants"));
+    assert!(run(&config, &["share", "invite", "guest"]).status.success());
     let override_invite = run(
         &config,
         &[
@@ -270,4 +274,49 @@ fn share_cli_manages_invites_grants_and_requests() {
     let store = KeyStore::open(&path).unwrap();
     assert!(store.verify(&secret).is_none());
     assert!(store.person(&claim.person_id).is_some());
+}
+
+#[test]
+fn serve_warns_once_when_trusting_cloudflare_ip_on_a_non_loopback_listener() {
+    use std::time::{Duration, Instant};
+
+    for (listen, trust, expected) in [
+        ("0.0.0.0:0", true, 1),
+        ("127.0.0.1:0", true, 0),
+        ("0.0.0.0:0", false, 0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("cogitator.toml");
+        let data_dir = dir.path().to_string_lossy().replace('\\', "/");
+        let log = dir.path().join("logs/cogitator.log");
+        std::fs::write(
+            &config,
+            format!(
+                "data_dir = {}\nlisten = '{listen}'\ntrust_cloudflare_connecting_ip = {trust}\n",
+                json!(data_dir)
+            ),
+        )
+        .unwrap();
+        let mut child = command(&config, &["serve"]).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let output = loop {
+            let output = std::fs::read_to_string(&log).unwrap_or_default();
+            if output.contains("cogitator is up")
+                || Instant::now() >= deadline
+                || child.try_wait().unwrap().is_some()
+            {
+                break output;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(output.contains("cogitator is up"));
+        assert_eq!(
+            output
+                .matches("trust_cloudflare_connecting_ip is enabled")
+                .count(),
+            expected
+        );
+    }
 }

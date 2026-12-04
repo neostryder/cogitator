@@ -92,6 +92,8 @@ pub enum KeyError {
     InvalidShareInput,
     #[error("invalid or expired invite")]
     InvalidInvite,
+    #[error("existing_person_grants: omit grants when inviting an existing person")]
+    ExistingPersonGrants,
     #[error("five requests are already pending")]
     TooManyRequests,
     #[error("no such pending request")]
@@ -107,6 +109,9 @@ pub enum KeyError {
 pub struct KeyStore {
     path: PathBuf,
     data: share::Data,
+    pending_seen: std::collections::BTreeMap<String, share::PendingSeen>,
+    #[cfg(test)]
+    writes: usize,
 }
 
 fn hash_secret(secret: &str) -> String {
@@ -128,7 +133,18 @@ impl KeyStore {
             Err(e) => return Err(e.into()),
         };
         data.migrate();
-        Ok(Self { path: path.to_path_buf(), data })
+        Ok(Self {
+            path: path.to_path_buf(),
+            data,
+            pending_seen: Default::default(),
+            #[cfg(test)]
+            writes: 0,
+        })
+    }
+
+    pub fn reload(&mut self) -> Result<(), KeyError> {
+        self.data = Self::open(&self.path)?.data;
+        Ok(())
     }
 
     pub fn list(&self) -> &[KeyRecord] {
@@ -179,6 +195,10 @@ impl KeyStore {
         let tmp = self.path.with_extension("tmp");
         std::fs::write(&tmp, serde_json::to_vec(&data)?)?;
         std::fs::rename(&tmp, &self.path)?;
+        #[cfg(test)]
+        {
+            self.writes += 1;
+        }
         self.data = data;
         Ok(result)
     }
@@ -214,7 +234,7 @@ fn new_key(name: &str, scope: Scope, class: Class) -> Result<(String, KeyRecord)
 mod tests {
     use super::*;
 
-    fn temp_store() -> (KeyStore, PathBuf) {
+    pub(super) fn temp_store() -> (KeyStore, PathBuf) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!("cog-keys-{}-{}", std::process::id(), n));

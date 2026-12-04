@@ -57,6 +57,7 @@ async fn main() {
         .route("/v1/chat/completions", post(chat))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/audio/transcriptions", post(transcribe))
+        .route("/v1/images/edits", post(image_edit))
         .route("/whoami", get(whoami))
         .route("/load", get(load))
         .route("/classify", post(classify))
@@ -142,6 +143,15 @@ async fn classify(State(Fake { name, .. }): State<Fake>, axum::extract::RawQuery
 
 async fn transcribe(State(Fake { name, .. }): State<Fake>, body: axum::body::Bytes) -> Json<Value> {
     Json(json!({"served_by": name, "text": "hello from audio", "bytes": body.len()}))
+}
+
+async fn image_edit(mut form: axum::extract::Multipart) -> Json<Value> {
+    let mut fields = serde_json::Map::new();
+    while let Some(field) = form.next_field().await.unwrap() {
+        let name = field.name().unwrap().to_string();
+        fields.insert(name, json!(field.text().await.unwrap()));
+    }
+    Json(Value::Object(fields))
 }
 
 /// The two prefixes EmbeddingGemma 2 is trained with. The stand-in strips them before counting, the way the real model reads them as instructions, and refuses the role when an input arrives without one.

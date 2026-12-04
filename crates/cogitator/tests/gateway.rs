@@ -4343,6 +4343,81 @@ async fn an_exact_share_grant_cannot_enter_a_role_with_the_same_name() {
 }
 
 #[tokio::test]
+async fn a_same_named_model_grant_overrides_the_role_target_and_class() {
+    let h = start_with(
+        "share-exact-preference",
+        vec![
+            engine("chat", 4000, 1, 600),
+            engine("private", 4000, 1, 600),
+        ],
+        vec![role("chat", &["private", "chat"])],
+    )
+    .await;
+    let base = share_listener(&h, None).await;
+    let invite = share_invite(
+        &h,
+        &base,
+        "guest",
+        json!([
+            {"id": "chat", "kind": "role", "class": "low"},
+            {"id": "chat", "kind": "model", "class": "normal"},
+        ]),
+    )
+    .await;
+    let bundle: Value = share_redeem(&h, &base, &invite, "desktop")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(h.chat("private", json!({})).await.status(), 200);
+    let response = h.chat_as(bundle["key"].as_str().unwrap(), "chat").await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-cogitator-model"], "chat");
+    assert!(!h.manager.is_loaded("private"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_share_grant_allows_multipart_image_edits_for_its_model() {
+    let h = start("share-image-edit", vec![engine("editor", 1000, 1, 600)]).await;
+    let guest = KeyStore::open(&h.dir.join("keys.json"))
+        .unwrap()
+        .create_share("guest", vec![shared_model("editor", Class::Low)])
+        .unwrap();
+    let request = |models: &[&str]| {
+        let mut form = reqwest::multipart::Form::new().part(
+            "image",
+            reqwest::multipart::Part::text("fake image").file_name("image.png"),
+        );
+        for model in models {
+            form = form.text("model", model.to_string());
+        }
+        h.client
+            .post(format!("{}/v1/images/edits", h.base))
+            .bearer_auth(&guest)
+            .multipart(form)
+    };
+    for models in [&["private"][..], &["editor", "private"][..]] {
+        assert_error(
+            request(models).send().await.unwrap(),
+            403,
+            "model_not_shared",
+        )
+        .await;
+    }
+    let response = request(&["editor"]).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-cogitator-model"], "editor");
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"model": "editor", "image": "fake image"})
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn share_requests_cap_pending_across_devices_and_keep_decisions_private() {
     let h = start_with("share-requests", vec![engine("local", 1000, 1, 600)], vec![role("chat", &["local"])]).await;
     let base = share_listener(&h, None).await;
@@ -4422,6 +4497,8 @@ async fn share_status_reports_loading_busy_and_backup_without_host_details() {
     let backup = me().await;
     assert_eq!(backup["status"][0], json!({"id": "chat", "kind": "role", "state": "ready", "serving": "backup", "detail": "can serve requests"}));
     assert_eq!(backup["status"][1]["state"], "busy");
+    assert_eq!(backup["status"][1]["detail"], "temporarily busy");
+    assert_error(h.chat_as(&guest, "private-primary").await, 503, "deferred").await;
     assert!(!backup.to_string().contains("private-backup"));
     let response = h.chat_as(&guest, "chat").await;
     assert_eq!(response.status(), 200);

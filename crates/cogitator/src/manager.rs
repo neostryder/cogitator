@@ -944,10 +944,20 @@ impl Manager {
         if let Some(entry) = ledger.entries().iter().find(|entry| entry.id == id) {
             return if entry.draining { Busy } else if entry.in_flight > 0 { Working } else { Ready };
         }
-        let planning_class = if class == Class::Low { Class::Normal } else { class };
-        match ledger.plan_reclaiming(id, cfg.ledger_mb(), cfg.priority, planning_class, self.measured_shortfall(cfg)) {
-            Admission::Fits => Ready,
-            Admission::Evict(_) if class != Class::Low => Ready,
+        let reclaim = self.measured_shortfall(cfg);
+        let plan = ledger.plan_reclaiming(id, cfg.ledger_mb(), cfg.priority, class, reclaim);
+        // Low admission ignores measured shortfall, but load defers if reclaiming it would evict an engine.
+        if class == Class::Low
+            && reclaim > 0
+            && matches!(
+                ledger.plan_reclaiming(id, cfg.ledger_mb(), cfg.priority, Class::Normal, reclaim),
+                Admission::Evict(_)
+            )
+        {
+            return Busy;
+        }
+        match plan {
+            Admission::Fits | Admission::Evict(_) => Ready,
             _ => Busy,
         }
     }

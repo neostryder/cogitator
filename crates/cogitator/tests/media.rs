@@ -448,7 +448,11 @@ async fn media_needs_a_key() {
 
 #[tokio::test]
 async fn finished_jobs_survive_a_restart_and_unfinished_ones_start_over() {
-    let h = start("restart").await;
+    let mut h = start("restart").await;
+    h.infer = KeyStore::open(&h.dir.join("keys.json"))
+        .unwrap()
+        .create("share:0123456789ab", Scope::Infer)
+        .unwrap();
     let id = h.submit(json!({"prompt": "kept", "seed": 9})).await["id"].as_str().unwrap().to_string();
     h.wait_for(&id, &["done"], 30).await;
 

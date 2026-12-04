@@ -596,7 +596,7 @@ impl Inner {
         for entry in entries.flatten() {
             let Ok(text) = std::fs::read(entry.path().join("job.json")) else { continue };
             let Ok(mut job) = serde_json::from_slice::<Job>(&text) else { continue };
-            if job.shared() || job.caller.strip_prefix("share:").is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+            if job.shared() {
                 let _ = std::fs::remove_dir_all(entry.path());
                 continue;
             }

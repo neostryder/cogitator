@@ -117,7 +117,9 @@ impl KeyCache {
 }
 
 pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, cogitator_core::keys::KeyError> {
-    manager.jobs()?.attach(&manager);
+    if let Ok(log) = manager.jobs() {
+        log.attach(&manager);
+    }
     let registrar = manager.clone();
     let budgeter = manager.clone();
     let media = MediaQueue::open(manager.clone());
@@ -913,13 +915,9 @@ async fn job_request(state: &AppState, req: Request, next: Next) -> Response {
     if !inference {
         return next.run(req).await;
     }
-    let job = match state.manager.jobs().and_then(|log| log.begin(crate::jobs::Kind::LlmRequest, Some(path), None, &activity_of(path.trim_start_matches("/v1/")))) {
-        Ok(job) => job,
-        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "job_log_unavailable", "The job log is unavailable."),
+    let Some(job) = state.manager.start_job(crate::jobs::Kind::LlmRequest, Some(path), None, &activity_of(path.trim_start_matches("/v1/"))) else {
+        return next.run(req).await;
     };
-    if job.running().is_err() {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "job_log_unavailable", "The job log is unavailable.");
-    }
     let context = job.context();
     let response = crate::jobs::CONTEXT.scope(context, next.run(req)).await;
     track_job_response(job, response)
@@ -927,13 +925,9 @@ async fn job_request(state: &AppState, req: Request, next: Next) -> Response {
 
 async fn internal_proxy(state: &AppState, class: Class, caller: &str, request: Request, note: &mut Note) -> Response {
     let path = request.uri().path();
-    let job = match state.manager.jobs().and_then(|log| log.begin(crate::jobs::Kind::LlmRequest, Some(path), None, &activity_of(path.trim_start_matches("/v1/")))) {
-        Ok(job) => job,
-        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "job_log_unavailable", "The job log is unavailable."),
+    let Some(job) = state.manager.start_job(crate::jobs::Kind::LlmRequest, Some(path), None, &activity_of(path.trim_start_matches("/v1/"))) else {
+        return proxy_run(state, class, caller, request, note).await;
     };
-    if job.running().is_err() {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "job_log_unavailable", "The job log is unavailable.");
-    }
     let response = crate::jobs::CONTEXT.scope(job.context(), proxy_run(state, class, caller, request, note)).await;
     track_job_response(job, response)
 }
@@ -962,8 +956,8 @@ fn track_job_response(job: crate::jobs::Guard, response: Response) -> Response {
                 if let Some(job) = &mut job {
                     usage.finish(&job.log, &job.local_id);
                     let stream_failed = stream_failure.as_ref().is_some_and(|failure| failure.0.load(std::sync::atomic::Ordering::Relaxed));
-                    if job.finish(if failed || stream_failed { crate::jobs::State::Failed } else { crate::jobs::State::Done }, if stream_failed { "stream_failed" } else if failed { "http_error" } else { "completed" }).is_err() {
-                        tracing::error!("The job log could not record a finished request.");
+                    if let Err(error) = job.finish(if failed || stream_failed { crate::jobs::State::Failed } else { crate::jobs::State::Done }, if stream_failed { "stream_failed" } else if failed { "http_error" } else { "completed" }) {
+                        crate::jobs::warn_unavailable(&error);
                     }
                 }
                 None

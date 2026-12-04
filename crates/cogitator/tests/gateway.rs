@@ -3145,6 +3145,44 @@ async fn job_feed_requires_manage_scope_and_records_direct_calls_without_content
 }
 
 #[tokio::test]
+async fn requests_can_start_a_cold_engine_while_the_job_log_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("jobs")).unwrap();
+    std::fs::write(dir.path().join("jobs/events.jsonl"), b"invalid checkpoint\n").unwrap();
+    let mut cfg: Config = serde_json::from_value(json!({"data_dir": dir.path()})).unwrap();
+    cfg.engines = vec![reader("small", "The cold engine answered.")];
+    cfg.roles = vec![role("read-fast", &["small"])];
+    cfg.validate().unwrap();
+    let keys_path = dir.path().join("keys.json");
+    let mut keys = KeyStore::open(&keys_path).unwrap();
+    let manage = keys.create("test-manage", Scope::Manage).unwrap();
+    let manager = Manager::new(&cfg);
+    let state = gateway::app_state(manager.clone(), keys_path).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });
+    let client = reqwest::Client::new();
+    let feed = client.get(format!("{base}/api/v1/jobs")).bearer_auth(&manage).send().await.unwrap();
+    assert_eq!(feed.status(), 503);
+    assert_eq!(feed.headers()["x-cogitator-error"], "job_log_unavailable");
+    assert!(!manager.is_loaded("small"));
+
+    let response = client.post(format!("{base}/v1/chat/completions")).bearer_auth(&manage)
+        .json(&json!({"model": "small", "messages": []})).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.text().await.unwrap().contains("The cold engine answered."));
+
+    let response = client.post(format!("{base}/v1/cogitator/read")).bearer_auth(&manage)
+        .json(&json!({"effort": "fast", "regions": [{"id": "a", "kind": "text", "image": PIXEL}]}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.text().await.unwrap().contains("The cold engine answered."));
+    manager.shutdown().await;
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn job_feed_tracks_running_streams_and_client_cancellation() {
     let h = start("job-stream", vec![engine("small", 1000, 1, 600)]).await;
     let response = h.client.post(format!("{}/v1/chat/completions", h.base)).bearer_auth(&h.infer)

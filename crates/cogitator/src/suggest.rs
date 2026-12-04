@@ -1,15 +1,17 @@
+use crate::fleet::{Fleet, Peer};
 use anyhow::{Context, Result, bail};
 use cogitator_core::catalog::Catalog;
 use cogitator_core::config::Config;
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Engine {
     pub id: String,
-    pub kind: String,
-    pub memory_mb: u64,
+    pub kind: Option<String>,
+    pub memory_mb: Option<u64>,
     pub uses: Vec<String>,
     #[serde(default)]
     pub backups: Vec<String>,
@@ -32,6 +34,81 @@ pub struct PeerCatalog {
 #[derive(Deserialize)]
 pub struct Budget {
     pub budget_mb: u64,
+}
+
+impl PeerCatalog {
+    fn missing_memory_cost(&self) -> bool {
+        self.engines.iter().any(|e| e.memory_mb.is_none())
+    }
+
+    fn checked_budget(&self) -> Option<u64> {
+        self.ledger.as_ref().filter(|_| !self.missing_memory_cost()).map(|b| b.budget_mb)
+    }
+}
+
+#[derive(Deserialize)]
+struct Capabilities {
+    models: Vec<ReducedModel>,
+}
+
+#[derive(Deserialize)]
+struct ModelList {
+    data: Vec<ReducedModel>,
+}
+
+#[derive(Deserialize)]
+struct ReducedModel {
+    id: String,
+    kind: Option<String>,
+    memory_mb: Option<u64>,
+    #[serde(default)]
+    role: bool,
+}
+
+impl From<Vec<ReducedModel>> for PeerCatalog {
+    fn from(models: Vec<ReducedModel>) -> Self {
+        // A kind alone does not establish that a peer model serves a declared use.
+        let engines = models
+            .into_iter()
+            .filter(|m| !m.role && !m.id.contains('@') && !m.id.trim().is_empty())
+            .map(|m| Engine { id: m.id, kind: m.kind, memory_mb: m.memory_mb, uses: Vec::new(), backups: Vec::new() })
+            .collect();
+        Self { name: String::new(), engines, ledger: None }
+    }
+}
+
+enum Detail {
+    Full,
+    Capabilities,
+    Models,
+}
+
+async fn read_peer(fleet: &Fleet, peer: &Peer) -> Result<(PeerCatalog, Detail), String> {
+    match fleet.read_preferred::<Value>(peer, "/api/v1/catalog").await {
+        Ok((_, mut doc)) => {
+            if doc.is_object() && doc["ledger"]["budget_mb"].as_u64().is_none() {
+                doc["ledger"] = fleet
+                    .read_preferred::<Value>(peer, "/api/v1/ledger")
+                    .await
+                    .ok()
+                    .and_then(|(_, ledger)| ledger["budget_mb"].as_u64())
+                    .map(|budget_mb| serde_json::json!({"budget_mb": budget_mb}))
+                    .unwrap_or(Value::Null);
+            }
+            serde_json::from_value(doc).map(|catalog| (catalog, Detail::Full)).map_err(|_| "unreadable catalog fields".to_string())
+        }
+        Err(failure) if failure.denied => {
+            if let Ok((_, doc)) = fleet.read_preferred::<Capabilities>(peer, "/v1/cogitator/capabilities").await {
+                return Ok((doc.models.into(), Detail::Capabilities));
+            }
+            fleet
+                .read_preferred::<ModelList>(peer, "/v1/models")
+                .await
+                .map(|(_, doc)| (doc.data.into(), Detail::Models))
+                .map_err(|_| "catalog access denied, no readable capabilities or model list".to_string())
+        }
+        Err(failure) => Err(failure.reason),
+    }
 }
 
 #[derive(Debug)]
@@ -64,28 +141,29 @@ pub fn rank(local: &[LocalEngine], peers: &[PeerCatalog], max: usize) -> Vec<Sug
         }
         let mut candidates = Vec::new();
         for peer in peers {
+            let budget = peer.checked_budget();
             for candidate in &peer.engines {
                 if candidate.id.trim().is_empty() || candidate.id.contains('@') {
                     continue;
                 }
-                if peer.ledger.as_ref().is_some_and(|b| candidate.memory_mb > b.budget_mb) {
+                if candidate.memory_mb.zip(budget).is_some_and(|(cost, budget)| cost > budget) {
                     continue;
                 }
                 let same = candidate.id == e.id;
                 let shared = candidate.uses.iter().find(|u| e.uses.contains(u));
-                if same || (candidate.kind == e.kind && shared.is_some()) {
-                    candidates.push((peer, candidate, same, shared));
+                if same || (candidate.kind.is_some() && candidate.kind == e.kind && shared.is_some()) {
+                    candidates.push((peer, candidate, same, shared, budget.is_some()));
                 }
             }
         }
         // Zero-memory CPU-only embedders need a usable same-id twin before any backup is proposed.
-        let cpu_embed = e.memory_mb == 0 && local.cpu_only && e.kind == "embedding";
+        let cpu_embed = e.memory_mb == Some(0) && local.cpu_only && e.kind.as_deref() == Some("embedding");
         let none = if max == 0 {
             Some("maximum is 0".to_string())
         } else if cpu_embed && !candidates.iter().any(|c| c.2) {
             Some("zero-memory CPU-only embedder has no usable same-id twin".to_string())
         } else if peers.is_empty() {
-            Some("no readable peer catalogs".to_string())
+            Some("no readable peers".to_string())
         } else if candidates.is_empty() {
             Some("no same-id or same-kind model with a shared use fits the reported budgets".to_string())
         } else {
@@ -93,20 +171,29 @@ pub fn rank(local: &[LocalEngine], peers: &[PeerCatalog], max: usize) -> Vec<Sug
         };
         let mut entries = Vec::new();
         if none.is_none() {
-            candidates.sort_by_key(|(peer, c, same, _)| {
-                (!same, if *same { 0 } else { c.memory_mb.abs_diff(e.memory_mb) }, !same && c.memory_mb > e.memory_mb, &peer.name, &c.id)
+            candidates.sort_by_key(|(peer, c, same, _, _)| {
+                let memory = c.memory_mb.zip(e.memory_mb).filter(|_| !same).map(|(cost, local)| (cost.abs_diff(local), cost > local));
+                (!same, memory.is_none(), memory, &peer.name, &c.id)
             });
             let mut selected = HashSet::new();
-            for (peer, c, same, shared) in candidates {
+            for (peer, c, same, shared, capacity_checked) in candidates {
                 if !selected.insert(&peer.name) {
                     continue;
                 }
                 let mut reason = if same {
                     "same model".to_string()
                 } else {
-                    format!("different model, same kind {}, shared use {}, memory {} MB versus {} MB (distance {} MB)", c.kind, shared.unwrap(), c.memory_mb, e.memory_mb, c.memory_mb.abs_diff(e.memory_mb))
+                    let kind = c.kind.as_deref().unwrap();
+                    let shared = shared.unwrap();
+                    let mut reason = format!("different model, same kind {kind}, shared use {shared}");
+                    if let Some((cost, local)) = c.memory_mb.zip(e.memory_mb) {
+                        reason.push_str(&format!(", memory {cost} MB versus {local} MB (distance {} MB)", cost.abs_diff(local)));
+                    } else {
+                        reason.push_str(", memory cost unavailable");
+                    }
+                    reason
                 };
-                if peer.ledger.is_none() {
+                if !capacity_checked {
                     reason.push_str("; capacity unchecked");
                 }
                 entries.push(Entry { model: c.id.clone(), peer: peer.name.clone(), reason });
@@ -213,17 +300,35 @@ pub async fn run(path: &Path, cfg: &Config, write: bool, max: usize) -> Result<(
     let local: PeerCatalog = serde_json::from_value(doc)?;
     let local: Vec<_> = local.engines.into_iter().zip(&declared.engines).map(|(engine, e)| LocalEngine { engine, cpu_only: e.cpu_only() }).collect();
     let mut peers = Vec::new();
-    for (name, result) in crate::fleet::Fleet::catalogs(cfg).await {
-        let result = result.and_then(|v| serde_json::from_value::<PeerCatalog>(v).map_err(|_| "unreadable catalog fields".to_string()));
+    let fleet = Fleet::solo(cfg.name.as_deref().unwrap_or("cogitator"));
+    for p in &cfg.peers {
+        let name = &p.name;
+        let result = match Fleet::configured_peer(p) {
+            Ok(peer) => read_peer(&fleet, &peer).await,
+            Err(why) => Err(why),
+        };
         match result {
-            Ok(mut catalog) => {
-                if catalog.ledger.is_none() {
-                    println!("peer {name:?}: memory budget unavailable; suggestions are capacity unchecked");
+            Ok((mut catalog, detail)) => {
+                let mut note = match detail {
+                    Detail::Full => "full detail (catalog)",
+                    Detail::Capabilities => "reduced detail (catalog access denied, using capabilities). Declared uses unavailable. Same model only",
+                    Detail::Models => "reduced detail (catalog access denied, using model list). Kinds and uses unavailable. Same model only",
                 }
-                catalog.name = name;
+                .to_string();
+                if catalog.missing_memory_cost() {
+                    note.push_str(". Memory cost unavailable");
+                }
+                if catalog.ledger.is_none() {
+                    note.push_str(". Memory budget unavailable");
+                }
+                if catalog.checked_budget().is_none() {
+                    note.push_str(". Capacity unchecked");
+                }
+                println!("peer {name:?}: {note}");
+                catalog.name = name.clone();
                 peers.push(catalog);
             }
-            Err(why) => eprintln!("warning: peer {name:?}: {why}"),
+            Err(why) => println!("peer {name:?}: unavailable ({why})"),
         }
     }
     let suggestions = rank(&local, &peers, max);
@@ -253,7 +358,7 @@ mod tests {
     use serde_json::json;
 
     fn engine(id: &str, kind: &str, memory_mb: u64, uses: &[&str]) -> Engine {
-        Engine { id: id.into(), kind: kind.into(), memory_mb, uses: uses.iter().map(|u| u.to_string()).collect(), backups: Vec::new() }
+        Engine { id: id.into(), kind: Some(kind.into()), memory_mb: Some(memory_mb), uses: uses.iter().map(|u| u.to_string()).collect(), backups: Vec::new() }
     }
 
     fn local(id: &str, memory_mb: u64) -> LocalEngine {
@@ -316,7 +421,7 @@ mod tests {
         assert!(rank(&[configured], &[peer("online", vec![chat("model", 100)])], 2).is_empty());
         let result = rank(&[local("model", 100)], &[], 2);
         assert!(result[0].entries.is_empty());
-        assert_eq!(result[0].none.as_deref(), Some("no readable peer catalogs"));
+        assert_eq!(result[0].none.as_deref(), Some("no readable peers"));
     }
 
     #[test]

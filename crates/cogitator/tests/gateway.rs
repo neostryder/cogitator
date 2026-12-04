@@ -3223,7 +3223,7 @@ async fn forwarded_jobs_keep_encoded_stamps_and_link_the_originating_request() {
 }
 
 #[tokio::test]
-async fn backups_suggest_reads_peer_catalogs_skips_failed_peers_and_writes_valid_config() {
+async fn backups_suggest_reads_full_and_reduced_peers_and_writes_valid_config() {
     use cogitator_core::config::PeerConfig;
 
     let remote = start_node("suggest-remote", "remote", vec![engine("model", 100, 1, 600)], Vec::new(), Default::default(), Vec::new()).await;
@@ -3233,9 +3233,17 @@ async fn backups_suggest_reads_peer_catalogs_skips_failed_peers_and_writes_valid
     std::fs::write(&key_file, &remote.manage).unwrap();
     let infer_file = dir.path().join("infer.key");
     std::fs::write(&infer_file, &remote.infer).unwrap();
+    let rejected_key = format!("{}-rejected", remote.infer);
+    let rejected_file = dir.path().join("rejected.key");
+    std::fs::write(&rejected_file, &rejected_key).unwrap();
+    for (endpoint, status) in [("/api/v1/catalog", 403), ("/v1/cogitator/capabilities", 200)] {
+        let response = remote.client.get(format!("{}{endpoint}", remote.base)).bearer_auth(&remote.infer).send().await.unwrap();
+        assert_eq!(response.status(), status);
+    }
     let peers = vec![
         PeerConfig { name: "remote".into(), url: "http://127.0.0.1:9".into(), urls: vec![remote.base.clone()], key: None, key_file: Some(key_file) },
-        PeerConfig { name: "infer-only".into(), url: remote.base.clone(), urls: Vec::new(), key: None, key_file: Some(infer_file) },
+        PeerConfig { name: "infer-only".into(), url: "http://127.0.0.1:9".into(), urls: vec![remote.base.clone()], key: None, key_file: Some(infer_file) },
+        PeerConfig { name: "rejected".into(), url: remote.base.clone(), urls: Vec::new(), key: None, key_file: Some(rejected_file) },
         PeerConfig { name: "offline".into(), url: "http://127.0.0.1:9".into(), urls: Vec::new(), key: None, key_file: None },
         PeerConfig { name: "missing-key".into(), url: remote.base.clone(), urls: Vec::new(), key: None, key_file: Some(dir.path().join("missing.key")) },
     ];
@@ -3250,37 +3258,55 @@ async fn backups_suggest_reads_peer_catalogs_skips_failed_peers_and_writes_valid
     std::fs::write(&path, &original).unwrap();
     let command = || {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cogitator"));
-        command.arg("--config").arg(&path).args(["backups", "suggest"]);
+        command.arg("--config").arg(&path).args(["backups", "suggest"]).env_remove("RUST_LOG");
         #[cfg(windows)]
         command.creation_flags(0x08000000);
         command
     };
+    let check_keys = |output: &std::process::Output| {
+        for secret in [&remote.manage, &remote.infer, &rejected_key] {
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+        }
+    };
     let output = command().output().await.unwrap();
+    check_keys(&output);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stdout.contains("backups = [\"model@remote\"]"), "{stdout}");
-    assert!(stdout.contains("same model"));
+    assert!(output.stderr.is_empty());
+    for (name, note) in [
+        ("remote", "full detail (catalog)"),
+        (
+            "infer-only",
+            "reduced detail (catalog access denied, using capabilities). Declared uses unavailable. Same model only. Memory budget unavailable. Capacity unchecked",
+        ),
+        ("rejected", "unavailable (catalog access denied, no readable capabilities or model list)"),
+        ("missing-key", "unavailable (cannot read key_file)"),
+    ] {
+        let prefix = format!("peer {name:?}:");
+        assert_eq!(stdout.lines().filter(|line| line.starts_with(&prefix)).collect::<Vec<_>>(), [format!("{prefix} {note}")]);
+    }
+    let offline: Vec<_> = stdout.lines().filter(|line| line.starts_with("peer \"offline\":")).collect();
+    assert!(matches!(offline.as_slice(), ["peer \"offline\": unavailable (cannot connect)" | "peer \"offline\": unavailable (no answer)"]));
+    let backup_lines: Vec<_> = stdout.lines().filter(|line| line.starts_with("backups = ")).collect();
+    assert_eq!(backup_lines, ["backups = [\"model@infer-only\", \"model@remote\"]", "backups = [\"model@remote\"]"]);
+    assert!(stdout.contains("\"model@infer-only\": same model; capacity unchecked"));
+    assert!(stdout.lines().any(|line| line == "  \"model@remote\": same model"));
     assert!(stdout.contains("different model, same kind text, shared use chat"));
-    assert!(!stdout.contains("capacity unchecked"));
     assert!(stdout.contains("summary: 2 engine(s) with suggestions"));
-    for name in ["infer-only", "offline", "missing-key"] {
-        assert_eq!(stderr.lines().filter(|line| line.contains(&format!("peer {name:?}:"))).count(), 1);
-    }
-    assert_eq!(stderr.lines().filter(|line| line.starts_with("warning:")).count(), 3);
-    for secret in [&remote.manage, &remote.infer] {
-        assert!(!stdout.contains(secret));
-        assert!(!stderr.contains(secret));
-    }
     assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
     assert!(!dir.path().join("config.toml.pre-suggest").exists());
-    let output = command().arg("--write").output().await.unwrap();
+    let output = command().arg("--write").env("RUST_LOG", "trace").output().await.unwrap();
+    check_keys(&output);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("TRACE"));
     let loaded = Config::load(&path).unwrap();
-    assert!(loaded.engines.iter().all(|e| e.backups == ["model@remote"]));
+    assert_eq!(loaded.engines[0].backups, ["model@infer-only", "model@remote"]);
+    assert_eq!(loaded.engines[1].backups, ["model@remote"]);
     assert_eq!(std::fs::read(dir.path().join("config.toml.pre-suggest")).unwrap(), original.as_bytes());
     let next = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(next.replace("backups = [\"model@remote\"]\r\n", ""), original.replace("backups = []", ""));
+    let next = backup_lines.iter().fold(next, |text, line| text.replace(&format!("{line}\r\n"), ""));
+    assert_eq!(next, original.replace("backups = []", ""));
     let output = command().args(["--max", "3"]).output().await.unwrap();
     assert!(!output.status.success());
     remote.finish().await;
@@ -3323,19 +3349,50 @@ async fn backups_suggest_checks_peer_ledger_budgets_and_labels_unknown_capacity(
         cfg.validate().unwrap();
         std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cogitator"));
-        command.arg("--config").arg(&path).args(["backups", "suggest"]);
+        command.arg("--config").arg(&path).args(["backups", "suggest"]).env_remove("RUST_LOG");
         #[cfg(windows)]
         command.creation_flags(0x08000000);
         let output = command.output().await.unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(stdout.contains(&format!("backups = [\"{expected}@remote\"]")), "{stdout}");
-        assert_eq!(stdout.contains("memory budget unavailable"), unchecked, "{stdout}");
+        assert_eq!(stdout.contains("Memory budget unavailable"), unchecked, "{stdout}");
         let reason = stdout.lines().find(|line| line.starts_with("  \"")).unwrap();
         assert_eq!(reason.contains("capacity unchecked"), unchecked, "{stdout}");
         assert!(output.stderr.is_empty());
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn backups_suggest_uses_the_model_list_when_capabilities_are_unreadable() {
+    use axum::{Json, Router, http::StatusCode, routing::get};
+
+    let app = Router::new()
+        .route("/api/v1/catalog", get(|| async { StatusCode::UNAUTHORIZED }))
+        .route("/v1/cogitator/capabilities", get(|| async { Json(json!({})) }))
+        .route("/v1/models", get(|| async { Json(json!({"data": [{"id": "model"}, {"id": "role-only", "role": true}, {"id": "forwarded@other"}]})) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut cfg: Config = toml::from_str(&format!("data_dir = '.'\n[[peers]]\nname = 'old'\nurl = '{url}'\n")).unwrap();
+    cfg.data_dir = dir.path().to_path_buf();
+    cfg.engines = vec![engine("model", 100, 1, 600), engine("role-only", 100, 1, 600)];
+    std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cogitator"));
+    command.arg("--config").arg(&path).args(["backups", "suggest"]).env_remove("RUST_LOG");
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    let output = command.output().await.unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("peer \"old\": reduced detail (catalog access denied, using model list). Kinds and uses unavailable. Same model only. Memory cost unavailable. Memory budget unavailable. Capacity unchecked"));
+    assert_eq!(stdout.lines().filter(|line| line.starts_with("backups = ")).collect::<Vec<_>>(), ["backups = [\"model@old\"]"]);
+    assert!(stdout.contains("\"model@old\": same model; capacity unchecked"));
+    server.abort();
 }
 
 struct AppPeer {

@@ -7,6 +7,7 @@ use axum::body::Bytes;
 use axum::http::{HeaderValue, Method, header};
 use cogitator_core::config::{Config, Degrade, PeerConfig};
 use cogitator_core::keys::Class;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -119,6 +120,11 @@ pub struct Fleet {
     refuse: HashSet<String>,
 }
 
+pub(crate) struct PeerReadFailure {
+    pub reason: String,
+    pub denied: bool,
+}
+
 impl Fleet {
     /// A machine with no peers.
     pub fn solo(name: &str) -> Self {
@@ -140,7 +146,7 @@ impl Fleet {
         Ok(Self { name, http: client(), peers, refuse })
     }
 
-    fn configured_peer(p: &PeerConfig) -> Result<Arc<Peer>, String> {
+    pub(crate) fn configured_peer(p: &PeerConfig) -> Result<Arc<Peer>, String> {
         let key = match (&p.key, &p.key_file) {
             (Some(k), _) => Some(k.trim().to_string()),
             (None, Some(f)) => Some(std::fs::read_to_string(f).map_err(|_| "cannot read key_file".to_string())?.trim().to_string()),
@@ -154,29 +160,6 @@ impl Fleet {
             state: Mutex::new(PeerState::default()),
             down_epoch: watch::channel(0).0,
         }))
-    }
-
-    pub async fn catalogs(cfg: &Config) -> Vec<(String, Result<Value, String>)> {
-        let fleet = Self::solo(cfg.name.as_deref().unwrap_or("cogitator"));
-        let mut out = Vec::new();
-        for p in &cfg.peers {
-            let result = match Self::configured_peer(p) {
-                Ok(peer) => match fleet.read_preferred(&peer, "/api/v1/catalog").await {
-                    Ok((_, mut doc)) => {
-                        if doc.is_object() && doc["ledger"]["budget_mb"].as_u64().is_none() {
-                            let budget = fleet.read_preferred(&peer, "/api/v1/ledger").await.ok()
-                                .and_then(|(_, ledger)| ledger["budget_mb"].as_u64());
-                            doc["ledger"] = budget.map(|budget_mb| json!({"budget_mb": budget_mb})).unwrap_or(Value::Null);
-                        }
-                        Ok(doc)
-                    }
-                    Err(why) => Err(why),
-                },
-                Err(why) => Err(why),
-            };
-            out.push((p.name.clone(), result));
-        }
-        out
     }
 
     pub fn name(&self) -> &str {
@@ -222,31 +205,36 @@ impl Fleet {
         req
     }
 
-    async fn read_json(&self, peer: &Peer, base: &str, path: &str) -> Result<Value, String> {
-        match self.get(peer, base, path).send().await {
-            Ok(r) if r.status().is_success() => r.json::<Value>().await.map_err(|_| "unreadable JSON answer".to_string()),
-            Ok(r) if r.status() == 401 || r.status() == 403 => Err("the peer rejected this host's key or its scope".to_string()),
-            Ok(r) => Err(format!("the peer answered {}", r.status().as_u16())),
-            Err(e) => Err(if e.is_timeout() { "no answer".to_string() } else { "cannot connect".to_string() }),
-        }
-    }
-
-    async fn read_preferred(&self, peer: &Peer, path: &str) -> Result<(usize, Value), String> {
+    pub(crate) async fn read_preferred<T: DeserializeOwned>(&self, peer: &Peer, path: &str) -> Result<(usize, T), PeerReadFailure> {
         // Preferred addresses are retried first, and failures report the first address's reason.
         let mut first_failure = None;
+        let mut denied = false;
         for (i, base) in peer.urls.iter().enumerate() {
-            match self.read_json(peer, base, path).await {
-                Ok(doc) => return Ok((i, doc)),
-                Err(why) => {
-                    first_failure.get_or_insert(why);
+            let why = match self.get(peer, base, path).send().await {
+                Ok(r) if r.status().is_success() => match r.json::<T>().await {
+                    Ok(doc) => return Ok((i, doc)),
+                    Err(_) => "unreadable JSON answer".to_string(),
+                },
+                Ok(r) if r.status() == 401 || r.status() == 403 => {
+                    denied = true;
+                    "the peer rejected this host's key or its scope".to_string()
                 }
-            }
+                Ok(r) => format!("the peer answered {}", r.status().as_u16()),
+                Err(e) => {
+                    if e.is_timeout() {
+                        "no answer".to_string()
+                    } else {
+                        "cannot connect".to_string()
+                    }
+                }
+            };
+            first_failure.get_or_insert(why);
         }
-        Err(first_failure.unwrap_or_else(|| "cannot connect".to_string()))
+        Err(PeerReadFailure { reason: first_failure.unwrap_or_else(|| "cannot connect".to_string()), denied })
     }
 
     pub async fn poll(&self, peer: &Peer) {
-        let found = self.read_preferred(peer, "/v1/models").await;
+        let found = self.read_preferred::<Value>(peer, "/v1/models").await;
         let mut base = peer.url().to_string();
         let result = match found {
             Ok((i, doc)) => {
@@ -257,7 +245,7 @@ impl Fleet {
                 // Older peers include forwarded models, whose names cannot be nested in another peer reference.
                 Ok(doc["data"].as_array().cloned().unwrap_or_default().into_iter().filter(|m| !m["id"].as_str().is_some_and(|id| id.contains('@'))).collect())
             }
-            Err(why) => Err(why),
+            Err(failure) => Err(failure.reason),
         };
         // The ledger needs a manage key; without one the peer is still usable, only its memory is not shown.
         let ledger = match &result {

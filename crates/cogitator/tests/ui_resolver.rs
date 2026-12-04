@@ -78,6 +78,7 @@ async fn start(tag: &str) -> Harness {
         media: None,
         sd: None,
         access: None,
+        sharing: Default::default(),
     };
     cfg.validate().unwrap();
     let keys_path = dir.join("keys.json");

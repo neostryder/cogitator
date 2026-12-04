@@ -13,10 +13,10 @@ use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post, put};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use cogitator_core::config::{MEDIA_ENGINE_ID, split_member};
-use cogitator_core::keys::{Class, KeyError, KeyStore, Scope, ShareModel};
+use cogitator_core::keys::{Class, GrantKind, KeyStore, Scope};
 use futures_util::StreamExt;
 use serde_json::json;
 use sha2::Digest;
@@ -33,6 +33,7 @@ const MAX_MEDIA_BODY: usize = 65 * 1024 * 1024;
 #[path = "embedding_spread.rs"]
 mod embedding_spread;
 mod share;
+mod share_api;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -50,6 +51,7 @@ pub struct AppState {
     samples: crate::samples::SampleService,
     access: Option<Arc<crate::access::Access>>,
     embeddings: Arc<embedding_spread::Spread>,
+    sharing: Arc<share_api::Settings>,
 }
 
 impl AppState {
@@ -82,6 +84,11 @@ impl AppState {
         self.access = Some(access);
         self
     }
+
+    pub fn with_sharing(mut self, config: cogitator_core::config::ShareConfig, tokens: Option<Arc<dyn crate::cloudflare::ServiceTokens>>) -> Self {
+        self.sharing = Arc::new(share_api::Settings::new(config, tokens));
+        self
+    }
 }
 
 struct KeyCache {
@@ -108,17 +115,28 @@ impl KeyCache {
         }
     }
 
-    fn identity(&mut self, secret: &str) -> Option<BearerKey> {
+    fn identity(&mut self, secret: &str, manager: &Manager) -> Option<BearerKey> {
         self.refresh();
         let rec = self.store.verify(secret)?;
+        let share = if rec.scope == Scope::Share {
+            let person_id = rec.person.as_ref()?;
+            let person = self.store.person(person_id)?;
+            Some(share::Grant {
+                owner: format!("share:{}", rec.id),
+                person_id: person_id.clone(),
+                person: person.name.clone(),
+                device_id: rec.id.clone(),
+                device: rec.name.clone(),
+                grants: person.grants(|id| manager.is_role(id)),
+            })
+        } else {
+            None
+        };
         Some(BearerKey {
             scope: rec.scope,
             class: rec.class,
-            name: rec.name.clone(),
-            share: (rec.scope == Scope::Share).then(|| share::Grant {
-                owner: format!("share:{}", rec.id),
-                models: rec.models.clone(),
-            }),
+            name: share.as_ref().map_or_else(|| rec.name.clone(), |share| share.owner.clone()),
+            share,
         })
     }
 }
@@ -144,11 +162,12 @@ pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, 
     let installs = InstallQueue::open(manager.data_dir().to_path_buf(), installer::hf_endpoint())
         .with_registrar(Arc::new(move || registrar.register_installed()))
         .with_budget(Arc::new(move || budgeter.view().budget_mb));
-    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default(), media, sources, profiles, samples, access: None, embeddings: Arc::default() })
+    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default(), media, sources, profiles, samples, access: None, embeddings: Arc::default(), sharing: Arc::default() })
 }
 
 pub fn router(state: AppState) -> Router {
     let infer = Router::new()
+        .merge(share_api::routes())
         .merge(crate::samples::infer_routes(state.samples.clone()))
         .route("/v1/models", get(list_models))
         .route("/v1/cogitator/load", get(load_probe))
@@ -180,10 +199,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/{*rest}", any(proxy))
         .route_layer(middleware::from_fn_with_state(state.clone(), |s, r, n| auth(s, r, n, Scope::Infer)));
     let manage = Router::new()
+        .merge(share_api::manage_routes())
         .merge(crate::samples::manage_routes(state.samples.clone()))
         .route("/api/v1/ledger", get(ledger))
-        .route("/api/v1/shares", get(list_shares))
-        .route("/api/v1/shares/{id}/models", put(set_share_models))
         .route("/api/v1/jobs", get(job_events))
         .route("/api/v1/jobs/{id}", get(job_snapshot))
         .route("/api/v1/hosts", get(hosts))
@@ -212,7 +230,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui/{*path}", get(crate::ui::asset))
         .route("/favicon.ico", get(|h| crate::ui::asset(Some(axum::extract::Path("favicon.ico".into())), axum::extract::Query(Default::default()), h)))
         .layer(tower_http::compression::CompressionLayer::new());
-    Router::new().route("/health", get(health)).route("/api/v1/whoami", get(whoami)).merge(ui).merge(infer).merge(manage)
+    Router::new().route("/health", get(health)).route("/api/v1/whoami", get(whoami)).route(share::REDEEM, post(share_api::redeem)).merge(ui).merge(infer).merge(manage)
         .layer(middleware::from_fn_with_state(state.clone(), bearer_scope))
         .with_state(state)
 }
@@ -445,7 +463,7 @@ fn insufficient_scope() -> Response {
 
 // Share scope also covers public assets and paths that match no handler.
 async fn bearer_scope(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
-    let identity = bearer(req.headers()).and_then(|secret| state.keys.lock().unwrap().identity(secret));
+    let identity = bearer(req.headers()).and_then(|secret| state.keys.lock().unwrap().identity(secret, &state.manager));
     if let Some(key) = identity {
         if key.share.is_some() {
             let Some(route) = share::Route::of(&req) else { return insufficient_scope() };
@@ -462,7 +480,8 @@ async fn auth(State(state): State<AppState>, mut req: Request, next: Next, neede
     let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|p| p.0);
     let metadata = crate::jobs::Metadata::from_headers(req.headers(), peer);
     let parent_id = req.headers().get("x-cogitator-job-parent").and_then(|v| v.to_str().ok()).filter(|id| id.split_once(':').is_some_and(|(node, local)| crate::jobs::valid_id(node) && crate::jobs::valid_id(local))).map(String::from);
-    let context = crate::jobs::Context { metadata, parent_id, suppress_summary: false };
+    let private = req.headers().contains_key(fleet::VIA_HEADER) && req.headers().get(fleet::PRIVATE_HEADER).is_some_and(|value| value == "1");
+    let mut context = crate::jobs::Context { metadata: if private { Default::default() } else { metadata }, parent_id, suppress_summary: private };
     if bearer(req.headers()).is_none() {
         return match access_identity(&state, req.headers()).await {
             Some(Ok(email)) => {
@@ -477,12 +496,13 @@ async fn auth(State(state): State<AppState>, mut req: Request, next: Next, neede
     let Some(key) = req.extensions_mut().remove::<BearerKey>() else {
         return error(StatusCode::UNAUTHORIZED, "invalid_key", "invalid key");
     };
+    let share_device = key.share.as_ref().map(|grant| grant.device_id.clone());
     let class = if let Some(grant) = key.share {
         let Some(route) = req.extensions_mut().remove::<share::Route>().filter(|_| needed == Scope::Infer) else {
             return insufficient_scope();
         };
-        let class = if !matches!(route, share::Route::Read) {
-            match share::prepare_proxy(req, &grant, route).await {
+        let class = if !matches!(route, share::Route::Read | share::Route::Control) {
+            match share::prepare_proxy(&state, req, &grant, route).await {
                 Ok((prepared, class)) => {
                     req = prepared;
                     class
@@ -492,6 +512,8 @@ async fn auth(State(state): State<AppState>, mut req: Request, next: Next, neede
         } else {
             Class::Low
         };
+        context.metadata = Default::default();
+        context.suppress_summary = true;
         req.extensions_mut().insert(grant);
         class
     } else {
@@ -506,7 +528,21 @@ async fn auth(State(state): State<AppState>, mut req: Request, next: Next, neede
     };
     req.extensions_mut().insert(class);
     req.extensions_mut().insert(Caller(key.name));
-    crate::jobs::CONTEXT.scope(context, job_request(&state, req, next)).await
+    let used = (req.uri().path() != "/api/v1/media/jobs").then(|| req.extensions().get::<share::ValidatedModel>().cloned()).flatten();
+    let mut response = crate::jobs::CONTEXT.scope(context, job_request(&state, req, next)).await;
+    if let Some(device) = share_device {
+        let served = used.filter(|_| response.status().is_success());
+        record_share_usage(&state.keys, &device, served.as_ref().map(|model| &model.0));
+        if response.status().is_server_error() && !matches!(response.headers().get("x-cogitator-error").and_then(|code| code.to_str().ok()), Some("token_delete_failed" | "share_unavailable")) {
+            let code = response.headers().get("x-cogitator-error").and_then(|code| code.to_str().ok()).unwrap_or("engine_error");
+            let retry = response.headers().get(header::RETRY_AFTER).cloned();
+            response = error(response.status(), code, "the service could not serve the request");
+            if let Some(retry) = retry {
+                response.headers_mut().insert(header::RETRY_AFTER, retry);
+            }
+        }
+    }
+    response
 }
 
 /// The signed-in person, when the Access gate is configured and the request carries its token. `None` means the
@@ -599,21 +635,26 @@ fn no_such_job() -> Response {
     error(StatusCode::NOT_FOUND, "job_not_found", "no such job")
 }
 
-async fn media_submit(State(state): State<AppState>, Extension(class): Extension<Class>, Extension(Caller(caller)): Extension<Caller>, grant: Option<Extension<share::Grant>>, Json(body): Json<serde_json::Value>) -> Response {
+async fn media_submit(State(state): State<AppState>, Extension(class): Extension<Class>, Extension(Caller(caller)): Extension<Caller>, grant: Option<Extension<share::Grant>>, model: Option<Extension<share::ValidatedModel>>, Json(mut body): Json<serde_json::Value>) -> Response {
     let owner = grant.as_ref().map_or(caller.as_str(), |grant| grant.owner.as_str());
-    if grant.is_some()
-        && let Some(id) = body["model"].as_str()
-        && state.media.is_some()
-        && !(id == MEDIA_ENGINE_ID && state.manager.media_config().is_some()
-            || state.manager.sd_config().is_some_and(|sd| sd.model(id).is_some()))
-    {
-        return error(StatusCode::BAD_REQUEST, "invalid_request", "the shared model does not accept media jobs");
+    if let Some(Extension(model)) = &model {
+        let Some(model) = share::media_model(&state, &model.0) else {
+            return error(StatusCode::BAD_REQUEST, "invalid_request", "the shared model does not accept media jobs");
+        };
+        body["model"] = json!(model);
     }
     let began = Instant::now();
     let note = Note { asked: format!("media {}", body["task"].as_str().unwrap_or("create")), ..Note::default() };
     let resp = match state.media.as_ref() {
         None => media_unavailable(),
-        Some(queue) => match queue.submit(owner, class, &body) {
+        Some(queue) => match match (&grant, model) {
+            (Some(Extension(grant)), Some(Extension(model))) => {
+                let keys = state.keys.clone();
+                let device = grant.device_id.clone();
+                queue.submit_shared(owner, class, &body, Arc::new(move || record_share_usage(&keys, &device, Some(&model.0))))
+            }
+            _ => queue.submit(owner, class, &body),
+        } {
             Ok(view) => {
                 let location = format!("/api/v1/media/jobs/{}", view.id);
                 let mut resp = (StatusCode::ACCEPTED, Json(view)).into_response();
@@ -674,7 +715,7 @@ async fn media_models(State(state): State<AppState>, grant: Option<Extension<sha
     let Some(queue) = state.media.as_ref() else { return media_unavailable() };
     let kind = q.get("kind").map(String::as_str);
     let mut models: Vec<_> = if let Some(Extension(grant)) = &grant {
-        if grant.allows(MEDIA_ENGINE_ID) && state.manager.media_config().is_some() && kind.is_none_or(|k| k == "image") {
+        if grant.allows(MEDIA_ENGINE_ID, GrantKind::Model) && state.manager.media_config().is_some() && kind.is_none_or(|k| k == "image") {
             vec![json!({"name": MEDIA_ENGINE_ID, "kind": "image", "engine": "comfyui", "edit": false})]
         } else {
             Vec::new()
@@ -691,8 +732,18 @@ async fn media_models(State(state): State<AppState>, grant: Option<Extension<sha
     if let Some(sd) = state.manager.sd_config() {
         for m in &sd.models {
             let model_kind = match m.kind { cogitator_core::config::SdKind::Image => "image", cogitator_core::config::SdKind::Video => "video" };
-            if kind.is_none_or(|k| model_kind == k) && grant.as_ref().is_none_or(|g| g.allows(&m.name)) {
+            if kind.is_none_or(|k| model_kind == k) && grant.as_ref().is_none_or(|g| g.allows(&m.name, GrantKind::Model)) {
                 models.push(json!({"name": m.name, "kind": model_kind, "engine": "sd", "edit": m.edit}));
+            }
+        }
+    }
+    if let Some(Extension(grant)) = &grant {
+        for role in grant.grants.iter().filter(|grant| grant.kind == GrantKind::Role) {
+            if let Some(backend) = share::media_model(&state, role)
+                && let Some(model) = share::media_description(&state, &backend, &role.id)
+                && kind.is_none_or(|kind| model["kind"] == kind)
+            {
+                models.push(model);
             }
         }
     }
@@ -737,7 +788,7 @@ async fn capabilities(State(state): State<AppState>, grant: Option<Extension<sha
 fn shared_capabilities(state: &AppState, grant: &share::Grant, document: &serde_json::Value) -> serde_json::Value {
     let mut models = Vec::new();
     for model in document["models"].as_array().into_iter().flatten() {
-        if model["id"].as_str().is_some_and(|id| grant.allows(id)) {
+        if model["id"].as_str().is_some_and(|id| grant.allows(id, GrantKind::Model)) {
             let mut public = model.clone();
             public.as_object_mut().unwrap().remove("memory_mb");
             if let Some(fingerprint) = public.get_mut("fingerprint").and_then(serde_json::Value::as_object_mut) {
@@ -747,17 +798,24 @@ fn shared_capabilities(state: &AppState, grant: &share::Grant, document: &serde_
         }
     }
     let roles: Vec<_> = document["roles"].as_array().into_iter().flatten()
-        .filter(|role| role["id"].as_str().is_some_and(|id| grant.allows(id)))
+        .filter(|role| role["id"].as_str().is_some_and(|id| grant.allows(id, GrantKind::Role)))
         .map(|role| json!({"id": role["id"]}))
         .collect();
     let mut media = Vec::new();
     for task in document["media"].as_array().into_iter().flatten() {
-        if grant.allows(MEDIA_ENGINE_ID) && state.manager.media_config().is_some() {
+        if grant.allows(MEDIA_ENGINE_ID, GrantKind::Model) && state.manager.media_config().is_some() {
             let mut task = task.clone();
             task["model"] = json!(MEDIA_ENGINE_ID);
             media.push(task);
-        } else if task["model"].as_str().is_some_and(|id| grant.allows(id) && state.manager.sd_config().is_some_and(|sd| sd.model(id).is_some())) {
+        } else if task["model"].as_str().is_some_and(|id| grant.allows(id, GrantKind::Model) && state.manager.sd_config().is_some_and(|sd| sd.model(id).is_some())) {
             media.push(task.clone());
+        }
+        for role in grant.grants.iter().filter(|grant| grant.kind == GrantKind::Role) {
+            if share::media_model(state, role).is_some_and(|backend| task["model"] == backend) {
+                let mut task = task.clone();
+                task["model"] = json!(role.id);
+                media.push(task);
+            }
         }
     }
     json!({"schema": document["schema"], "models": models, "roles": roles, "media": media})
@@ -954,14 +1012,14 @@ async fn list_models(State(state): State<AppState>, headers: axum::http::HeaderM
     if let Some(Extension(grant)) = grant {
         let view = state.manager.view();
         let mut data: Vec<_> = view.models.iter()
-            .filter(|m| grant.allows(&m.id))
+            .filter(|m| grant.allows(&m.id, GrantKind::Model))
             .map(|m| json!({"id": m.id, "object": "model", "owned_by": "cogitator", "state": m.state}))
             .collect();
-        for (name, _) in state.manager.role_names().into_iter().filter(|(name, _)| grant.allows(name)) {
+        for (name, _) in state.manager.role_names().into_iter().filter(|(name, _)| grant.allows(name, GrantKind::Role)) {
             data.push(json!({"id": name, "object": "model", "owned_by": "cogitator", "role": true}));
         }
         for peer in state.fleet.peer_models() {
-            if let Some(id) = peer["id"].as_str().filter(|id| grant.allows(id)) {
+            if let Some(id) = peer["id"].as_str().filter(|id| grant.allows(id, GrantKind::Model)) {
                 data.push(json!({"id": id, "object": "model", "owned_by": "cogitator"}));
             }
         }
@@ -978,7 +1036,9 @@ async fn list_models(State(state): State<AppState>, headers: axum::http::HeaderM
     let mut data: Vec<_> = view
         .models
         .iter()
-        .map(|m| json!({"id": m.id, "object": "model", "owned_by": "cogitator", "state": m.state, "memory_mb": m.memory_mb}))
+        .map(|m| json!({"id": m.id, "object": "model", "owned_by": "cogitator",
+            "state": if headers.contains_key(fleet::VIA_HEADER) && state.manager.is_loading(&m.id) { "loading" } else { m.state },
+            "memory_mb": m.memory_mb}))
         .collect();
     for (name, chain) in state.manager.role_names() {
         data.push(json!({"id": name, "object": "model", "owned_by": "cogitator", "role": true, "chain": chain}));
@@ -994,29 +1054,6 @@ async fn list_models(State(state): State<AppState>, headers: axum::http::HeaderM
 
 async fn discovery_doc(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(discovery::build(&state.manager, &state.listen))
-}
-
-async fn list_shares(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let mut keys = state.keys.lock().unwrap();
-    keys.refresh();
-    Json(json!({"shares": keys.store.shares().collect::<Vec<_>>()}))
-}
-
-#[derive(serde::Deserialize)]
-struct ShareModels {
-    models: Vec<ShareModel>,
-}
-
-async fn set_share_models(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<ShareModels>) -> Response {
-    let result = state.keys.lock().unwrap().store.set_share_models(&id, body.models);
-    match result {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(KeyError::ShareNotFound) => error(StatusCode::NOT_FOUND, "share_not_found", "no such share"),
-        Err(err @ (KeyError::EmptyShare | KeyError::InvalidShareModel | KeyError::InvalidShareClass)) => {
-            error(StatusCode::BAD_REQUEST, "invalid_share_models", &err.to_string())
-        }
-        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "share_update_failed", "could not update the share"),
-    }
 }
 
 async fn ledger(State(state): State<AppState>) -> Json<crate::manager::LedgerView> {
@@ -1059,7 +1096,7 @@ async fn job_snapshot(State(state): State<AppState>, Path(id): Path<String>) -> 
 async fn job_request(state: &AppState, req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let inference = req.method() == axum::http::Method::POST
-        && ((path.starts_with("/v1/") && !matches!(path, "/v1/cogitator/installs" | "/v1/cogitator/ensure")) || path == "/api/v1/media/similar");
+        && ((path.starts_with("/v1/") && !matches!(path, "/v1/cogitator/installs" | "/v1/cogitator/ensure" | share::REQUESTS)) || path == "/api/v1/media/similar");
     if !inference {
         return next.run(req).await;
     }
@@ -1229,6 +1266,17 @@ impl AppState {
             stream: note.stream,
             structured: note.structured,
         });
+    }
+
+}
+
+fn record_share_usage(keys: &Mutex<KeyCache>, device: &str, grant: Option<&cogitator_core::keys::ShareGrant>) {
+    let mut keys = keys.lock().unwrap();
+    keys.refresh();
+    if let Err(err) = keys.store.seen(device, grant)
+        && !matches!(err, cogitator_core::keys::KeyError::ShareNotFound)
+    {
+        tracing::warn!("could not record share usage");
     }
 }
 
@@ -1583,8 +1631,13 @@ async fn app_proxy_run(state: &AppState, class: Class, id: String, rest: String,
 async fn proxy(State(state): State<AppState>, Extension(class): Extension<Class>, Extension(Caller(caller)): Extension<Caller>, req: Request) -> Response {
     let began = Instant::now();
     let kind = req.uri().path().strip_prefix("/v1/").unwrap_or("").to_string();
-    let mut note = Note::from_request(req.headers(), &caller, &kind);
+    let private = crate::jobs::current().suppress_summary;
+    let mut note = if private { Note::default() } else { Note::from_request(req.headers(), &caller, &kind) };
     let resp = proxy_run(&state, class, &caller, req, &mut note).await;
+    if private {
+        note.tried.clear();
+        note.detail = None;
+    }
     state.log(&caller, class, &kind, note, &resp, began);
     resp
 }
@@ -1596,8 +1649,9 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
         Ok(b) => b,
         Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", "request body too large"),
     };
-    let model = parts.extensions.get::<share::ValidatedModel>()
-        .map(|model| model.0.clone())
+    let shared = parts.extensions.get::<share::ValidatedModel>();
+    let model = shared
+        .map(|model| model.0.id.clone())
         .or_else(|| model_of(parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), &bytes));
     let Some(model) = model else {
         return error(StatusCode::BAD_REQUEST, "missing_model", "request needs a model field");
@@ -1618,15 +1672,25 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
         }
     }
 
-    let chain = if model.contains('@') { vec![model.clone()] } else { state.manager.candidates(&model) };
+    let exact = shared.is_some_and(|model| model.0.kind == GrantKind::Model && state.manager.is_role(&model.0.id));
+    let chain = if let Some(shared) = shared {
+        share::candidates(state, &shared.0)
+    } else if model.contains('@') {
+        vec![model.clone()]
+    } else {
+        state.manager.candidates(&model)
+    };
+    if shared.is_some() && chain.is_empty() {
+        return error(StatusCode::NOT_FOUND, "model_not_found", "no such model");
+    }
     if model.contains('@') && split_member(&model).1.is_none_or(|peer| state.fleet.peer(peer).is_none()) {
         return error(StatusCode::NOT_FOUND, "model_not_found", "no such model");
     }
     let remote = chain.iter().any(|m| split_member(m).1.is_some());
-    if parts.method == "POST" && parts.uri.path() == "/v1/embeddings" && state.manager.is_spread(&model) && !chain.is_empty() {
+    if !exact && parts.method == "POST" && parts.uri.path() == "/v1/embeddings" && state.manager.is_spread(&model) && !chain.is_empty() {
         return embedding_spread::run(state, class, &parts, bytes, &model, chain, note).await;
     }
-    if remote || state.fleet.refuses_degrade(&model) || state.manager.is_spread(&model) {
+    if exact || remote || state.fleet.refuses_degrade(&model) || state.manager.is_spread(&model) {
         return proxy_chain(state, class, &parts, bytes, &model, chain, note).await;
     }
 
@@ -1644,7 +1708,7 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
     let mut cut = None;
     let loaded = state.manager.loaded_ids();
     let (lease, served_by, resp) = loop {
-        let (lease, served_by) = match state.manager.ensure_any_except(&model, class, &failed).await {
+        let (lease, served_by) = match state.manager.ensure_candidates_except(&chain, class, &failed).await {
             Ok(l) => l,
             Err(LoadError::NotFound) if !failed.is_empty() => {
                 if let Some(secs) = cut {
@@ -1658,7 +1722,7 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
             // A server error from one engine goes to the next member while there is one; the last is relayed as it is.
             Ok(resp) if resp.status().is_server_error() && failed.len() + 1 < chain.len() => {
                 let status = resp.status().as_u16();
-                let said = clip(&resp.text().await.unwrap_or_default(), 300);
+                let said = if crate::jobs::current().suppress_summary { String::new() } else { clip(&resp.text().await.unwrap_or_default(), 300) };
                 note.tried.push(format!("{}/{served_by}: answered {status}{}", state.fleet.name(), if said.is_empty() { String::new() } else { format!(" ({said})") }));
                 note.detail = Some(said);
                 drop(lease);
@@ -1796,7 +1860,8 @@ async fn proxy_chain(
 ) -> Response {
     let fleet = &state.fleet;
     let forwarded = parts.headers.contains_key(fleet::VIA_HEADER);
-    let refuse = fleet.refuses_degrade(asked);
+    let exact = parts.extensions.get::<share::ValidatedModel>().is_some_and(|model| model.0.kind == GrantKind::Model);
+    let refuse = !exact && fleet.refuses_degrade(asked);
     let content_type = parts.headers.get(header::CONTENT_TYPE);
     let ct_text = content_type.and_then(|v| v.to_str().ok());
     let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
@@ -1804,7 +1869,7 @@ async fn proxy_chain(
     let of = chain.len();
     // A served-name request (`laya:pilot`) keeps its name when it is handed to a peer, because the name picks the adapter.
     let keep_name = state.manager.engine_serving(asked);
-    if state.manager.is_spread(asked) {
+    if !exact && state.manager.is_spread(asked) {
         state.manager.order_by_load(&mut chain);
     }
     let mut cut = None;
@@ -1847,7 +1912,7 @@ async fn proxy_chain(
                         let status = resp.status();
                         let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
                         let text = resp.bytes().await.unwrap_or_default();
-                        let said = clip(&String::from_utf8_lossy(&text), 300);
+                        let said = if crate::jobs::current().suppress_summary { String::new() } else { clip(&String::from_utf8_lossy(&text), 300) };
                         note.tried.push(format!("{}/{name}: answered {}{}", fleet.name(), status.as_u16(), if said.is_empty() { String::new() } else { format!(" ({said})") }));
                         note.detail = Some(said);
                         drop(lease);

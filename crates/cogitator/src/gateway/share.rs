@@ -1,45 +1,92 @@
-use super::{MAX_BODY, MAX_MEDIA_BODY, MAX_UPLOAD, error, fleet, model_of};
+use super::{AppState, MAX_BODY, MAX_MEDIA_BODY, MAX_UPLOAD, error, fleet, model_of};
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, MatchedPath, Multipart, Request};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use cogitator_core::keys::{Class, ShareModel};
+use cogitator_core::keys::{Class, GrantKind, ShareGrant};
+
+pub(super) const REDEEM: &str = "/v1/cogitator/share/redeem";
+pub(super) const ME: &str = "/v1/cogitator/share/me";
+pub(super) const REQUESTS: &str = "/v1/cogitator/share/requests";
 
 #[derive(Clone)]
 pub(super) struct Grant {
     pub(super) owner: String,
-    pub(super) models: Vec<ShareModel>,
+    pub(super) person_id: String,
+    pub(super) person: String,
+    pub(super) device_id: String,
+    pub(super) device: String,
+    pub(super) grants: Vec<ShareGrant>,
 }
 
 impl Grant {
-    pub(super) fn allows(&self, id: &str) -> bool {
-        self.model_class(id).is_some()
+    pub(super) fn allows(&self, id: &str, kind: GrantKind) -> bool {
+        self.grants
+            .iter()
+            .any(|grant| grant.id == id && grant.kind == kind)
     }
 
-    fn model_class(&self, id: &str) -> Option<Class> {
-        if id.is_empty() || id.trim() != id {
-            return None;
+    fn select(&self, id: &str, prefer: GrantKind) -> Option<&ShareGrant> {
+        self.grants
+            .iter()
+            .filter(|grant| grant.id == id)
+            .min_by_key(|grant| grant.kind != prefer)
+    }
+}
+
+pub(super) fn candidates(state: &AppState, grant: &ShareGrant) -> Vec<String> {
+    match grant.kind {
+        GrantKind::Role if state.manager.is_role(&grant.id) => state.manager.candidates(&grant.id),
+        GrantKind::Model if grant.id.contains('@') => vec![grant.id.clone()],
+        GrantKind::Model => state.manager.model_candidates(&grant.id),
+        GrantKind::Role => Vec::new(),
+    }
+}
+
+pub(super) fn media_model(state: &AppState, grant: &ShareGrant) -> Option<String> {
+    if grant.kind == GrantKind::Model
+        && state
+            .manager
+            .sd_config()
+            .is_some_and(|sd| sd.model(&grant.id).is_some())
+    {
+        return Some(grant.id.clone());
+    }
+    candidates(state, grant).into_iter().find_map(|id| {
+        if id == super::MEDIA_ENGINE_ID && state.manager.media_config().is_some() {
+            return Some(id);
         }
-        let mut matches = self.models.iter().filter(|model| model.id == id);
-        let class = matches.next()?.class;
-        (matches.next().is_none() && matches!(class, Class::Low | Class::Normal)).then_some(class)
-    }
+        state
+            .manager
+            .sd_config()?
+            .models
+            .iter()
+            .find(|model| model.engine_id() == id)
+            .map(|model| model.name.clone())
+    })
+}
 
-    fn class(&self, id: &str, headers: &HeaderMap) -> Option<Class> {
-        let class = self.model_class(id)?;
-        Some(
-            if headers.get(fleet::CLASS_HEADER).is_some_and(|v| v == "low") {
-                Class::Low
-            } else {
-                class
-            },
-        )
+pub(super) fn media_description(
+    state: &AppState,
+    backend: &str,
+    id: &str,
+) -> Option<serde_json::Value> {
+    use serde_json::json;
+    if backend == super::MEDIA_ENGINE_ID {
+        return Some(json!({"name": id, "kind": "image", "engine": "comfyui", "edit": false}));
     }
+    let model = state.manager.sd_config()?.model(backend)?;
+    let kind = match model.kind {
+        cogitator_core::config::SdKind::Image => "image",
+        cogitator_core::config::SdKind::Video => "video",
+    };
+    Some(json!({"name": id, "kind": kind, "engine": "sd", "edit": model.edit}))
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Route {
     Read,
+    Control,
     Json,
     Transcription,
     MediaSubmit,
@@ -53,6 +100,8 @@ impl Route {
             .get::<MatchedPath>()
             .map(MatchedPath::as_str);
         match (req.method(), path, matched) {
+            (&Method::GET | &Method::HEAD | &Method::DELETE, ME, _)
+            | (&Method::GET | &Method::HEAD | &Method::POST, REQUESTS, _) => Some(Self::Control),
             (&Method::POST, "/v1/chat/completions" | "/v1/embeddings" | "/v1/audio/speech", _) => {
                 Some(Self::Json)
             }
@@ -96,7 +145,7 @@ fn safe_image_path(rest: &str) -> bool {
 }
 
 #[derive(Clone)]
-pub(super) struct ValidatedModel(pub(super) String);
+pub(super) struct ValidatedModel(pub(super) ShareGrant);
 
 pub(super) enum RequestError {
     BodyTooLarge,
@@ -121,6 +170,7 @@ impl IntoResponse for RequestError {
 }
 
 pub(super) async fn prepare_proxy(
+    state: &AppState,
     req: Request,
     grant: &Grant,
     route: Route,
@@ -151,16 +201,31 @@ pub(super) async fn prepare_proxy(
             .map(|field| field.model)
     };
     let model = model.ok_or(RequestError::ModelNotShared)?;
-    let class = grant
-        .class(&model, &parts.headers)
+    let prefer = if state.manager.is_role(&model) {
+        GrantKind::Role
+    } else {
+        GrantKind::Model
+    };
+    let selected = grant
+        .select(&model, prefer)
+        .filter(|grant| grant.kind != GrantKind::Role || state.manager.is_role(&model))
         .ok_or(RequestError::ModelNotShared)?;
+    let class = if parts
+        .headers
+        .get(fleet::CLASS_HEADER)
+        .is_some_and(|v| v == "low")
+    {
+        Class::Low
+    } else {
+        selected.class
+    };
     if !transcription {
         parts.headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
     }
-    parts.extensions.insert(ValidatedModel(model));
+    parts.extensions.insert(ValidatedModel(selected.clone()));
     Ok((Request::from_parts(parts, Body::from(bytes)), class))
 }
 

@@ -54,6 +54,16 @@ pub enum Probe {
     Busy,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ShareAvailability {
+    Ready,
+    Loading,
+    Working,
+    Busy,
+    Unavailable,
+}
+
 struct Engine {
     cfg: EngineConfig,
     load_lock: tokio::sync::Mutex<()>,
@@ -399,6 +409,20 @@ impl Manager {
         self.engines.read().unwrap().values().any(|e| e.cfg.id == id || e.cfg.serves_name(id)) || self.roles.contains_key(id)
     }
 
+    pub fn is_role(&self, id: &str) -> bool {
+        self.roles.contains_key(id)
+    }
+
+    pub(crate) fn model_candidates(&self, name: &str) -> Vec<String> {
+        let engines = self.engines.read().unwrap();
+        if let Some(engine) = engines.get(name) {
+            return std::iter::once(name.to_string()).chain(engine.cfg.backups.iter().cloned()).collect();
+        }
+        let mut ids: Vec<String> = engines.values().filter(|e| e.cfg.serves_name(name)).map(|e| e.cfg.id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
     /// The models that may serve a name, in order: a model and its backups, a role's explicit chain,
     /// or the engines that list the name in `serves`.
     pub fn candidates(&self, name: &str) -> Vec<String> {
@@ -406,12 +430,7 @@ impl Manager {
         if let Some(chain) = self.roles.get(name) {
             return chain.clone();
         }
-        let engines = self.engines.read().unwrap();
-        if let Some(engine) = engines.get(name) {
-            return std::iter::once(name.to_string()).chain(engine.cfg.backups.iter().cloned()).collect();
-        }
-        let mut ids: Vec<String> = engines.values().filter(|e| e.cfg.serves_name(name)).map(|e| e.cfg.id.clone()).collect();
-        ids.sort();
+        let ids = self.model_candidates(name);
         // A served name (`laya:pilot`) that lands on one engine follows that engine's role, if it has one.
         if let [only] = ids.as_slice()
             && let Some(chain) = self.roles.get(only)
@@ -907,6 +926,32 @@ impl Manager {
         Probe::Busy
     }
 
+    pub(crate) fn is_loading(&self, id: &str) -> bool {
+        self.engine(id).is_some_and(|engine| engine.load_lock.try_lock().is_err())
+    }
+
+    pub(crate) fn share_availability(&self, id: &str, class: Class) -> ShareAvailability {
+        use ShareAvailability::*;
+        let Some(engine) = self.engine(id) else { return Unavailable };
+        let cfg = &engine.cfg;
+        if self.yield_reasons(id).is_some() || self.gate_refusal(cfg, class, self.is_loaded(id)).is_some() {
+            return Busy;
+        }
+        if engine.load_lock.try_lock().is_err() {
+            return Loading;
+        }
+        let ledger = self.ledger.lock().unwrap();
+        if let Some(entry) = ledger.entries().iter().find(|entry| entry.id == id) {
+            return if entry.draining { Busy } else if entry.in_flight > 0 { Working } else { Ready };
+        }
+        let planning_class = if class == Class::Low { Class::Normal } else { class };
+        match ledger.plan_reclaiming(id, cfg.ledger_mb(), cfg.priority, planning_class, self.measured_shortfall(cfg)) {
+            Admission::Fits => Ready,
+            Admission::Evict(_) if class != Class::Low => Ready,
+            _ => Busy,
+        }
+    }
+
     pub fn view(&self) -> LedgerView {
         let now = self.now_ms();
         let ledger = self.ledger.lock().unwrap();
@@ -991,14 +1036,14 @@ impl Manager {
 
     /// Like `ensure_any`, but never tries the models in `skip` (ones that just failed this request).
     pub async fn ensure_any_except(self: &Arc<Self>, name: &str, class: Class, skip: &[String]) -> Result<(Lease, String), LoadError> {
-        let candidates: Vec<String> = self.candidates(name).into_iter().filter(|c| !skip.contains(c)).collect();
-        if candidates.is_empty() {
-            return Err(LoadError::NotFound);
-        }
+        self.ensure_candidates_except(&self.candidates(name), class, skip).await
+    }
+
+    pub(crate) async fn ensure_candidates_except(self: &Arc<Self>, chain: &[String], class: Class, skip: &[String]) -> Result<(Lease, String), LoadError> {
         let mut worst: Option<LoadError> = None;
-        for id in candidates {
-            match self.ensure_loaded(&id, class).await {
-                Ok(lease) => return Ok((lease, id)),
+        for id in chain.iter().filter(|id| !skip.contains(id)) {
+            match self.ensure_loaded(id, class).await {
+                Ok(lease) => return Ok((lease, id.clone())),
                 Err(e) => {
                     tracing::warn!(model = %id, error = %e, "candidate could not serve, trying the next");
                     let rank = |e: &LoadError| match e {

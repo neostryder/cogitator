@@ -93,6 +93,28 @@ pub fn toast(title: &str, body: &str) {
     });
 }
 
+pub fn share_request(command: Option<&[String]>, person: &str, want: &str) {
+    #[cfg(windows)]
+    toast("Cogitator share request", &format!("{person} requested {want}"));
+    #[cfg(not(windows))]
+    toast("Cogitator share request", "A guest requested a grant.");
+    if let Some((program, args)) = command.and_then(|command| command.split_first()) {
+        let mut command = std::process::Command::new(program);
+        command.args(args).arg(person).arg(want)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        std::thread::spawn(move || {
+            if !command.status().is_ok_and(|status| status.success()) {
+                tracing::warn!("share request notification failed");
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

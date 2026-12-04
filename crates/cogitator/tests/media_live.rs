@@ -53,6 +53,7 @@ async fn a_real_comfyui_makes_a_picture_through_the_queue() {
         media: Some(media),
         sd: None,
         access: None,
+        sharing: Default::default(),
     };
     cfg.add_media_engine();
     cfg.validate().unwrap();

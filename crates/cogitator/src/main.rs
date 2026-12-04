@@ -3,9 +3,10 @@ use clap::{Parser, Subcommand};
 use cogitator::gateway;
 use cogitator::installer;
 use cogitator::manager::{self, Manager};
+use cogitator::sharing;
 use cogitator_core::manifest::Manifest;
 use cogitator_core::config::Config;
-use cogitator_core::keys::{Class, KeyStore, Scope, ShareModel};
+use cogitator_core::keys::{Class, GrantKind, KeyStore, Scope, ShareGrant, ShareModel};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -237,6 +238,14 @@ enum KeysCmd {
 
 #[derive(Subcommand)]
 enum ShareCmd {
+    /// Make a one-time invite for a device.
+    Invite {
+        person: String,
+        #[arg(long, value_delimiter = ',', value_parser = parse_grant)]
+        grants: Vec<ShareGrant>,
+        #[arg(long)]
+        url: Option<String>,
+    },
     Add {
         name: String,
         #[arg(long, value_delimiter = ',', value_parser = parse_share_model, required = true)]
@@ -245,6 +254,16 @@ enum ShareCmd {
         url: String,
     },
     List,
+    Grant {
+        person: String,
+        #[arg(value_parser = parse_grant)]
+        grant: ShareGrant,
+    },
+    Ungrant {
+        person: String,
+        #[arg(value_parser = parse_grant)]
+        grant: ShareGrant,
+    },
     Set {
         name_or_id: String,
         #[arg(long, value_delimiter = ',', value_parser = parse_share_model, required = true)]
@@ -252,7 +271,45 @@ enum ShareCmd {
     },
     Revoke {
         name_or_id: String,
+        #[arg(long)]
+        device: Option<String>,
     },
+    Requests,
+    Approve {
+        id: String,
+        #[arg(long, default_value = "low", value_parser = parse_share_class)]
+        class: Class,
+        #[arg(long, value_parser = parse_grant)]
+        grant: Option<ShareGrant>,
+    },
+    Deny {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+fn parse_share_class(class: &str) -> Result<Class, String> {
+    match class {
+        "low" => Ok(Class::Low),
+        "normal" => Ok(Class::Normal),
+        _ => Err("class must be low or normal".into()),
+    }
+}
+
+fn parse_grant(value: &str) -> Result<ShareGrant, String> {
+    let (id, class) = value.rsplit_once('=').map_or(Ok((value, Class::Low)), |(id, class)| {
+        parse_share_class(class).map(|class| (id, class))
+    })?;
+    let (id, kind) = if let Some(id) = id.strip_prefix("model:") {
+        (id, GrantKind::Model)
+    } else {
+        (id.strip_prefix("role:").unwrap_or(id), GrantKind::Role)
+    };
+    if !cogitator_core::keys::valid_share_text(id, 256) {
+        return Err("invalid grant id".into());
+    }
+    Ok(ShareGrant { id: id.to_string(), kind, class })
 }
 
 fn parse_share_model(s: &str) -> Result<ShareModel, String> {
@@ -362,6 +419,7 @@ async fn main() -> Result<()> {
     let cfg = Config::load(&cli.config).with_context(|| format!("loading {}", cli.config.display()))?;
     init_logging(&cfg, matches!(cli.command, Cmd::Serve));
     let keys_path = cfg.data_dir.join("keys.json");
+    let is_role = |name: &str| cfg.roles.iter().any(|role| role.name == name);
 
     match cli.command {
         Cmd::Init(_) | Cmd::Service(_) => unreachable!("handled before the config loads"),
@@ -394,8 +452,20 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Keys(KeysCmd::Revoke { id }) => {
-            KeyStore::open(&keys_path)?.revoke(&id)?;
+            let mut store = KeyStore::open(&keys_path)?;
+            if let Some(person) = store.list().iter().find(|key| key.id == id).and_then(|key| key.person.as_deref()) {
+                let tokens = sharing::token_client(&cfg.sharing).ok().flatten();
+                sharing::revoke(&keys_path, tokens.as_deref(), person, Some(&id)).await?;
+            } else {
+                store.revoke(&id)?;
+            }
             println!("revoked {id}");
+        }
+        Cmd::Share(ShareCmd::Invite { person, grants, url }) => {
+            let invite = sharing::issue_invite(&mut KeyStore::open(&keys_path)?,
+                url.as_deref().or(cfg.sharing.public_base_url.as_deref()), &person, grants)?;
+            println!("{}", invite.code);
+            println!("augur share join {}", invite.code);
         }
         Cmd::Share(ShareCmd::Add { name, models, url }) => {
             let secret = KeyStore::open(&keys_path)?.create_share(&name, models.clone())?;
@@ -403,18 +473,34 @@ async fn main() -> Result<()> {
         }
         Cmd::Share(ShareCmd::List) => {
             let store = KeyStore::open(&keys_path)?;
-            println!("{}", serde_json::to_string(&store.shares().collect::<Vec<_>>())?);
+            println!("{}", serde_json::to_string(&sharing::people(&store, is_role))?);
         }
         Cmd::Share(ShareCmd::Set { name_or_id, models }) => {
             let mut store = KeyStore::open(&keys_path)?;
-            let id = store.share_id(&name_or_id)?.to_string();
-            store.set_share_models(&id, models)?;
+            store.set_share_models(&name_or_id, models)?;
         }
-        Cmd::Share(ShareCmd::Revoke { name_or_id }) => {
-            let mut store = KeyStore::open(&keys_path)?;
-            let id = store.share_id(&name_or_id)?.to_string();
-            store.revoke(&id)?;
-            println!("revoked {id}");
+        Cmd::Share(ShareCmd::Grant { person, grant }) => {
+            KeyStore::open(&keys_path)?.edit_grant(&person, grant, false, is_role)?;
+        }
+        Cmd::Share(ShareCmd::Ungrant { person, grant }) => {
+            KeyStore::open(&keys_path)?.edit_grant(&person, grant, true, is_role)?;
+        }
+        Cmd::Share(ShareCmd::Requests) => {
+            let store = KeyStore::open(&keys_path)?;
+            println!("{}", serde_json::to_string(&sharing::requests(&store))?);
+        }
+        Cmd::Share(ShareCmd::Approve { id, class, grant }) => {
+            let request = KeyStore::open(&keys_path)?.decide(&id, Some((class, grant)), None, is_role)?;
+            println!("{}", serde_json::to_string(&request)?);
+        }
+        Cmd::Share(ShareCmd::Deny { id, note }) => {
+            let request = KeyStore::open(&keys_path)?.decide(&id, None, note, is_role)?;
+            println!("{}", serde_json::to_string(&request)?);
+        }
+        Cmd::Share(ShareCmd::Revoke { name_or_id, device }) => {
+            let tokens = sharing::token_client(&cfg.sharing).ok().flatten();
+            sharing::revoke(&keys_path, tokens.as_deref(), &name_or_id, device.as_deref()).await?;
+            println!("revoked");
         }
         Cmd::Engines(EnginesCmd::Ls) => {
             let manifest = Manifest::bundled();
@@ -608,6 +694,7 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Serve => {
+            let share_tokens = sharing::token_client(&cfg.sharing)?;
             if let Err(code) = cogitator::jobobject::adopt_self() {
                 tracing::warn!(code, "could not join the engine job; engines may outlive the service if it is killed");
             }
@@ -622,7 +709,8 @@ async fn main() -> Result<()> {
             manager::spawn_warm_keeper(manager.clone());
             let fleet = std::sync::Arc::new(cogitator::fleet::Fleet::from_config(&cfg).map_err(anyhow::Error::msg)?);
             fleet.spawn_poller();
-            let mut state = gateway::app_state(manager.clone(), keys_path)?.with_listen(&cfg.listen).with_fleet(fleet);
+            let mut state = gateway::app_state(manager.clone(), keys_path)?.with_listen(&cfg.listen).with_fleet(fleet)
+                .with_sharing(cfg.sharing.clone(), share_tokens);
             if let Some(access) = &cfg.access {
                 state = state.with_access(std::sync::Arc::new(cogitator::access::Access::new(access)));
                 tracing::info!(team = %access.team_domain, people = access.manage_emails.len(), "Cloudflare Access sign-in is on");

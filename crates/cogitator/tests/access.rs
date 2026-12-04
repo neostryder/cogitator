@@ -164,6 +164,7 @@ async fn gateway(access: Option<AccessConfig>) -> Gateway {
         media: None,
         sd: None,
         access: access.clone(),
+        sharing: Default::default(),
     };
     cfg.validate().unwrap();
     let keys_path = dir.join("keys.json");

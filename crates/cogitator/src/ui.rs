@@ -17,6 +17,7 @@ const BROWSE_JS: &str = include_str!("../ui/browse.js");
 const MEDIA_JS: &str = include_str!("../ui/media.js");
 const SEARCH_TABLE_JS: &str = include_str!("../ui/search-table.js");
 const MODELPAGE_JS: &str = include_str!("../ui/modelpage.js");
+const SHARING_JS: &str = include_str!("../ui/sharing.js");
 const FIXTURES_JS: &str = include_str!("../ui/fixtures.js");
 const MANIFEST: &str = include_str!("../ui/manifest.webmanifest");
 const SERVICE_WORKER: &str = include_str!("../ui/sw.js");
@@ -95,6 +96,7 @@ fn build(name: &str, query: &HashMap<String, String>) -> Option<Asset> {
         "media.js" => Some(text(MEDIA_JS, "text/javascript; charset=utf-8")),
         "search-table.js" => Some(text(SEARCH_TABLE_JS, "text/javascript; charset=utf-8")),
         "modelpage.js" => Some(text(MODELPAGE_JS, "text/javascript; charset=utf-8")),
+        "sharing.js" => Some(text(SHARING_JS, "text/javascript; charset=utf-8")),
         "fixtures.js" => Some(text(FIXTURES_JS, "text/javascript; charset=utf-8")),
         "manifest.webmanifest" => Some(text(MANIFEST, "application/manifest+json")),
         "fonts/fonts.css" => Some(text(FONTS_CSS, "text/css; charset=utf-8")),
@@ -133,7 +135,7 @@ fn from_disk(name: &str) -> Option<Asset> {
     let mime = match name {
         "index.html" => "text/html; charset=utf-8",
         "cabinet.css" => "text/css; charset=utf-8",
-        "cabinet.js" | "views.js" | "browse.js" | "media.js" | "search-table.js" | "modelpage.js" | "fixtures.js" | "sw.js" => "text/javascript; charset=utf-8",
+        "cabinet.js" | "views.js" | "browse.js" | "media.js" | "search-table.js" | "modelpage.js" | "sharing.js" | "fixtures.js" | "sw.js" => "text/javascript; charset=utf-8",
         "manifest.webmanifest" => "application/manifest+json",
         _ => return None,
     };

@@ -40,6 +40,7 @@ const ICONS = {
   discover: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21M8 10.5h5M10.5 8v5"/></svg>',
   media: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="M21 16l-5-5-8 9"/></svg>',
   roles: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="6" r="2.2"/><circle cx="18.5" cy="12" r="2.2"/><circle cx="5.5" cy="18" r="2.2"/><path d="M7.7 6h4.8a3 3 0 0 1 3 3v.8M7.7 18h4.8a3 3 0 0 0 3-3v-.8"/></svg>',
+  sharing: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="12" r="2.6"/><circle cx="17.5" cy="6" r="2.6"/><circle cx="17.5" cy="18" r="2.6"/><path d="M8.3 10.8l6.9-3.6M8.3 13.2l6.9 3.6"/></svg>',
   activity: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-7 5 14 2.5-7h4"/></svg>',
   logo: '<svg viewBox="0 0 64 64" fill="none" stroke="currentColor"><circle cx="32" cy="32" r="21.5" stroke-width="6" stroke-dasharray="5.63 5.63"/><circle cx="32" cy="32" r="18" stroke-width="2.4"/><path d="M19 32Q32 22 45 32Q32 42 19 32Z" stroke-width="2.4" stroke-linejoin="round"/><circle cx="32" cy="32" r="4.6" fill="currentColor" stroke="none"/></svg>',
 };
@@ -315,7 +316,7 @@ reduce.addEventListener('change', applyLook);
 applyLook();
 
 // ---- the shell ----
-const ROUTES = [['#/', 'Fleet', 'fleet'], ['#/models', 'Models', 'models'], ['#/discover', 'Discover', 'discover'], ['#/media', 'Media', 'media'], ['#/roles', 'Roles', 'roles'], ['#/activity', 'Activity', 'activity']];
+const ROUTES = [['#/', 'Fleet', 'fleet'], ['#/models', 'Models', 'models'], ['#/discover', 'Discover', 'discover'], ['#/media', 'Media', 'media'], ['#/roles', 'Roles', 'roles'], ['#/sharing', 'Sharing', 'sharing'], ['#/activity', 'Activity', 'activity']];
 
 class CabApp extends HTMLElement {
   connectedCallback() {
@@ -432,6 +433,7 @@ class CabApp extends HTMLElement {
     else if (section === 'discover') view = h('cab-discover', arg ? { repo: decodeURIComponent(arg) } : {});
     else if (section === 'media') view = arg.startsWith('model/') ? h('cab-model') : arg.startsWith('task/') ? h('cab-media-task') : h('cab-media');
     else if (section === 'roles') view = h('cab-roles');
+    else if (section === 'sharing') view = h('cab-sharing');
     else if (section === 'activity') view = h('cab-activity');
     else if (section === 'approve') view = h('cab-approve', arg ? { rid: arg } : {});
     else view = h('cab-fleet');
@@ -453,4 +455,5 @@ customElements.define('cab-app', CabApp);
 import('/ui/views.js').catch((e) => { document.body.append('The cabinet could not load its pages: ' + e.message); });
 import('/ui/browse.js').catch((e) => { document.body.append('The model browser could not load: ' + e.message); });
 import('/ui/media.js').catch((e) => { document.body.append('The media page could not load: ' + e.message); });
+import('/ui/sharing.js').catch((e) => { document.body.append('The sharing page could not load: ' + e.message); });
 import('/ui/modelpage.js').catch((e) => { document.body.append('The model page could not load: ' + e.message); });

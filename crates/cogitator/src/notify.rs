@@ -4,47 +4,44 @@ const CRESSET_BRIDGE: &str = r#"
 import { Worker } from "node:worker_threads";
 // The kit can block on disk or a credential command, so the bridge keeps its deadline in the parent thread.
 const worker = new Worker(`
-  const { workerData: { client, event, directOk } } = require("node:worker_threads");
+  const { parentPort, workerData: { client, event } } = require("node:worker_threads");
   const { pathToFileURL } = require("node:url");
-  async function copy() {
-    const { loadConfig, senderConfig, getToken, sendEvent } = await import(pathToFileURL(client).href);
+  async function send() {
+    const { loadConfig, senderConfig, getToken, buildEvent, httpPost } = await import(pathToFileURL(client).href);
     const sender = "cogitator-toasts";
     const cfg = loadConfig();
     const entry = cfg.senders?.[sender];
-    if (entry?.mode !== "both" && entry?.mode !== "cresset") return;
+    // Legacy "both" uses the same Cresset-first path as "cresset".
+    if (entry?.mode !== "both" && entry?.mode !== "cresset") return false;
     const settings = senderConfig(cfg, sender);
-    if (!settings.url?.trim()) return;
-    let token;
-    try {
-      token = getToken({ ...settings, secret_timeout_seconds: 2 });
-    } catch {
-      return;
-    }
-    cfg.senders = { ...cfg.senders, [sender]: { ...entry, mode: "both", remote_config: false, timeout_seconds: 4, defaults: {} } };
-    await sendEvent(event, sender, { cfg, token, fallback: () => directOk });
+    if (!settings.url?.trim()) return false;
+    const token = getToken({ ...settings, secret_timeout_seconds: 2 });
+    if (!token) return false;
+    // A one-shot post keeps failed alerts out of the kit's retry spool.
+    const payload = buildEvent(event, { ...settings, defaults: {} });
+    const { status } = await httpPost(settings.url, "/v1/events", token, payload, 4);
+    return status >= 200 && status < 300;
   }
-  copy().catch(() => { process.exitCode = 1; });
+  send().then(accepted => parentPort.postMessage(accepted), () => parentPort.postMessage(false));
 `, {
   eval: true,
   execArgv: [],
-  workerData: { client: process.argv[1], event: JSON.parse(process.argv[2]), directOk: process.argv[3] === "true" },
+  workerData: { client: process.argv[1], event: JSON.parse(process.argv[2]) },
 });
-const deadline = setTimeout(() => process.exit(1), Number(process.argv[4]));
-worker.on("error", () => { process.exitCode = 1; });
-worker.on("exit", (code) => {
-  clearTimeout(deadline);
-  process.exitCode = code || process.exitCode;
-});
+setTimeout(() => process.exit(1), Number(process.argv[3]));
+worker.once("message", accepted => process.exit(accepted === true ? 0 : 1));
+worker.once("error", () => process.exit(1));
+worker.once("exit", () => process.exit(1));
 "#;
 
-fn cresset_delivery(client: &std::ffi::OsStr, event: &serde_json::Value, direct_ok: bool, timeout_ms: u32) -> bool {
+fn cresset_delivery(client: &std::ffi::OsStr, event: &serde_json::Value, timeout_ms: u32) -> bool {
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
     let mut command = Command::new("node");
     command.args(["--input-type=module", "-e", CRESSET_BRIDGE, "--"])
-        .arg(client).arg(event.to_string()).arg(direct_ok.to_string()).arg(timeout_ms.to_string())
+        .arg(client).arg(event.to_string()).arg(timeout_ms.to_string())
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
@@ -63,43 +60,37 @@ fn cresset_event(title: &str) -> serde_json::Value {
 }
 
 #[cfg(windows)]
-fn local_toast(title: &str, body: &str) -> bool {
+fn local_toast(title: &str, body: &str) {
     use tauri_winrt_notification::Toast;
     if let Err(e) = Toast::new(Toast::POWERSHELL_APP_ID).title(title).text1(body).show() {
         tracing::warn!(error = %e, "could not show the notice");
-        return false;
     }
-    true
 }
 
 #[cfg(not(windows))]
-fn local_toast(title: &str, body: &str) -> bool {
+fn local_toast(title: &str, body: &str) {
     tracing::info!(%title, %body, "notice");
-    true
 }
 
-fn toast_then_copy(title: &str, body: &str, show: impl FnOnce(&str, &str) -> bool, copy: impl FnOnce(&str, bool)) {
-    let direct_ok = show(title, body);
-    copy(title, direct_ok);
-}
-
-fn queue_copy(title: &str, direct_ok: bool) {
-    if let Some(client) = std::env::var_os("CRESSET_CLIENT_PATH").filter(|path| !path.is_empty()) {
-        let event = cresset_event(title);
-        let _ = std::thread::Builder::new().spawn(move || cresset_delivery(&client, &event, direct_ok, 10_000));
+fn deliver_toast(title: &str, body: &str, send: impl FnOnce() -> bool, show: impl FnOnce(&str, &str)) {
+    if !send() {
+        show(title, body);
     }
 }
 
-#[cfg(windows)]
 pub fn toast(title: &str, body: &str) {
+    let client = std::env::var_os("CRESSET_CLIENT_PATH").filter(|path| !path.is_empty());
+    #[cfg(not(windows))]
+    if client.is_none() {
+        return local_toast(title, body);
+    }
     let (title, body) = (title.to_owned(), body.to_owned());
-    // The desktop shell can block the async worker.
-    std::thread::spawn(move || toast_then_copy(&title, &body, local_toast, queue_copy));
-}
-
-#[cfg(not(windows))]
-pub fn toast(title: &str, body: &str) {
-    toast_then_copy(title, body, local_toast, queue_copy);
+    // The bridge and the desktop shell can block the async worker.
+    std::thread::spawn(move || {
+        deliver_toast(&title, &body, || {
+            client.is_some_and(|client| cresset_delivery(&client, &cresset_event(&title), 10_000))
+        }, local_toast);
+    });
 }
 
 #[cfg(test)]
@@ -107,71 +98,96 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cresset_bridge_checks_opt_in_and_credentials_and_bounds_the_copy() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn cresset_acknowledgment_suppresses_the_toast_and_failures_are_never_retried() {
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let client = tmp.path().join("stub.mjs");
-        let receipt = tmp.path().join("copied");
+        let attempts = tmp.path().join("attempts");
         let stub = r#"
-import { writeFileSync } from "node:fs";
+import { appendFileSync } from "node:fs";
 const name = "cogitator-toasts";
 export const loadConfig = () => ({
   default_mode: "both",
-  senders: { [name]: { mode: "MODE", defaults: { body: "private default" } } },
+  senders: "MODE" ? { [name]: { mode: "MODE" } } : {},
 });
-export const senderConfig = () => ({ url: "ENDPOINT" });
-export const getToken = () => {
-  if ("CREDENTIAL" === "missing") throw new Error("missing credential");
+export const senderConfig = (_, sender) => ({ name: sender, url: "ENDPOINT", defaults: { body: "private default" } });
+export const getToken = ({ secret_timeout_seconds }) => {
+  if (secret_timeout_seconds !== 2 || "RESULT" === "missing") throw new Error("missing credential");
   return "stub";
 };
-export async function sendEvent(event, sender, { cfg, token, fallback }) {
-  const entry = cfg.senders[sender];
-  if (event.title === "No copy" || sender !== name || entry.mode !== "both" ||
-      entry.remote_config !== false || Object.keys(entry.defaults).length !== 0 ||
-      entry.timeout_seconds !== 4 || token !== "stub" || fallback() !== event.directOk) {
-    throw new Error("copy mismatch");
+export function buildEvent(event, sender) {
+  if (sender.name !== name || Object.keys(sender.defaults).length !== 0) throw new Error("unexpected defaults");
+  return event;
+}
+export async function httpPost(url, path, token, event, timeout) {
+  if (url !== "https://cresset.example.test" || path !== "/v1/events" || token !== "stub" || timeout !== 4 ||
+      event.title !== "Cogitator is freeing video memory" || event.severity !== 3 || "body" in event) {
+    throw new Error("receipt mismatch");
   }
-  writeFileSync(new URL("copied", import.meta.url), "");
-  if (event.title === "Slow copy") await new Promise(resolve => setTimeout(resolve, 5000));
+  appendFileSync(new URL("attempts", import.meta.url), "post\n");
+  if ("RESULT" === "down") throw new Error("unreachable");
+  return { status: "RESULT" === "refused" ? 503 : 202 };
 }
 "#;
-        for (mode, endpoint, credential, title, direct_ok) in [
-            ("cresset", "https://cresset.example.test", "present", "Copy", true),
-            ("both", "https://cresset.example.test", "present", "Copy", false),
-            ("direct", "https://cresset.example.test", "present", "No copy", true),
-            ("", "https://cresset.example.test", "present", "No copy", true),
-            ("both", "", "present", "No copy", true),
-            ("both", "https://cresset.example.test", "missing", "No copy", true),
+        let url = "https://cresset.example.test";
+        let title = "Cogitator is freeing video memory";
+        let body = "A private model path";
+        for (mode, endpoint, result, toasts, posts) in [
+            ("cresset", url, "ack", 0, 1),
+            ("both", url, "ack", 0, 2),
+            ("cresset", url, "down", 1, 3),
+            ("both", url, "refused", 1, 4),
+            ("direct", url, "ack", 1, 4),
+            ("", url, "ack", 1, 4),
+            ("both", "", "ack", 1, 4),
+            ("both", url, "missing", 1, 4),
+            ("cresset", url, "ack", 0, 5),
         ] {
-            std::fs::write(&client, stub.replace("MODE", mode).replace("ENDPOINT", endpoint).replace("CREDENTIAL", credential)).unwrap();
-            let event = serde_json::json!({ "title": title, "directOk": direct_ok });
-            assert!(cresset_delivery(client.as_os_str(), &event, direct_ok, 10_000), "{mode}, {endpoint}, {credential}");
-            assert_eq!(receipt.exists(), title == "Copy", "{mode}, {endpoint}, {credential}");
-            if receipt.exists() { std::fs::remove_file(&receipt).unwrap(); }
+            std::fs::write(&client, stub.replace("MODE", mode).replace("ENDPOINT", endpoint).replace("RESULT", result)).unwrap();
+            let mut shown = 0;
+            deliver_toast(title, body, || cresset_delivery(client.as_os_str(), &cresset_event(title), 10_000), |sent_title, sent_body| {
+                assert_eq!((sent_title, sent_body), (title, body));
+                assert_eq!(std::fs::read_to_string(&attempts).unwrap(), "post\n".repeat(posts));
+                shown += 1;
+            });
+            assert_eq!(shown, toasts, "{mode}, {endpoint}, {result}");
+            assert_eq!(std::fs::read_to_string(&attempts).unwrap(), "post\n".repeat(posts));
         }
-        std::fs::write(&client, stub.replace("MODE", "both").replace("ENDPOINT", "https://cresset.example.test")).unwrap();
-        let event = serde_json::json!({ "title": "Slow copy", "directOk": true });
-        assert!(!cresset_delivery(client.as_os_str(), &event, true, 2_000));
-        assert!(receipt.exists());
     }
 
     #[test]
-    fn the_desktop_notice_gets_its_body_before_cresset_receives_a_receipt() {
-        let shown = std::cell::Cell::new(false);
+    fn a_hanging_cresset_post_is_bounded_and_falls_back_once() {
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let client = tmp.path().join("stub.mjs");
+        let attempts = tmp.path().join("attempts");
+        std::fs::write(&client, r#"
+import { appendFileSync } from "node:fs";
+export const loadConfig = () => ({ senders: { "cogitator-toasts": { mode: "cresset" } } });
+export const senderConfig = () => ({ url: "https://cresset.example.test" });
+export const getToken = () => "stub";
+export const buildEvent = event => event;
+export function httpPost() {
+  appendFileSync(new URL("attempts", import.meta.url), "post\n");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+  appendFileSync(new URL("attempts", import.meta.url), "late\n");
+  return { status: 202 };
+}
+"#).unwrap();
+        let title = "Cogitator is still using the GPU";
+        let start = std::time::Instant::now();
+        let mut shown = 0;
+        deliver_toast(title, "detail", || cresset_delivery(client.as_os_str(), &cresset_event(title), 2_000), |_, _| shown += 1);
+        assert!(start.elapsed() < std::time::Duration::from_secs(8));
+        assert_eq!(shown, 1);
+        assert_eq!(std::fs::read_to_string(attempts).unwrap(), "post\n");
+    }
+
+    #[test]
+    fn cresset_receipts_keep_fixed_titles_and_numeric_tiers() {
         let title = "Cogitator is freeing video memory";
-        let body = "A private model path";
-        toast_then_copy(title, body, |sent_title, sent_body| {
-            assert_eq!((sent_title, sent_body), (title, body));
-            shown.set(true);
-            false
-        }, |copy_title, direct_ok| {
-            assert!(shown.get());
-            assert!(!direct_ok);
-            let warn = cresset_event(copy_title);
-            assert_eq!(warn["severity"], 3);
-            assert_eq!(warn["class"], "memory-pressure");
-            assert!(!warn.to_string().contains(body));
-            assert!(warn.get("description").is_none());
-        });
+        let warn = cresset_event(title);
+        assert_eq!(warn["severity"], 3);
+        assert_eq!(warn["class"], "memory-pressure");
+        assert!(warn.get("description").is_none());
         let info = cresset_event("Cogitator is still using the GPU");
         assert_eq!(info["severity"], 4);
         assert_eq!(info["scope"], "owner");

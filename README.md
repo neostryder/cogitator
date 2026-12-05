@@ -28,7 +28,7 @@ Machines list each other as peers and call each other's gateways with a key. The
 
 `cogitator init` writes a config for the machine, including a launchd file on macOS. `cogitator check` validates it, `cogitator serve` runs the agent and gateway, and `cogitator service` installs it to start with the machine. Keys are made with `cogitator keys`. Roles and peers can be given to `init` or written in the config file.
 
-Set `CRESSET_CLIENT_PATH` to the absolute path of the installed Node client kit to compare the load gate's desktop notices with Cresset. Set `cogitator-toasts` to `both` or `cresset` in the kit config, with a Cresset URL and a usable credential. Cogitator runs the local notice first. The kit logs a comparison using a receipt without the notice body. Video memory pressure uses tier 3, and other load gate notices use tier 4.
+Set `CRESSET_CLIENT_PATH` to the absolute path of the installed Node client kit to send load gate notices through Cresset. Set `cogitator-toasts` to `cresset` in the kit config, with a Cresset URL and a usable credential. The `both` mode also sends to Cresset first. The local notice runs only when Cresset is unconfigured or fails to acknowledge the alert. Failed Cresset attempts are never queued for retry. The receipt excludes the notice body. Video memory pressure uses tier 3, and other load gate notices use tier 4.
 
 ## Image edits
 

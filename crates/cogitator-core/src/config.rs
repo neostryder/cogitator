@@ -329,6 +329,7 @@ impl MediaConfig {
             passthrough: false,
             elastic: false,
             status_path: None,
+            stuck_busy_secs: None,
             body_defaults: Default::default(),
             rejects: Vec::new(),
             uses: vec!["image".into(), "video".into()],
@@ -467,6 +468,7 @@ impl SdModel {
             passthrough: false,
             elastic: false,
             status_path: None,
+            stuck_busy_secs: None,
             body_defaults: Default::default(),
             rejects: Vec::new(),
             uses: Vec::new(),
@@ -783,6 +785,9 @@ pub struct EngineConfig {
     /// For an elastic engine: a GET path whose JSON answer says whether it has stepped aside (`busy` true or `ready` false).
     #[serde(default)]
     pub status_path: Option<String>,
+    /// Seconds an elastic engine may report busy on an open gate before restarting (default 180, 0 disables it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_busy_secs: Option<u64>,
     /// JSON fields added to a request body when the client did not send them. Apple's `fm serve` streams unless told not to,
     /// so `body_defaults = { stream = false }` gives it the OpenAI default of a single JSON answer.
     #[serde(default)]
@@ -1077,6 +1082,13 @@ memory_mb = 100
         assert_eq!(e.backups, vec!["e@bilbo", "smaller@bilbo", "smallest@bilbo"]);
         cfg.engines.push(e);
         assert!(cfg.validate().is_ok(), "more than two backups are accepted");
+    }
+
+    #[test]
+    fn engine_stuck_busy_interval_is_optional_and_accepts_zero() {
+        assert_eq!(engine_with("").stuck_busy_secs, None);
+        assert_eq!(engine_with("stuck_busy_secs = 0").stuck_busy_secs, Some(0));
+        assert_eq!(engine_with("stuck_busy_secs = 7").stuck_busy_secs, Some(7));
     }
 
     #[test]

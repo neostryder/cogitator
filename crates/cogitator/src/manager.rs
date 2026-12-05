@@ -71,6 +71,14 @@ struct Engine {
     run: Mutex<Arc<tokio::sync::watch::Sender<bool>>>,
 }
 
+#[derive(Default)]
+struct ElasticStatus {
+    yielded: Option<Vec<String>>,
+    busy_since: Option<Instant>,
+    last_self_heal: Option<(Instant, u64)>,
+    self_heals: u64,
+}
+
 enum JobLogState {
     Unopened,
     Open(Arc<crate::jobs::JobLog>),
@@ -95,8 +103,7 @@ pub struct Manager {
     spread: HashSet<String>,
     spread_timeouts: HashMap<String, u64>,
     trust_unhashed: HashSet<String>,
-    /// Why an elastic engine has stepped aside right now (its own status answer), by engine id.
-    yielded: Mutex<HashMap<String, Vec<String>>>,
+    elastic_status: Mutex<HashMap<String, ElasticStatus>>,
     /// Requests this host has in flight per chain member (`model` or `model@peer`), for spreading.
     member_load: Mutex<HashMap<String, u32>>,
     /// Keeps gated engines off a desktop GPU while the person is there; absent when the config has no `[gate]`.
@@ -118,6 +125,8 @@ pub struct Manager {
 
 /// How long a manual unload or yield keeps the warm keeper from loading a warm engine again.
 const WARM_HOLD: Duration = Duration::from_secs(15 * 60);
+const SELF_HEAL_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+const RESIDENT_REFUSAL_REMINDER: Duration = Duration::from_secs(10 * 60);
 
 /// Counts one in-flight request on a chain member while it lives.
 pub struct LoadHold {
@@ -218,6 +227,11 @@ pub struct ModelState {
     /// Why an elastic engine has stepped aside right now; absent when it has not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yielded: Option<Vec<String>>,
+    /// When Cogitator last restarted this engine for staying busy, in seconds since the Unix epoch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_healed_at: Option<u64>,
+    /// How many stuck-busy restarts Cogitator has initiated since it started.
+    pub self_heals: u64,
     /// Seconds until an idle, loaded model is unloaded; absent when it is not loaded or has requests in flight.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unloads_in_secs: Option<u64>,
@@ -274,7 +288,7 @@ impl Manager {
             spread: cfg.roles.iter().filter(|r| r.spread).map(|r| r.name.clone()).collect(),
             spread_timeouts: cfg.roles.iter().map(|r| (r.name.clone(), r.spread_timeout_secs)).collect(),
             trust_unhashed: cfg.roles.iter().filter(|r| r.trust_unhashed).map(|r| r.name.clone()).collect(),
-            yielded: Mutex::new(HashMap::new()),
+            elastic_status: Mutex::new(HashMap::new()),
             member_load: Mutex::new(HashMap::new()),
             gate,
             warm_hold: Mutex::new(HashMap::new()),
@@ -492,17 +506,8 @@ impl Manager {
         self.engine(id).is_some_and(|e| e.cfg.elastic)
     }
 
-    /// Records whether an elastic engine has stepped aside, and why.
-    fn set_yield(&self, id: &str, reasons: Option<Vec<String>>) {
-        let mut map = self.yielded.lock().unwrap();
-        match reasons {
-            Some(r) => map.insert(id.to_string(), r),
-            None => map.remove(id),
-        };
-    }
-
     pub fn yield_reasons(&self, id: &str) -> Option<Vec<String>> {
-        self.yielded.lock().unwrap().get(id).cloned()
+        self.elastic_status.lock().unwrap().get(id).and_then(|s| s.yielded.clone())
     }
 
     /// Counts one request in flight on a chain member until the returned guard is dropped.
@@ -515,10 +520,10 @@ impl Manager {
     /// order of the chain.
     pub fn order_by_load(&self, chain: &mut [String]) {
         let load = self.member_load.lock().unwrap();
-        let yielded = self.yielded.lock().unwrap();
+        let status = self.elastic_status.lock().unwrap();
         let key = |m: &String| -> u32 {
             let local = !m.contains('@');
-            load.get(m).copied().unwrap_or(0) + if local && yielded.contains_key(m) { 1000 } else { 0 }
+            load.get(m).copied().unwrap_or(0) + if local && status.get(m).is_some_and(|s| s.yielded.is_some()) { 1000 } else { 0 }
         };
         chain.sort_by_key(key);
     }
@@ -784,24 +789,82 @@ impl Manager {
         self.ledger.lock().unwrap().entries().iter().any(|e| e.id == id)
     }
 
-    /// Asks an elastic engine whether it has stepped aside (its `status_path` answers `busy` or `ready`).
-    async fn poll_status(&self, id: &str) {
-        let Some(engine) = self.engine(id) else { return };
-        let (true, Some(path)) = (engine.cfg.elastic, engine.cfg.status_path.as_ref()) else { return };
-        let url = format!("http://127.0.0.1:{}{}", engine.cfg.port, path);
-        let answer = self.http.get(url).timeout(Duration::from_secs(2)).send().await;
-        let Ok(resp) = answer else { return };
-        let Ok(doc) = resp.json::<serde_json::Value>().await else { return };
-        let busy = doc["busy"].as_bool().unwrap_or(false) || doc["ready"].as_bool() == Some(false);
-        if busy {
-            let mut reasons: Vec<String> = doc["reasons"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect()).unwrap_or_default();
+    /// Returns the busy reasons, an empty list for ready, or no reading when the request fails.
+    async fn poll_status(&self, port: u16, path: &str) -> Option<Vec<String>> {
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let resp = self.http.get(url).timeout(Duration::from_secs(2)).send().await.ok()?;
+        let doc = resp.json::<serde_json::Value>().await.ok()?;
+        let mut reasons = Vec::new();
+        if doc["busy"].as_bool() == Some(true) || doc["ready"].as_bool() == Some(false) {
+            if let Some(rows) = doc["reasons"].as_array() {
+                reasons.extend(rows.iter().filter_map(|r| r.as_str().map(String::from)));
+            }
             if reasons.is_empty() {
                 reasons.push("stepped aside".to_string());
             }
-            self.set_yield(id, Some(reasons));
-        } else {
-            self.set_yield(id, None);
         }
+        Some(reasons)
+    }
+
+    fn self_heal_blocked(&self) -> bool {
+        self.gate().is_some_and(|gate| gate.media_hold().is_some())
+            || self.pressure_status().is_some_and(|s| s.active || !s.draining.is_empty())
+    }
+
+    async fn watch_elastic(&self, id: &str) {
+        let Some(engine) = self.engine(id) else { return };
+        let (true, Some(path)) = (engine.cfg.elastic, engine.cfg.status_path.as_ref()) else { return };
+        let run = engine.run.lock().unwrap().clone();
+        let same_run = || self.engine(id).is_some_and(|e| Arc::ptr_eq(&run, &e.run.lock().unwrap()));
+        let reading = self.poll_status(engine.cfg.port, path).await;
+        let delay = Duration::from_secs(engine.cfg.stuck_busy_secs.unwrap_or(180));
+        let can_heal = !delay.is_zero() && reading.as_ref().is_some_and(|r| !r.is_empty()) && !self.self_heal_blocked();
+        let busy_for = {
+            let ledger = self.ledger.lock().unwrap();
+            if !ledger.entries().iter().any(|e| e.id == id) || !same_run() {
+                return;
+            }
+            let mut statuses = self.elastic_status.lock().unwrap();
+            let status = statuses.entry(id.to_string()).or_default();
+            if let Some(reasons) = reading {
+                status.yielded = (!reasons.is_empty()).then_some(reasons);
+            }
+            if !can_heal {
+                status.busy_since = None;
+                return;
+            }
+            let busy_for = status.busy_since.get_or_insert_with(Instant::now).elapsed();
+            if busy_for < delay || status.last_self_heal.is_some_and(|(at, _)| at.elapsed() < SELF_HEAL_COOLDOWN) {
+                return;
+            }
+            busy_for
+        };
+
+        let _admit = self.admit.lock().await;
+        let blocked = self.self_heal_blocked();
+        let reasons = {
+            let mut ledger = self.ledger.lock().unwrap();
+            let Some(entry) = ledger.get_mut(id) else { return };
+            if entry.draining || !same_run() {
+                return;
+            }
+            let mut statuses = self.elastic_status.lock().unwrap();
+            let status = statuses.get_mut(id).unwrap();
+            if blocked {
+                status.busy_since = None;
+                return;
+            }
+            // A lease can arrive without the admit lock, so the check and removal share the ledger lock.
+            if entry.in_flight > 0 {
+                return;
+            }
+            ledger.remove(id);
+            status.last_self_heal = Some((Instant::now(), crate::usage::now_secs()));
+            status.self_heals += 1;
+            status.yielded.take().unwrap_or_default()
+        };
+        tracing::info!(model = %id, busy_secs = busy_for.as_secs(), reasons = %reasons.join(", "), "restarting an elastic engine that stayed busy");
+        self.kill(id).await;
     }
 
     /// Frees an engine whose process has exited, so the next request (or the watchdog) starts it fresh.
@@ -966,12 +1029,17 @@ impl Manager {
         let now = self.now_ms();
         let ledger = self.ledger.lock().unwrap();
         let engines = self.engines.read().unwrap();
+        let elastic_status = self.elastic_status.lock().unwrap();
         let mut ids: Vec<&String> = engines.keys().collect();
         ids.sort();
         let models = ids
             .into_iter()
             .map(|id| {
                 let cfg = &engines[id].cfg;
+                let status = elastic_status.get(id);
+                let yielded = status.and_then(|s| s.yielded.clone());
+                let self_healed_at = status.and_then(|s| s.last_self_heal.map(|(_, at)| at));
+                let self_heals = status.map_or(0, |s| s.self_heals);
                 match ledger.entries().iter().find(|e| &e.id == id) {
                     Some(e) => ModelState {
                         id: id.clone(),
@@ -985,7 +1053,9 @@ impl Manager {
                         warm: cfg.warm,
                         waiting_reason: None,
                         elastic: cfg.elastic,
-                        yielded: self.yield_reasons(id),
+                        yielded,
+                        self_healed_at,
+                        self_heals,
                         unloads_in_secs: (e.in_flight == 0 && !cfg.resident && !cfg.warm)
                             .then(|| (cfg.idle_ttl_secs * 1000).saturating_sub(now.saturating_sub(e.last_used)).div_ceil(1000)),
                         idle_secs: (e.in_flight == 0).then(|| now.saturating_sub(e.last_used) / 1000),
@@ -1003,7 +1073,9 @@ impl Manager {
                         warm: cfg.warm,
                         waiting_reason: self.warm_waiting.lock().unwrap().get(id).cloned(),
                         elastic: cfg.elastic,
-                        yielded: self.yield_reasons(id),
+                        yielded,
+                        self_healed_at,
+                        self_heals,
                         unloads_in_secs: None,
                         idle_secs: None,
                         last_served: self.usage.last_served(id),
@@ -1317,6 +1389,10 @@ impl Manager {
     }
 
     async fn kill(&self, id: &str) {
+        if let Some(status) = self.elastic_status.lock().unwrap().get_mut(id) {
+            status.yielded = None;
+            status.busy_since = None;
+        }
         let child = self.engine(id).and_then(|e| e.child.lock().unwrap().take());
         if let Some(mut c) = child {
             let mut job = self.jobs().and_then(|log| log.begin(crate::jobs::Kind::ModelEvict, None, Some(id), "evict model")).ok();
@@ -1500,11 +1576,20 @@ pub fn spawn_warm_keeper(manager: Arc<Manager>) {
     });
 }
 
-/// Starts every always-on engine and starts it again when it dies, waiting longer after each failure (5 s, doubling to 5 min).
+fn resident_refusal_is_due(refusals: &mut HashMap<String, (String, Instant)>, id: &str, reason: &str, now: Instant) -> bool {
+    if refusals.get(id).is_some_and(|(last, at)| last == reason && now.duration_since(*at) < RESIDENT_REFUSAL_REMINDER) {
+        return false;
+    }
+    refusals.insert(id.to_string(), (reason.to_string(), now));
+    true
+}
+
+/// Restarts always-on engines after an exit or a stuck busy spell, backing off after a startup failure.
 pub fn spawn_resident_watchdog(manager: Arc<Manager>) {
     tokio::spawn(async move {
         let mut wait: HashMap<String, u64> = HashMap::new();
         let mut next_try: HashMap<String, Instant> = HashMap::new();
+        let mut refusals = HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
             tick.tick().await;
@@ -1512,7 +1597,9 @@ pub fn spawn_resident_watchdog(manager: Arc<Manager>) {
                 manager.reap_if_exited(&id).await;
                 if manager.is_loaded(&id) {
                     wait.remove(&id);
-                    manager.poll_status(&id).await;
+                    next_try.remove(&id);
+                    refusals.remove(&id);
+                    manager.watch_elastic(&id).await;
                     continue;
                 }
                 if next_try.get(&id).is_some_and(|t| Instant::now() < *t) {
@@ -1523,8 +1610,15 @@ pub fn spawn_resident_watchdog(manager: Arc<Manager>) {
                         drop(lease);
                         tracing::info!(model = %id, "always-on engine is up");
                         wait.remove(&id);
+                        next_try.remove(&id);
+                        refusals.remove(&id);
                     }
-                    Err(LoadError::GateClosed(_) | LoadError::Preempted(_)) => {}
+                    Err(e @ (LoadError::GateClosed(_) | LoadError::Preempted(_))) => {
+                        let reason = e.to_string();
+                        if resident_refusal_is_due(&mut refusals, &id, &reason, Instant::now()) {
+                            tracing::info!(model = %id, %reason, "always-on engine is waiting to load");
+                        }
+                    }
                     Err(e) => {
                         let secs = wait.entry(id.clone()).or_insert(5);
                         tracing::warn!(model = %id, error = %e, retry_in_secs = *secs, "always-on engine did not start");
@@ -1727,5 +1821,27 @@ mod pressure_notice_tests {
     fn stays_quiet_when_nothing_was_ever_shed() {
         let (mut told, mut was_active) = (HashSet::new(), false);
         assert!(pressure_notice(&status(false, &[]), &mut told, &mut was_active).is_none());
+    }
+}
+
+#[cfg(test)]
+mod resident_watchdog_tests {
+    use super::*;
+
+    #[test]
+    fn resident_refusal_logs_changes_and_reminds_after_ten_minutes() {
+        let mut refusals = HashMap::new();
+        let start = Instant::now();
+        let change = start + Duration::from_secs(599);
+        assert!(resident_refusal_is_due(&mut refusals, "guest", "paused", start));
+        assert!(!resident_refusal_is_due(&mut refusals, "guest", "paused", change));
+        assert!(resident_refusal_is_due(&mut refusals, "guest", "game running", change));
+        assert!(resident_refusal_is_due(&mut refusals, "spare", "paused", change));
+        assert!(!resident_refusal_is_due(&mut refusals, "guest", "game running", change + Duration::from_secs(599)));
+        let reminder = change + Duration::from_secs(600);
+        assert!(resident_refusal_is_due(&mut refusals, "guest", "game running", reminder));
+        assert!(!resident_refusal_is_due(&mut refusals, "guest", "game running", reminder));
+        refusals.remove("guest");
+        assert!(resident_refusal_is_due(&mut refusals, "guest", "game running", reminder));
     }
 }

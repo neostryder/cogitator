@@ -51,6 +51,7 @@ fn engine_on_port(id: &str, mb: u64, priority: u8, idle: u64, port: u16) -> Engi
         passthrough: false,
         elastic: false,
         status_path: None,
+        stuck_busy_secs: None,
         body_defaults: Default::default(),
         rejects: Vec::new(),
         uses: Vec::new(),
@@ -2417,6 +2418,74 @@ async fn an_elastic_engine_counts_for_nothing_on_the_ledger_and_steps_aside_for_
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert!(seen, "the ledger view says why it stepped aside");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn resident_watchdog_restarts_a_stuck_busy_engine_once_when_it_is_safe() {
+    let gate_cfg = cogitator_core::config::GateConfig { notify: false, pressure_shed: false, ..Default::default() };
+    let dial = Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 900, ..Default::default() }));
+    let gate = Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial))));
+    let mut guest = engine("guest", 0, 1, 600);
+    guest.elastic = true;
+    guest.status_path = Some("/load".into());
+    guest.stuck_busy_secs = Some(1);
+    // A CPU engine stays loaded through a pause, so the test can exercise the self-heal check itself.
+    guest.args.extend(["--busy".into(), "--device".into(), "cpu".into()]);
+    let h = start_node_gated("stuck-busy", "test", vec![guest], Vec::new(), Default::default(), Vec::new(), Some(gate.clone())).await;
+    let pid = || h.manager.engine_procs().into_iter().find(|e| e.id == "guest").unwrap().pid;
+    let model = |ledger: Value| ledger["models"][0].clone();
+    let wait_for_busy = || async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while h.manager.yield_reasons("guest").is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    assert!(wait_for_state(&h, "guest", "ready", 12).await);
+    let initial_pid = pid();
+    let before = model(h.ledger().await);
+    assert_eq!(before["self_heals"], 0);
+    assert!(before.get("self_healed_at").is_none());
+
+    gate.pause(Duration::from_secs(60));
+    wait_for_busy().await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(model(h.ledger().await)["self_heals"], 0, "the owner's pause prevents a restart");
+    assert_eq!(pid(), initial_pid);
+
+    let request = h.manager.ensure_loaded("guest", Class::Normal).await.unwrap();
+    gate.resume();
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let busy = model(h.ledger().await);
+    assert_eq!(busy["in_flight"], 1);
+    assert_eq!(busy["self_heals"], 0, "an active lease prevents a restart");
+    assert_eq!(pid(), initial_pid);
+
+    let earliest = cogitator::usage::now_secs();
+    drop(request);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = model(h.ledger().await);
+            if status["self_heals"] == 1 && status["state"] == "ready" {
+                let healed_at = status["self_healed_at"].as_u64().unwrap();
+                assert!((earliest..=cogitator::usage::now_secs()).contains(&healed_at));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the watchdog restarts the engine after the request finishes");
+    let restarted_pid = pid();
+    assert_ne!(restarted_pid, initial_pid);
+
+    wait_for_busy().await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(model(h.ledger().await)["self_heals"], 1, "the cooldown prevents a second restart");
+    assert_eq!(pid(), restarted_pid);
     h.finish().await;
 }
 

@@ -64,6 +64,7 @@ pub fn engine_for(
         passthrough: false,
         elastic: false,
         status_path: None,
+        stuck_busy_secs: None,
         body_defaults: Default::default(),
         rejects: Vec::new(),
         uses: Vec::new(),

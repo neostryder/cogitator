@@ -90,10 +90,8 @@ impl AppState {
         self
     }
 
-    pub fn flush_share_usage(&self, force: bool) {
-        if self.keys.lock().unwrap().store.flush_seen(force).is_err() {
-            tracing::warn!("could not flush share usage");
-        }
+    pub fn flush_share_usage(&self, force: bool) -> Result<(), cogitator_core::keys::KeyError> {
+        self.keys.lock().unwrap().store.flush_seen(force)
     }
 }
 

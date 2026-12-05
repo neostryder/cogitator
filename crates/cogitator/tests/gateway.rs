@@ -4087,6 +4087,7 @@ struct FakeTokens {
     deleted: std::sync::Mutex<Vec<String>>,
     fail_delete: std::sync::atomic::AtomicBool,
     first_mint: Option<(tokio::sync::Semaphore, tokio::sync::Semaphore, bool)>,
+    unblock_store_on_delete: Option<std::path::PathBuf>,
 }
 
 impl cogitator::cloudflare::ServiceTokens for FakeTokens {
@@ -4116,6 +4117,9 @@ impl cogitator::cloudflare::ServiceTokens for FakeTokens {
 
     fn delete<'a>(&'a self, id: &'a str) -> std::pin::Pin<Box<dyn Future<Output = Result<(), cogitator::cloudflare::TokenError>> + Send + 'a>> {
         Box::pin(async move {
+            if let Some(path) = &self.unblock_store_on_delete {
+                std::fs::remove_dir(path).unwrap();
+            }
             if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(cogitator::cloudflare::TokenError);
             }
@@ -4178,7 +4182,50 @@ async fn a_failed_mint_restores_the_single_use_invite() {
 }
 
 #[tokio::test]
-async fn redeem_cleans_up_the_mint_and_restores_the_invite_after_person_removal() {
+async fn a_failed_token_cleanup_leaves_the_invite_consumed() {
+    use tokio::sync::Semaphore;
+
+    let h = start("share-mint-cleanup-failed", vec![]).await;
+    let temp = h.dir.join("keys.tmp");
+    let tokens = std::sync::Arc::new(FakeTokens {
+        fail_delete: true.into(),
+        first_mint: Some((Semaphore::new(0), Semaphore::new(0), false)),
+        unblock_store_on_delete: Some(temp.clone()),
+        ..Default::default()
+    });
+    let base = share_listener(&h, Some(tokens.clone())).await;
+    let invite = share_invite(&h, &base, "guest", json!([])).await;
+    let (started, resume, _) = tokens.first_mint.as_ref().unwrap();
+    let redeem = tokio::spawn(share_redeem(&h, &base, &invite, "desktop").send());
+    started.acquire().await.unwrap().forget();
+    std::fs::create_dir(&temp).unwrap();
+    resume.add_permits(1);
+    let response = redeem.await.unwrap().unwrap();
+    assert_eq!(response.status(), 503);
+    let value: Value = response.json().await.unwrap();
+    assert_eq!(value["error"]["code"], "share_unavailable");
+    assert_eq!(
+        value["error"]["message"],
+        "device setup failed and the owner must issue a new invite"
+    );
+    assert!(!temp.exists());
+    let store = KeyStore::open(&h.dir.join("keys.json")).unwrap();
+    assert_eq!(store.devices(store.share_id("guest").unwrap()).count(), 0);
+    assert_error(
+        share_redeem(&h, &base, &invite, "desktop")
+            .send()
+            .await
+            .unwrap(),
+        400,
+        "invalid_invite",
+    )
+    .await;
+    assert_eq!(tokens.minted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn redeem_cleans_up_the_mint_and_leaves_no_invite_after_person_removal() {
     use tokio::sync::Semaphore;
 
     let h = start("share-mint-revoked", vec![]).await;
@@ -4192,7 +4239,6 @@ async fn redeem_cleans_up_the_mint_and_restores_the_invite_after_person_removal(
     let stored_invite = || {
         serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap()["invites"].clone()
     };
-    let original = stored_invite();
     let (started, resume, _) = tokens.first_mint.as_ref().unwrap();
     let redeem = tokio::spawn(share_redeem(&h, &base, &invite, "desktop").send());
     started.acquire().await.unwrap().forget();
@@ -4206,7 +4252,7 @@ async fn redeem_cleans_up_the_mint_and_restores_the_invite_after_person_removal(
     assert_eq!(revoke.status(), 204);
     resume.add_permits(1);
     assert_error(redeem.await.unwrap().unwrap(), 503, "share_unavailable").await;
-    assert!(stored_invite() == original);
+    assert_eq!(stored_invite(), json!([]));
     assert_eq!(*tokens.deleted.lock().unwrap(), ["provider-0"]);
     share_invite(&h, &base, "guest", json!([])).await;
     assert_error(

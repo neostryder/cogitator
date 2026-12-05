@@ -8,6 +8,7 @@ use subtle::ConstantTimeEq;
 const DAY: u64 = 24 * 60 * 60;
 const WEEK: u64 = 7 * DAY;
 const MINUTE: u64 = 60;
+const MAX_PENDING_MINUTES: usize = (DAY / MINUTE) as usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -106,7 +107,7 @@ pub(super) struct PendingSeen {
     person: String,
     written_at: Option<u64>,
     seen_at: Option<u64>,
-    counts: HashMap<(GrantKind, String, u64), u64>,
+    counts: BTreeMap<u64, HashMap<(GrantKind, String), u64>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -185,7 +186,10 @@ impl Data {
             .iter_mut()
             .filter(|key| key.scope == Scope::Share && key.person.is_none())
         {
-            let grants = legacy_grants(std::mem::take(&mut device.models));
+            let mut models = std::mem::take(&mut device.models);
+            let mut ids = HashSet::new();
+            models.retain(|model| ids.insert(model.id.clone()));
+            let grants = legacy_grants(models);
             device.person = Some(device.id.clone());
             device.prefix.clear();
             self.people.insert(
@@ -404,7 +408,9 @@ impl KeyStore {
 
     pub fn restore_invite(&mut self, claim: ClaimedInvite) -> Result<(), KeyError> {
         self.update(|data| {
-            data.invites.push(claim.invite);
+            if data.active_person(&claim.invite.person).is_ok() {
+                data.invites.push(claim.invite);
+            }
             Ok(())
         })
     }
@@ -524,14 +530,24 @@ impl KeyStore {
                     person: person.clone(),
                     written_at: key.last_seen,
                     seen_at: None,
-                    counts: HashMap::new(),
+                    counts: BTreeMap::new(),
                 });
             pending.seen_at = Some(now);
             if let Some(grant) = grant {
                 *pending
                     .counts
-                    .entry((grant.kind, grant.id.clone(), now / MINUTE * MINUTE))
+                    .entry(now / MINUTE * MINUTE)
+                    .or_default()
+                    .entry((grant.kind, grant.id.clone()))
                     .or_default() += 1;
+                if pending.counts.len() > MAX_PENDING_MINUTES {
+                    // Keep per-grant totals when a write outage outlasts the pending window.
+                    let (_, oldest) = pending.counts.pop_first().unwrap();
+                    let mut retained = pending.counts.first_entry().unwrap();
+                    for (grant, count) in oldest {
+                        *retained.get_mut().entry(grant).or_default() += count;
+                    }
+                }
             }
         }
         self.flush_seen_at(now, false)
@@ -583,19 +599,21 @@ impl KeyStore {
                     usage.counts.retain(|at, _| now.saturating_sub(*at) < WEEK);
                 }
                 person.usage.retain(|usage| !usage.counts.is_empty());
-                for ((kind, id, at), count) in &pending.counts {
-                    if let Some(usage) = person
-                        .usage
-                        .iter_mut()
-                        .find(|usage| usage.kind == *kind && usage.id == *id)
-                    {
-                        *usage.counts.entry(*at).or_default() += count;
-                    } else {
-                        person.usage.push(Usage {
-                            kind: *kind,
-                            id: id.clone(),
-                            counts: BTreeMap::from([(*at, *count)]),
-                        });
+                for (at, counts) in &pending.counts {
+                    for ((kind, id), count) in counts {
+                        if let Some(usage) = person
+                            .usage
+                            .iter_mut()
+                            .find(|usage| usage.kind == *kind && usage.id == *id)
+                        {
+                            *usage.counts.entry(*at).or_default() += count;
+                        } else {
+                            person.usage.push(Usage {
+                                kind: *kind,
+                                id: id.clone(),
+                                counts: BTreeMap::from([(*at, *count)]),
+                            });
+                        }
                     }
                 }
             }
@@ -756,6 +774,58 @@ mod tests {
     use crate::keys::tests::temp_store;
 
     #[test]
+    fn migration_keeps_the_first_grant_for_each_legacy_model() {
+        let (_, dir) = temp_store();
+        let path = dir.join("keys.json");
+        let (_, mut legacy) = new_key("guest", Scope::Share, Class::Low).unwrap();
+        legacy.models = vec![
+            ShareModel {
+                id: "chat".into(),
+                class: Class::Low,
+            },
+            ShareModel {
+                id: "other".into(),
+                class: Class::Normal,
+            },
+            ShareModel {
+                id: "chat".into(),
+                class: Class::Normal,
+            },
+        ];
+        let expected = legacy_grants(legacy.models[..2].to_vec());
+        let person = legacy.id.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&[legacy]).unwrap()).unwrap();
+        let mut store = KeyStore::open(&path).unwrap();
+        store.create("other key", Scope::Infer).unwrap();
+        let saved = KeyStore::open(&path).unwrap();
+        let grants = &saved.person(&person).unwrap().grants;
+        assert_eq!(grants, &expected);
+        validate_grants(grants).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restoring_an_invite_skips_a_revoked_person() {
+        let (mut store, dir) = temp_store();
+        let invite = store
+            .issue_invite(
+                "guest",
+                vec![],
+                "https://share.example.invalid".into(),
+                "host",
+            )
+            .unwrap();
+        let claim = store.claim_invite(&invite.code).unwrap();
+        let path = dir.join("keys.json");
+        let mut revoker = KeyStore::open(&path).unwrap();
+        revoker.revoke_share(&claim.person_id, None).unwrap();
+        store.restore_invite(claim).unwrap();
+        assert!(KeyStore::open(&path).unwrap().data.invites.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn finishing_a_device_revoke_after_full_revocation_is_already_done() {
         let (mut device_store, dir) = temp_store();
         let secret = device_store
@@ -825,6 +895,67 @@ mod tests {
         assert_eq!(
             saved.verify(&secret).unwrap().last_seen,
             Some(start + MINUTE - 1)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_usage_folds_oldest_minutes_without_losing_grant_counts() {
+        let (mut store, dir) = temp_store();
+        let secret = store
+            .create_share(
+                "guest",
+                vec![ShareModel {
+                    id: "chat".into(),
+                    class: Class::Low,
+                }],
+            )
+            .unwrap();
+        let device = store.verify(&secret).unwrap().id.clone();
+        let grant = store.person(&device).unwrap().grants(|_| false).remove(0);
+        let role = ShareGrant {
+            kind: GrantKind::Role,
+            ..grant.clone()
+        };
+        let lock = dir.join("keys.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        let start = now() / MINUTE * MINUTE;
+        let minutes = MAX_PENDING_MINUTES as u64 + 2;
+        for offset in 0..minutes {
+            let at = start + offset * MINUTE;
+            assert!(matches!(
+                store.seen_at(&device, Some(&grant), at),
+                Err(KeyError::Io(_))
+            ));
+            if offset < 2 {
+                assert!(matches!(
+                    store.seen_at(&device, Some(&role), at),
+                    Err(KeyError::Io(_))
+                ));
+            }
+        }
+
+        let counts = &store.pending_seen[&device].counts;
+        assert_eq!(counts.len(), MAX_PENDING_MINUTES);
+        let (oldest_at, oldest) = counts.first_key_value().unwrap();
+        assert_eq!(*oldest_at, start + 2 * MINUTE);
+        assert_eq!(oldest[&(grant.kind, grant.id)], 3);
+        assert_eq!(oldest[&(role.kind, role.id)], 2);
+
+        std::fs::remove_dir(&lock).unwrap();
+        store.flush_seen_at(start + minutes * MINUTE, true).unwrap();
+        let saved = KeyStore::open(&dir.join("keys.json")).unwrap();
+        let totals: HashMap<_, u64> = saved
+            .person(&device)
+            .unwrap()
+            .usage
+            .iter()
+            .map(|usage| (usage.kind, usage.counts.values().sum()))
+            .collect();
+        assert_eq!(
+            totals,
+            HashMap::from([(GrantKind::Model, minutes), (GrantKind::Role, 2)])
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

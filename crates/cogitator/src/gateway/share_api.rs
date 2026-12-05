@@ -280,7 +280,7 @@ pub(super) async fn redeem(State(state): State<AppState>, req: Request) -> Respo
             Ok(token) => token,
             Err(()) => {
                 restore_invite(&mut store, claim);
-                return Err(());
+                return Err(unavailable());
             }
         };
         let token_id = token.as_ref().map(|token| token.id.clone());
@@ -290,13 +290,18 @@ pub(super) async fn redeem(State(state): State<AppState>, req: Request) -> Respo
                 if let (Some(client), Some(token)) = (tokens, token)
                     && client.delete(&token.id).await.is_err()
                 {
-                    tracing::warn!("could not clean up an unpaired Cloudflare service token");
+                    tracing::error!(token_id = %token.id, "could not clean up an unpaired Cloudflare service token");
+                    return Err(error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "share_unavailable",
+                        "device setup failed and the owner must issue a new invite",
+                    ));
                 }
                 restore_invite(&mut store, claim);
-                return Err(());
+                return Err(unavailable());
             }
         };
-        let person = store.person(&claim.person_id).ok_or(())?;
+        let person = store.person(&claim.person_id).ok_or_else(unavailable)?;
         Ok(Redeemed {
             cogitator_share: 2,
             url: claim.url,
@@ -309,7 +314,8 @@ pub(super) async fn redeem(State(state): State<AppState>, req: Request) -> Respo
     });
     match task.await {
         Ok(Ok(redeemed)) => no_store(redeemed),
-        _ => unavailable(),
+        Ok(Err(response)) => response,
+        Err(_) => unavailable(),
     }
 }
 

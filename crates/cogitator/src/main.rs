@@ -728,7 +728,9 @@ async fn main() -> Result<()> {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
                 loop {
                     interval.tick().await;
-                    usage_state.flush_share_usage(false);
+                    if usage_state.flush_share_usage(false).is_err() {
+                        tracing::warn!("could not flush share usage");
+                    }
                 }
             });
             tracing::info!(listen = %cfg.listen, "cogitator is up");
@@ -741,7 +743,17 @@ async fn main() -> Result<()> {
             .await;
             manager.shutdown().await;
             usage_flusher.abort();
-            state.flush_share_usage(true);
+            let _ = usage_flusher.await;
+            for attempt in 0..=3 {
+                if state.flush_share_usage(true).is_ok() {
+                    break;
+                }
+                if attempt == 3 {
+                    tracing::warn!("could not flush share usage at shutdown");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
             result?;
         }
     }

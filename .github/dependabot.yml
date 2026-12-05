@@ -7,7 +7,7 @@ updates:
   cooldown:
     default-days: 3
   open-pull-requests-limit: 20
-  versioning-strategy: increase
+  versioning-strategy: auto
   groups:
     minor-and-patch:
       update-types:

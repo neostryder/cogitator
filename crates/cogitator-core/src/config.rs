@@ -121,14 +121,14 @@ pub struct MediaConfig {
     #[serde(default = "default_media_startup")]
     pub startup_timeout_secs: u64,
     /// Gentle mode: video memory ComfyUI leaves free for the desktop, in GB (`--reserve-vram`). The default is a first guess
-    /// until the desk measurement sizes it (O-65). Full mode passes no reserve flag, so ComfyUI uses its own small default.
+    /// until the desk measurement sizes it. Full mode passes no reserve flag, so ComfyUI uses its own small default.
     #[serde(default = "default_gentle_reserve")]
     pub reserve_vram_gb: Option<f32>,
     /// Gentle mode: cap on the RAM ComfyUI keeps for models it has moved off the GPU, in GB (`--cache-ram`).
     #[serde(default)]
     pub cache_ram_gb: Option<u32>,
     /// RAM that must stay available, beyond the engine's own `memory_mb`, before ComfyUI is started cold, in MB. A cold load
-    /// pulls the models into RAM, and paging under the desktop is what makes it stutter (D-58).
+    /// pulls the models into RAM, and paging under the desktop is what makes it stutter.
     #[serde(default = "default_media_ram_floor")]
     pub ram_floor_mb: u64,
     /// Seconds a finished job's files are kept before they are deleted.

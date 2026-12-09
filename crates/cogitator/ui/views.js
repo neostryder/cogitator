@@ -504,7 +504,7 @@ function requestFacts(e) {
   const fact = (label, value) => (value === null || value === undefined || value === '' ? null : h('div', { class: 'item' }, h('span', { class: 'label' }, label), h('span', { class: 'v' }, String(value))));
   const answered = e.host && e.model ? `${e.model} on ${e.host}` + (e.position ? `, link ${e.position} of ${e.of}` : '') : 'nothing answered';
   return h('div', { class: 'legend' },
-    fact('Time', stamp(e.at_ms)), fact('Who', e.caller + ' (' + e.class + ' class)'), fact('Through Augur', e.via_augur ? 'yes' : 'no'),
+    fact('Time', stamp(e.at_ms)), fact('Who', e.caller + ' (' + e.class + ' class)'), fact('Orchestrator', e.via_augur ? 'yes' : 'no'),
     fact('Sent by', e.source), fact('Forwarded by', e.forwarded_by), fact('Activity', e.activity + (e.stream ? ', streamed' : '') + (e.structured ? ', structured output' : '')),
     fact('Path', '/v1/' + e.kind), fact('Asked for', e.asked), fact('Answered by', answered), fact('Request size', bytes(e.bytes)),
     fact('HTTP status', e.status), fact('Gateway reason', e.error), fact('Engine said', e.detail), fact('Time to first byte', ms(e.ms)),
@@ -545,7 +545,7 @@ class CabActivity extends View {
     const recent = a.recent.map((e) => h('tr', null,
       h('td', { class: 'mono' }, clock(e.at_ms)),
       h('td', null, e.caller, e.low ? h('span', { class: 'chip quiet', style: 'margin-left:8px' }, 'low') : null,
-        e.via_augur ? h('span', { class: 'chip quiet', style: 'margin-left:8px' }, 'Augur') : null,
+        e.via_augur ? h('span', { class: 'chip quiet', style: 'margin-left:8px' }, 'orchestrator') : null,
         e.source && !e.via_augur ? h('div', { class: 'faint' }, e.source) : null),
       h('td', { class: 'hide-sm' }, e.activity || e.kind, e.structured ? h('span', { class: 'chip quiet', style: 'margin-left:8px' }, 'schema') : null),
       h('td', null, e.asked || '-', e.model ? h('span', { class: 'faint' }, ' -> ' + e.model + (e.host ? ' on ' + e.host : '')) : null),

@@ -3,7 +3,7 @@
 //! A catalog (`data/families.json`) names each model family, the parts it needs (text encoder, VAE) and how to
 //! recognize a file as one of them. From it Cogitator groups installed files into bundles, says what each bundle is
 //! missing, and judges whether a LoRA fits a model. A file it cannot place is "unverified" and is never offered on its
-//! own; a LoRA for another family is refused with a plain reason (D-96, D-98).
+//! own; a LoRA for another family is refused with a plain reason.
 
 use std::path::Path;
 use std::sync::OnceLock;

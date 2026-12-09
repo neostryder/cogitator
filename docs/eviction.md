@@ -2,6 +2,15 @@
 
 When a model has to load and the ledger has no room, Cogitator unloads something else. This page covers what it picks, who is allowed to make it do that, and when a load is turned away instead.
 
+## Contents
+
+- [Essential services](#essential-services).
+- [Preemption](#preemption).
+- [Idle unload](#idle-unload).
+- [The gate](#the-gate).
+- [Pressure from other programs](#pressure-from-other-programs).
+- [Warm engines](#warm-engines).
+
 Only idle engines are candidates. A busy engine stays loaded, with one exception: an interactive request can cut automated work that is mid-request (see Preemption). Resident engines and engines that are already draining are never touched, and elastic engines free nothing because they count zero on the ledger.
 
 Among the idle ones, engines that are not warm go first. Inside each group the less important engine goes first, which means the higher priority number, and a tie goes to whichever was used longest ago. Cogitator stops unloading the moment the new model fits.
@@ -30,7 +39,7 @@ A gated engine on a desktop loads only when the machine can spare it. A load is 
 
 When a load is refused because too little video memory is free, the refusal message names the programs holding the most of it, for example "only 4210 MB of video memory is free and loading needs 8200 MB plus 1019 MB for the desktop (held by other programs: dwm.exe 2100 MB, chrome.exe 1600 MB, process 99 150 MB)". The list has at most four programs, largest first. Several processes of one program, such as a browser, are added up under one name, a program holding under 100 MB is left out, and a process whose name cannot be found is shown as "process <pid>". Cogitator itself and every process it started are left out, because the ledger can unload those engines, so the list covers everything else. The gate status (`GET /v1/cogitator/gate`) carries the same list as `vram_holders`, an array of `{name, mb}`, and omits the field when the list is empty. The list is read on demand, only to explain a refusal, and is reused for 5 seconds. It is Windows only for now. Windows does not report per-process video memory through NVML, so Cogitator reads the system's "GPU Process Memory" performance counters, which give the dedicated usage of each process. On macOS and Linux the list is empty and the refusal message is unchanged.
 
-To make a program outside Cogitator that holds video memory, such as a Laya server, give that memory back when a load needs it, list the program's yield URL in `yield_urls` in the `[gate]` table, for example `yield_urls = ["http://127.0.0.1:8010/yield"]`. The list is empty by default. When a load would be refused only because too little video memory is free, Cogitator sends an empty POST to each listed URL, and each server is expected to unload its models at once and load them again on its next request. Cogitator then checks the gate every half second for about five seconds and loads if the memory came back. If the memory stays in use, the load is refused as before. Each URL is asked at most once every 15 seconds. If a server is down, times out after 3 seconds, or answers with an error, Cogitator skips it and the refusal stands. Background callers never trigger the POST because they evict nothing.
+When a program outside Cogitator holds video memory and can give it back, list that program's yield URL in `yield_urls` in the `[gate]` table, for example `yield_urls = ["http://127.0.0.1:8090/yield"]`. The list is empty by default. When a load would be refused only because too little video memory is free, Cogitator sends an empty POST to each listed URL, and each server is expected to unload its models at once and load them again on its next request. Cogitator then checks the gate every half second for about five seconds and loads if the memory came back. If the memory stays in use, the load is refused as before. Each URL is asked at most once every 15 seconds. If a server is down, times out after 3 seconds, or answers with an error, Cogitator skips it and the refusal stands. Background callers never trigger the POST because they evict nothing.
 
 A refused request moves to the next chain member. While a game runs or a pause holds, a watcher also unloads idle gated engines, and with `notify` on it shows a notice if the person comes back while one is still loaded. A machine set up with `cogitator init --gated` gates every engine, so a game empties its GPU and the machine leaves the fleet roster until the game exits.
 

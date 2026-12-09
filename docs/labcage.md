@@ -1,12 +1,25 @@
 # Running edited-weights models in the labcage
 
-`tools/labcage/labcage.sh` runs a sandbox for agent runs that use abliterated (safety-edited) models for defensive security research on the owner's own apps. It works with podman or docker and uses podman when both are installed. It has been tested on Windows with Docker Desktop (WSL2 backend) and on Bazzite (Fedora, rootless podman 6, SELinux).
+`tools/labcage/labcage.sh` runs a sandbox for agent runs that use abliterated (safety-edited) models for defensive security research on apps you run. It works with podman or docker and uses podman when both are installed. It has been tested on Windows with Docker Desktop (WSL2 backend) and on Bazzite (Fedora, rootless podman 6, SELinux).
 
 An abliterated model has had its refusal behavior edited out of the weights, so its output is treated as untrusted. Nothing screens what such a model writes or runs, and the container is the control.
 
+## Contents
+
+- [Engines](#engines).
+- [Commands](#commands).
+- [Containers](#containers).
+- [The key](#the-key).
+- [Scope](#scope).
+- [Agent image](#agent-image).
+- [Verify](#verify).
+- [Environment variables](#environment-variables).
+- [Limits](#limits).
+- [Platform notes](#platform-notes).
+
 ## Engines
 
-The labcage uses `qwen3.5-9b-abliterated` (Qwen3.5 9B, Q5_K_M) on every host that has it, and `gemma-4-12b-heretic` (Gemma 4 12B, Q4_K_M) on bazzite. Both are gated engines in the `lab-agent` role, whose chain tries qwen3.5-9b-abliterated first and then a Gemma fallback. The agent reaches them only through the Cogitator gateway, like any other role. Their `uses` list names only chat, code, and lab-agent, so no other role picks them up by accident.
+`labcage.sh up` defaults to the role name `lab-agent`. Point that role at the edited-weights models you want the cage to use, and keep those engines gated. The agent reaches them only through the Cogitator gateway, like any other role. Limit each model's `uses` list to the roles the cage should call, so another role does not pick the model up by accident.
 
 ## Commands
 
@@ -22,7 +35,7 @@ Running `up` creates a key with `cogitator keys new lab-<date>-<time> --scope in
 
 ## Scope
 
-`tools/labcage/scope.txt` holds one `host:port` line per allowed target. The proxy allows exactly those pairs and denies everything else, including other hosts and the same host on other ports. The helpers `scan` (Nuclei 3.11.1 with a pinned clone of the nuclei-templates repo) and `pwbrowse` (Playwright 1.65.0 Chromium) refuse any target that is not in the file, so the scope is checked twice. `host.docker.internal` means the machine the cage runs on, so `host.docker.internal:8080` is `localhost:8080` on that machine. Add only apps the owner runs, and run `up` again after editing the file. The shipped file has no active entries.
+`tools/labcage/scope.txt` holds one `host:port` line per allowed target. The proxy allows exactly those pairs and denies everything else, including other hosts and the same host on other ports. The helpers `scan` (Nuclei 3.11.1 with a pinned clone of the nuclei-templates repo) and `pwbrowse` (Playwright 1.65.0 Chromium) refuse any target that is not in the file, so the scope is checked twice. `host.docker.internal` means the machine the cage runs on, so `host.docker.internal:8080` is `localhost:8080` on that machine. Add only apps you run, and run `up` again after editing the file. The shipped file has no active entries.
 
 ## Agent image
 
@@ -38,7 +51,7 @@ The agent image is node 24 on Debian bookworm slim with OpenCode 1.19.5 (MIT) as
 
 ## Limits
 
-The cage controls what the agent can reach. It does not control what the agent writes inside its work folder, `tools/labcage/work`, which is mounted at /work. Anything an edited model produces is untrusted and has to be read before it is used anywhere else. The proxy does not inspect HTTPS contents and allows or denies only by host and port. Scanning is for apps the owner runs only.
+The cage controls what the agent can reach. It does not control what the agent writes inside its work folder, `tools/labcage/work`, which is mounted at /work. Anything an edited model produces is untrusted and has to be read before it is used anywhere else. The proxy does not inspect HTTPS contents and allows or denies only by host and port. Scan only apps you run.
 
 ## Platform notes
 

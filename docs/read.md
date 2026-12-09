@@ -1,6 +1,16 @@
 # Reading page and region images
 
-`POST /v1/cogitator/read` turns page and region images into Markdown text, with a confidence score and a list of the lines where readers disagree. Cogitator handles only the model side of document reading. It reads no PDF text layer and has no PDF dependency. The calling tool (a PDF viewer, media player, vault manager, or similar) reads the text layer where one exists, renders the remaining pages and embedded images to image files, cuts pages into text, table, and figure regions if it can, and sends each page or region to Cogitator.
+`POST /v1/cogitator/read` turns page and region images into Markdown text, with a confidence score and a list of the lines where readers disagree.
+
+## Contents
+
+- [Request](#request).
+- [Reply](#reply).
+- [Effort levels](#effort-levels).
+- [Roles](#roles).
+- [What the callers do](#what-the-callers-do).
+
+Cogitator handles only the model side of document reading. It reads no PDF text layer and has no PDF dependency. The calling tool (a PDF viewer, media player, vault manager, or similar) reads the text layer where one exists, renders the remaining pages and embedded images to image files, cuts pages into text, table, and figure regions if it can, and sends each page or region to Cogitator.
 
 ## Request
 
@@ -75,7 +85,7 @@ When more than one reader runs, the merge keeps the lead reader's text and has e
 
 A reply fails the plausibility check when it is empty or under three characters, or, for a table, when it has fewer than three pipe rows or rows of different widths.
 
-These figures come from Alpha on the dense-and-figures bench suite. The suite has four pages: a 36-row small-print table, a 28 by 9 price grid in very small print, a bar chart page, and a line and pie chart page. Scores compare the merged text against the expected text.
+These figures come from one desktop run of the dense-and-figures bench suite. The suite has four pages: a 36-row small-print table, a 28 by 9 price grid in very small print, a bar chart page, and a line and pie chart page. Scores compare the merged text against the expected text. The numbers are that run, not a guarantee for every machine.
 
 | Effort | table_f1 | similarity | Time |
 |---|---|---|---|
@@ -95,7 +105,7 @@ cogitator bench run dense-and-figures --model <effort> --runner read --dir bench
 
 The endpoint uses four roles from `cogitator.toml`:
 
-| Role | Job | On Alpha |
+| Role | Job | Model on that run |
 |---|---|---|
 | `read-fast` | Small vision model, first reader at every effort. | LFM3-VL-2B |
 | `ocr` | Careful reader. Runs on failed checks in `balanced` and on every region in `thorough`. | Unlimited-OCR-2 |

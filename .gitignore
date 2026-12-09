@@ -7,3 +7,24 @@ tools/labcage/work/
 __pycache__/
 *.pyc
 .cargo/
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+CLAUDE.local.md
+*.local.*
+
+# Private notes that do not belong in a public tree
+plans/
+notes/
+scratch/
+_outbox/
+
+# Databases, logs, and editor files
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.DS_Store
+Thumbs.db

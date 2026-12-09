@@ -7,6 +7,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
+description = "Local model host that serves engines on demand, routes by role, and shares capacity across machines."
+repository = "https://github.com/neostryder/cogitator"
 publish = false
 
 # RSA key generation in the Access sign-in tests is far too slow unoptimized.

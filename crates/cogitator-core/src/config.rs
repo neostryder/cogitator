@@ -64,7 +64,7 @@ pub struct CloudflareConfig {
 /// Cloudflare Access sign-in for people. Machines keep using keys.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AccessConfig {
-    /// The Zero Trust team domain, such as `rpgm.cloudflareaccess.com`.
+    /// The Zero Trust team domain, such as `example.cloudflareaccess.com`.
     pub team_domain: String,
     /// One audience tag or a list of tags for the Access applications this gateway trusts.
     pub aud: AccessAudience,
@@ -621,7 +621,7 @@ pub struct RegisterTemplate {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PeerConfig {
     pub name: String,
-    /// Base address of the peer's gateway, for example `http://192.168.2.154:8470`. Leave it out when `urls` lists the addresses.
+    /// Base address of the peer's gateway, for example `http://192.0.2.154:8470`. Leave it out when `urls` lists the addresses.
     #[serde(default)]
     pub url: String,
     /// More addresses for the same peer, tried in order after `url`. The first one that answers is used, so a machine with two
@@ -1077,9 +1077,9 @@ memory_mb = 100
     #[test]
     fn engine_backups_default_empty_and_accept_peer_model_names() {
         assert!(engine_with("").backups.is_empty());
-        let mut cfg: Config = toml::from_str(&format!("data_dir = \"d\"\nname = \"eru\"\n{BILBO}")).unwrap();
-        let e = engine_with("backups = [\"e@bilbo\", \"smaller@bilbo\", \"smallest@bilbo\"]");
-        assert_eq!(e.backups, vec!["e@bilbo", "smaller@bilbo", "smallest@bilbo"]);
+        let mut cfg: Config = toml::from_str(&format!("data_dir = \"d\"\nname = \"alpha\"\n{BRAVO}")).unwrap();
+        let e = engine_with("backups = [\"e@bravo\", \"smaller@bravo\", \"smallest@bravo\"]");
+        assert_eq!(e.backups, vec!["e@bravo", "smaller@bravo", "smallest@bravo"]);
         cfg.engines.push(e);
         assert!(cfg.validate().is_ok(), "more than two backups are accepted");
     }
@@ -1093,9 +1093,9 @@ memory_mb = 100
 
     #[test]
     fn engine_backups_reject_unknown_peers_local_nodes_and_nested_hops() {
-        let mut cfg: Config = toml::from_str(&format!("data_dir = \"d\"\nname = \"eru\"\n{BILBO}")).unwrap();
+        let mut cfg: Config = toml::from_str(&format!("data_dir = \"d\"\nname = \"alpha\"\n{BRAVO}")).unwrap();
         cfg.engines.push(engine_with(""));
-        for (member, message) in [("e@missing", "unknown peer missing"), ("e@eru", "local node"), ("e", "model@peer"), ("e@", "model@peer"), ("@bilbo", "model@peer"), ("e@eru@bilbo", "exactly one peer")] {
+        for (member, message) in [("e@missing", "unknown peer missing"), ("e@alpha", "local node"), ("e", "model@peer"), ("e@", "model@peer"), ("@bravo", "model@peer"), ("e@alpha@bravo", "exactly one peer")] {
             cfg.engines[0].backups = vec![member.into()];
             let error = cfg.validate().unwrap_err().to_string();
             assert!(error.contains(message), "{member}: {error}");
@@ -1104,7 +1104,7 @@ memory_mb = 100
 
     #[test]
     fn spread_timeout_defaults_to_120_and_validates_its_bounds() {
-        let mut cfg: Config = toml::from_str(&format!("data_dir = \"d\"\n{BILBO}\n[[roles]]\nname = \"embed\"\nchain = [\"vectors@bilbo\"]\nspread = true\n")).unwrap();
+        let mut cfg: Config = toml::from_str(&format!("data_dir = \"d\"\n{BRAVO}\n[[roles]]\nname = \"embed\"\nchain = [\"vectors@bravo\"]\nspread = true\n")).unwrap();
         assert_eq!(cfg.roles[0].spread_timeout_secs, 120);
         assert!(!cfg.roles[0].trust_unhashed);
         for seconds in [1, 120, 3600] {
@@ -1115,7 +1115,7 @@ memory_mb = 100
             cfg.roles[0].spread_timeout_secs = seconds;
             assert!(cfg.validate().unwrap_err().to_string().contains("spread_timeout_secs must be between 1 and 3600"));
         }
-        let role: RoleConfig = toml::from_str("name = 'embed'\nchain = ['vectors@bilbo']\nspread_timeout_secs = 7\ntrust_unhashed = true").unwrap();
+        let role: RoleConfig = toml::from_str("name = 'embed'\nchain = ['vectors@bravo']\nspread_timeout_secs = 7\ntrust_unhashed = true").unwrap();
         assert_eq!(role.spread_timeout_secs, 7);
         assert!(role.trust_unhashed);
     }
@@ -1334,7 +1334,7 @@ data_dir = \"d\"
         let text = format!(
             "listen = \"127.0.0.1:1\"
 data_dir = \"d\"
-name = \"eru\"
+name = \"alpha\"
 {peers}
 [[roles]]
 name = \"main\"
@@ -1348,33 +1348,33 @@ chain = [{chain}]
     fn a_peer_may_list_several_addresses_and_needs_at_least_one() {
         let two = "[[peers]]
 name = \"bazzite\"
-urls = [\"http://192.168.2.60:8470\", \"http://192.168.2.28:8470/\"]
+urls = [\"http://192.0.2.60:8470\", \"http://198.51.100.28:8470/\"]
 ";
         assert!(fleet("\"gemma@bazzite\"", two).is_ok());
         let both = "[[peers]]
 name = \"bazzite\"
-url = \"http://192.168.2.60:8470\"
-urls = [\"http://192.168.2.28:8470\"]
+url = \"http://192.0.2.60:8470\"
+urls = [\"http://198.51.100.28:8470\"]
 ";
         assert!(fleet("\"gemma@bazzite\"", both).is_ok());
         let cfg: Config = toml::from_str(&format!("listen = \"127.0.0.1:1\"
 data_dir = \"d\"
 {both}")).unwrap();
-        assert_eq!(cfg.peers[0].addresses(), vec!["http://192.168.2.60:8470", "http://192.168.2.28:8470"]);
+        assert_eq!(cfg.peers[0].addresses(), vec!["http://192.0.2.60:8470", "http://198.51.100.28:8470"]);
         let none = "[[peers]]
 name = \"bazzite\"
 ";
         assert!(fleet("\"gemma@bazzite\"", none).is_err());
         let bad = "[[peers]]
 name = \"bazzite\"
-urls = [\"http://192.168.2.60:8470\", \"192.168.2.28:8470\"]
+urls = [\"http://192.0.2.60:8470\", \"198.51.100.28:8470\"]
 ";
         assert!(fleet("\"gemma@bazzite\"", bad).is_err());
     }
 
-    const BILBO: &str = "[[peers]]
-name = \"bilbo\"
-url = \"http://192.168.2.154:8470\"
+    const BRAVO: &str = "[[peers]]
+name = \"bravo\"
+url = \"http://192.0.2.154:8470\"
 ";
 
     fn sd_config(extra: &str) -> Config {
@@ -1477,23 +1477,23 @@ memory_mb = 1
 
     #[test]
     fn a_role_may_name_a_model_on_a_declared_peer() {
-        assert!(fleet("\"gemma@bilbo\"", BILBO).is_ok());
-        assert_eq!(split_member("gemma@bilbo"), ("gemma", Some("bilbo")));
+        assert!(fleet("\"gemma@bravo\"", BRAVO).is_ok());
+        assert_eq!(split_member("gemma@bravo"), ("gemma", Some("bravo")));
         assert_eq!(split_member("gemma"), ("gemma", None));
     }
 
     #[test]
     fn a_member_on_an_undeclared_peer_or_a_bad_peer_is_refused() {
-        assert!(fleet("\"gemma@gamemaster\"", BILBO).is_err());
-        assert!(fleet("\"gemma@bilbo\"", "[[peers]]
-name = \"bilbo\"
-url = \"192.168.2.154\"
+        assert!(fleet("\"gemma@charlie\"", BRAVO).is_err());
+        assert!(fleet("\"gemma@bravo\"", "[[peers]]
+name = \"bravo\"
+url = \"192.0.2.154\"
 ").is_err());
-        assert!(fleet("\"gemma@eru\"", "[[peers]]
-name = \"eru\"
+        assert!(fleet("\"gemma@alpha\"", "[[peers]]
+name = \"alpha\"
 url = \"http://x:1\"
 ").is_err());
-        let twice = format!("{BILBO}{BILBO}");
-        assert!(fleet("\"gemma@bilbo\"", &twice).is_err());
+        let twice = format!("{BRAVO}{BRAVO}");
+        assert!(fleet("\"gemma@bravo\"", &twice).is_err());
     }
 }

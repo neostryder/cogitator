@@ -82,12 +82,12 @@ async function copy(text) {
 const FIXTURE = {
   shares: {
     shares: [
-      { id: 'p1', name: 'nate', devices: [{ id: 'd1', name: 'nate-laptop', created: 1790000000, last_seen: Date.now() / 1000 - 600, revoked: false }, { id: 'd2', name: 'old-box', created: 1780000000, last_seen: null, revoked: true }], grants: [{ id: 'summarize', kind: 'role', class: 'low' }, { id: 'gemma-4-12b', kind: 'model', class: 'normal' }], usage: [{ id: 'summarize', kind: 'role', last_24h: 42, last_7d: 310 }, { id: 'gemma-4-12b', kind: 'model', last_24h: 3, last_7d: 19 }] },
+      { id: 'p1', name: 'guest', devices: [{ id: 'd1', name: 'guest-laptop', created: 1790000000, last_seen: Date.now() / 1000 - 600, revoked: false }, { id: 'd2', name: 'old-box', created: 1780000000, last_seen: null, revoked: true }], grants: [{ id: 'summarize', kind: 'role', class: 'low' }, { id: 'gemma-4-12b', kind: 'model', class: 'normal' }], usage: [{ id: 'summarize', kind: 'role', last_24h: 42, last_7d: 310 }, { id: 'gemma-4-12b', kind: 'model', last_24h: 3, last_7d: 19 }] },
       { id: 'p2', name: 'jack', devices: [], grants: [{ id: 'describe', kind: 'role', class: 'low' }], usage: [{ id: 'describe', kind: 'role', last_24h: 0, last_7d: 0 }] },
     ],
     grantable: { roles: ['describe', 'summarize', 'embed'], models: ['gemma-4-12b', 'qwen3.5-9b'] },
   },
-  requests: { requests: [{ id: 'r1', person_id: 'p1', person: 'nate', want: 'qwen3.5-9b', note: 'For the long-context tests.', state: 'pending', owner_note: null, grant: null, created: Date.now() / 1000 - 3600, decided_at: null }] },
+  requests: { requests: [{ id: 'r1', person_id: 'p1', person: 'guest', want: 'qwen3.5-9b', note: 'For the long-context tests.', state: 'pending', owner_note: null, grant: null, created: Date.now() / 1000 - 3600, decided_at: null }] },
 };
 
 async function call(path, opts) {

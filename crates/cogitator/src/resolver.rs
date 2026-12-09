@@ -953,16 +953,16 @@ Qwen3 is a family of models. See the [docs](https://example.com) and [more](http
     fn picks_the_best_fit_per_machine_and_explains() {
         let (v, mm) = variants_of(&tree(), "text");
         let hosts = vec![
-            HostBudget { name: "eru".into(), up: true, budget_mb: 7000, free_mb: 2400, loaded: Some(vec![cogitator_core::ledger::Entry { id: "chat".into(), mb: 4600, priority: 1, last_used: 0, in_flight: 0, interactive_in_flight: 0, resident: false, warm: false, draining: false }]), ..Default::default() },
+            HostBudget { name: "alpha".into(), up: true, budget_mb: 7000, free_mb: 2400, loaded: Some(vec![cogitator_core::ledger::Entry { id: "chat".into(), mb: 4600, priority: 1, last_used: 0, in_flight: 0, interactive_in_flight: 0, resident: false, warm: false, draining: false }]), ..Default::default() },
             HostBudget { name: "big".into(), up: true, budget_mb: 20000, free_mb: 20000, ..Default::default() },
             HostBudget { name: "tiny".into(), up: true, budget_mb: 1000, free_mb: 1000, ..Default::default() },
             HostBudget { name: "off".into(), up: false, budget_mb: 0, free_mb: 0, ..Default::default() },
         ];
         let p = pick_for_hosts(&v, &hosts, "text", mm.is_some());
-        let eru = p[0].pick.as_ref().unwrap();
-        assert_eq!(eru.quant, "UD-Q4_K_XL", "Q8_0 needs about 7073 MB with its projector and the 1.15x allowance, over 7000; UD-Q4 is the best that fits");
-        assert!(!eru.fits_now && eru.reason.contains("loading it would unload chat"), "{}", eru.reason);
-        assert!(eru.reason.contains("the next one up"), "{}", eru.reason);
+        let alpha = p[0].pick.as_ref().unwrap();
+        assert_eq!(alpha.quant, "UD-Q4_K_XL", "Q8_0 needs about 7073 MB with its projector and the 1.15x allowance, over 7000; UD-Q4 is the best that fits");
+        assert!(!alpha.fits_now && alpha.reason.contains("loading it would unload chat"), "{}", alpha.reason);
+        assert!(alpha.reason.contains("the next one up"), "{}", alpha.reason);
         assert_eq!(p[1].pick.as_ref().unwrap().quant, "BF16");
         assert!(p[1].pick.as_ref().unwrap().fits_now);
         assert!(p[2].pick.is_none() && p[2].note.as_ref().unwrap().contains("smallest"));

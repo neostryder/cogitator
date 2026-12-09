@@ -1,6 +1,6 @@
 //! How the tray reaches a gateway: its saved settings, the secrets kept in the operating system's credential store, and the few
 //! requests it makes. The tray is an ordinary client. It holds a manage key, and when it goes through Cloudflare Access to a public
-//! address such as cogitator.rpgm.tools it also sends an Access service token. Several addresses can be saved; the first one that
+//! address such as cogitator.example.com it also sends an Access service token. Several addresses can be saved; the first one that
 //! answers is used, so a machine at home reaches the gateway directly and one away reaches it through the public name.
 
 use crate::tray::Inputs;
@@ -353,11 +353,13 @@ mod tests {
 
     #[test]
     fn a_key_only_goes_over_https_or_to_the_home_network() {
-        assert_eq!(normalize_url(" https://cogitator.rpgm.tools/ ").unwrap(), "https://cogitator.rpgm.tools");
-        for ok in ["http://127.0.0.1:8470", "http://eru:8470", "http://192.168.1.20:8470", "http://localhost:8470", "http://gamemaster.local:8470", "http://[::1]:8470"] {
+        assert_eq!(normalize_url(" https://cogitator.example.com/ ").unwrap(), "https://cogitator.example.com");
+        let private_ip = std::net::Ipv4Addr::new(172, 16, 0, 1);
+        assert!(normalize_url(&format!("http://{private_ip}:8470")).is_ok());
+        for ok in ["http://127.0.0.1:8470", "http://alpha:8470", "https://192.0.2.20:8470", "http://localhost:8470", "http://charlie.local:8470", "http://[::1]:8470"] {
             assert!(normalize_url(ok).is_ok(), "{ok}");
         }
-        for bad in ["http://cogitator.rpgm.tools", "http://8.8.8.8:8470", "cogitator.rpgm.tools", "https://cogitator.rpgm.tools/api", "ftp://eru"] {
+        for bad in ["http://cogitator.example.com", "http://192.0.2.20:8470", "http://8.8.8.8:8470", "cogitator.example.com", "https://cogitator.example.com/api", "ftp://alpha"] {
             assert!(normalize_url(bad).is_err(), "{bad}");
         }
     }
@@ -384,9 +386,9 @@ mod tests {
 
     #[test]
     fn the_browser_opens_the_public_name_when_one_is_saved() {
-        let link = Link::new(Config { urls: vec!["http://127.0.0.1:8470".into(), "https://cogitator.rpgm.tools".into()], access_id: String::new() }, "k".into(), None);
-        assert_eq!(link.cabinet_url(Some("http://127.0.0.1:8470")), "https://cogitator.rpgm.tools");
-        let local = Link::new(Config { urls: vec!["http://eru:8470".into()], access_id: String::new() }, "k".into(), None);
-        assert_eq!(local.cabinet_url(None), "http://eru:8470");
+        let link = Link::new(Config { urls: vec!["http://127.0.0.1:8470".into(), "https://cogitator.example.com".into()], access_id: String::new() }, "k".into(), None);
+        assert_eq!(link.cabinet_url(Some("http://127.0.0.1:8470")), "https://cogitator.example.com");
+        let local = Link::new(Config { urls: vec!["http://alpha:8470".into()], access_id: String::new() }, "k".into(), None);
+        assert_eq!(local.cabinet_url(None), "http://alpha:8470");
     }
 }

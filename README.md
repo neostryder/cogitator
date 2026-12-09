@@ -48,7 +48,7 @@ Invalid images, empty or missing `images`, more than 4 inputs, and `images` on a
 
 ## Reading further
 
-- [Fleet](docs/fleet.md): the machines, peers, roles, and what happens when a link in a chain fails.
+- [Fleet](docs/fleet.md): peers, roles, and what happens when a link in a chain fails.
 - [Job ledger](docs/job-ledger.md): the durable metadata feed that records requests, media jobs, model operations, installs, and downloads.
 - [Balancing](docs/balancing.md): how requests are spread and how callers are ranked.
 - [Eviction](docs/eviction.md): what gets unloaded, in what order, and the gate rules.
@@ -62,3 +62,7 @@ Invalid images, empty or missing `images`, more than 4 inputs, and `images` on a
 - The Activity request log is held in memory, while the job ledger survives a restart.
 - The tray has no macOS menu bar version.
 - Laya holds about 5.9 GB outside the gate.
+
+## License
+
+Cogitator is licensed under the Apache License 2.0. See [LICENSE](LICENSE).

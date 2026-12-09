@@ -36,4 +36,4 @@ Send POST /v1/audio/speech with the JSON body `{"input": "...", "voice": "af_hea
 
 ## Limits
 
-paradee speaks only English and offers four voices, with no voice cloning. The server handles one request at a time. The figures below come from one run of the tts-roundtrip suite on Eru, an RTX 5080 desktop. The word error rate was 0.074, measured as the share of words wrong after another model transcribed the audio. Once warm, the engine took about 0.015 times real time per input. The first call is slower.
+paradee speaks only English and offers four voices, with no voice cloning. The server handles one request at a time. The figures below come from one run of the tts-roundtrip suite on Alpha, an RTX 5080 desktop. The word error rate was 0.074, measured as the share of words wrong after another model transcribed the audio. Once warm, the engine took about 0.015 times real time per input. The first call is slower.

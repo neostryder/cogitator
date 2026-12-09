@@ -1,15 +1,17 @@
 COGITATOR BOX SETUP (Bazzite)
 
-This drive adds an account called claude that logs in by SSH key only, and starts the SSH server. It changes no passwords and leaves games and files alone. If a line on screen starts with STOP, do not restart: photograph the screen and get help.
+This drive adds an account called cogitator that logs in by SSH key only, and starts the SSH server. It changes no passwords and leaves games and files alone. If a line on screen starts with STOP, do not restart: photograph the screen and get help.
 
 Keep the thumb drive (label COGITATOR) plugged into the Bazzite box, and use a regular USB keyboard.
+
+Replace YOUR_LAN_CIDR in the setup command with the local IPv4 subnet in CIDR notation.
 
 PATH A works if anyone knows the main account's password. Otherwise use PATH B.
 
 PATH A
 
 1. Log in on the Bazzite box and open Konsole, the terminal app.
-2. Type sudo bash "$(findmnt -n -o TARGET -S LABEL=COGITATOR)/setup.sh" and press Enter. Enter the main account's password when asked.
+2. Type sudo LAN=YOUR_LAN_CIDR bash "$(findmnt -n -o TARGET -S LABEL=COGITATOR)/setup.sh" and press Enter. Enter the main account's password when asked.
 3. When the screen says DONE, restart the box from the normal menu. It should come back to the login screen.
 
 PATH B
@@ -19,7 +21,7 @@ PATH B
 3. A prompt for a disk password, or for a GRUB username and password, means stop and get help.
 4. Press e to edit the entry, then press Down until the cursor sits on the line that starts with linux. It wraps over several rows. Press End to jump to its very end.
 5. Type a space and then init=/bin/bash. Press Ctrl+X to boot. A prompt like bash-5.3# appears after a moment, and one press of Enter helps if the screen is full of text.
-6. The main disk is read-only here, so the drive gets mounted under /dev, which is writable. Type mkdir /dev/u and press Enter, then mount LABEL=COGITATOR /dev/u and Enter, then bash /dev/u/setup.sh and Enter.
+6. The main disk is read-only here, so the drive gets mounted under /dev, which is writable. Type mkdir /dev/u and press Enter, then mount LABEL=COGITATOR /dev/u and Enter, then LAN=YOUR_LAN_CIDR bash /dev/u/setup.sh and Enter.
 7. If mount cannot find the label, type cat /proc/partitions, look for the roughly 14 GB drive (sdb1 or sda1, for example), and use that name in place of LABEL=COGITATOR, as in mount /dev/sdb1 /dev/u.
 8. When the screen says DONE, type sync and press Enter, then type /sbin/reboot -ff and press Enter. A STOP line instead means do not restart: photograph the screen and get help.
 9. Let the box boot normally and wait for the login screen.

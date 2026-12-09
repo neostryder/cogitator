@@ -2,7 +2,7 @@
 //! public cabinet, through Cloudflare Access) and shows the fleet in the notification area, so it runs on any machine, starts at
 //! login, and keeps going when a gateway restarts.
 //!
-//!   cogitator-tray setup --url http://127.0.0.1:8470 --url https://cogitator.rpgm.tools --access-id <client id>
+//!   cogitator-tray setup --url http://127.0.0.1:8470 --url https://cogitator.example.com --access-id <client id>
 //!   cogitator-tray status       reads the fleet once and prints what the icon would show
 //!   cogitator-tray install      copies the program to the per-user folder, starts it at login, and starts it now
 //!   cogitator-tray uninstall    stops starting it at login

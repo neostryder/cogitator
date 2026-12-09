@@ -2105,35 +2105,35 @@ async fn a_peer_with_a_dead_first_address_is_reached_on_the_next_one() {
     far.finish().await;
 }
 
-/// A front-door machine whose first link is a dead peer (Eru is down), with two live peers behind it. A burst of requests
+/// A front-door machine whose first link is a dead peer (Alpha is down), with two live peers behind it. A burst of requests
 /// at once must all be answered by the first live link, and when that machine goes away too the next one takes over.
 #[tokio::test]
 async fn a_burst_is_answered_through_the_remaining_peers_when_the_first_machine_is_down() {
-    let bilbo = node("stress-bilbo", "bilbo", vec![engine("beta", 2000, 1, 600)], vec![], vec![]).await;
+    let bravo = node("stress-bravo", "bravo", vec![engine("beta", 2000, 1, 600)], vec![], vec![]).await;
     let bazzite = node("stress-bazzite", "bazzite", vec![engine("gamma", 2000, 1, 600)], vec![], vec![]).await;
-    let eru = cogitator_core::config::PeerConfig { name: "eru".into(), url: format!("http://127.0.0.1:{}", free_port()), urls: Vec::new(), key: Some("cog_x".into()), key_file: None };
+    let alpha = cogitator_core::config::PeerConfig { name: "alpha".into(), url: format!("http://127.0.0.1:{}", free_port()), urls: Vec::new(), key: Some("cog_x".into()), key_file: None };
     let front = node(
         "stress-front",
-        "gamemaster",
+        "charlie",
         vec![broken("alpha")],
-        vec![role("main", &["alpha", "omega@eru", "beta@bilbo", "gamma@bazzite"])],
-        vec![eru, peer_of("bilbo", &bilbo), peer_of("bazzite", &bazzite)],
+        vec![role("main", &["alpha", "omega@alpha", "beta@bravo", "gamma@bazzite"])],
+        vec![alpha, peer_of("bravo", &bravo), peer_of("bazzite", &bazzite)],
     )
     .await;
 
     let burst = futures_util::future::join_all((0..24).map(|_| front.chat("main", json!({})))).await;
     for resp in &burst {
         assert_eq!(resp.status(), 200);
-        assert_eq!(resp.headers()["x-cogitator-host"], "bilbo", "the first live link answers");
+        assert_eq!(resp.headers()["x-cogitator-host"], "bravo", "the first live link answers");
         assert_eq!(resp.headers()["x-cogitator-chain-position"], "3/4");
         assert_eq!(resp.headers()["x-cogitator-degraded"], "true");
     }
 
-    bilbo.finish().await;
+    bravo.finish().await;
     let after = futures_util::future::join_all((0..12).map(|_| front.chat("main", json!({})))).await;
     for resp in &after {
         assert_eq!(resp.status(), 200);
-        assert_eq!(resp.headers()["x-cogitator-host"], "bazzite", "with bilbo gone the last link answers");
+        assert_eq!(resp.headers()["x-cogitator-host"], "bazzite", "with bravo gone the last link answers");
         assert_eq!(resp.headers()["x-cogitator-chain-position"], "4/4");
     }
 
@@ -2143,7 +2143,7 @@ async fn a_burst_is_answered_through_the_remaining_peers_when_the_first_machine_
     let body: Value = last.json().await.unwrap();
     assert_eq!(body["error"]["code"], "chain_exhausted");
     let message = body["error"]["message"].as_str().unwrap();
-    for link in ["gamemaster/alpha", "eru/omega", "bilbo/beta", "bazzite/gamma"] {
+    for link in ["charlie/alpha", "alpha/omega", "bravo/beta", "bazzite/gamma"] {
         assert!(message.contains(link), "{link} missing from: {message}");
     }
     front.finish().await;

@@ -2,18 +2,6 @@
 
 A fleet is a set of Cogitators that know each other as peers. Each keeps its own config, ledger, and engines, and any of them can be down while the others carry on.
 
-## The machines
-
-The main Windows computer (`eru`) has an RTX 5080 with 16 GB of VRAM, a ledger total of 16303 MB, and it is the only CUDA node in the first inventory. It serves the 12B and E4B Gemma text models, embeddings, and speech, and its gate keeps 3000 MB of VRAM free and closes for a running game.
-
-A Linux box running Bazzite (`bazzite`) has an RTX 3080 and 32 GB of system RAM. It is a compute node that gives its GPU up entirely when a game runs.
-
-The Mac mini with an M4 (`bilbo`) has 16 GB of unified memory. Laya is resident on it at about 7.8 GB, which leaves a ledger budget of 4384 MB for the Apple on-device model, embeddings, speech, and the Laya failover.
-
-The Mac that shares 16 GB across many services (`gamemaster`) has a ledger budget of 5884 MB, so its resident load stays small. It is the last link in several chains, and it measured about 21 tokens per second on Gemma E2B where the Mac mini measured 57. The fifth machine (`aragorn`) is a full member with equal access.
-
-These figures come from an inventory taken on one day. The cabinet shows what is free, what is loaded, and which peers are up right now.
-
 ## Peers
 
 A peer is another Cogitator that this one calls through its gateway with an `infer` key. Point `key_file` at the key so the secret stays out of the config, and add `manage` scope if the cabinet should show the peer's ledger. Any machine that others must reach needs `listen = "0.0.0.0:8470"`.
@@ -23,7 +11,7 @@ A peer takes `url` for a single address, and it may instead (or also) take `urls
 ```toml
 [[peers]]
 name = "bazzite"
-urls = ["http://192.168.2.60:8470", "http://192.168.2.28:8470"]
+urls = ["http://192.0.2.60:8470", "http://198.51.100.28:8470"]
 key_file = "D:/Cogitator/peer-bazzite.key"
 ```
 
@@ -52,7 +40,7 @@ An embedding role can distribute requests across nodes:
 ```toml
 [[roles]]
 name = "embed-gemma2"
-chain = ["embeddinggemma-2", "embeddinggemma-2@bilbo", "embeddinggemma-2@bazzite"]
+chain = ["embeddinggemma-2", "embeddinggemma-2@bravo", "embeddinggemma-2@bazzite"]
 spread = true
 spread_timeout_secs = 120
 trust_unhashed = false
@@ -72,14 +60,14 @@ Requests that do not split relay the upstream body bytes, status, content type, 
 
 A split answer keeps the normal embedding JSON shape: `object`, `model`, `data`, and `usage`. Its `model` field is the requested role name. The gateway restores input order, rewrites `data[].index` from zero, and sums integer usage counters. Missing usage defaults to `{}`; non-integer counters are skipped, and integer overflow saturates at the JSON integer bounds rather than failing a valid request. Vector arrays and base64 strings both work. Missing or duplicate rows, a missing or unexpected served model, or a changed advertised fingerprint fail the member's attempt. Member-attributable failures that exhaust retries return `503 embedding_chunk_failed` with `Retry-After: 30`; internal reassembly failures return 502. Every merged vector must match the length of chunk 0's first vector; a mismatch returns `502 embedding_dimension_mismatch` and cools the member that disagreed. The gateway returns no partial vectors.
 
-The `x-cogitator-host` header lists the nodes that supplied successful chunks, separated by commas, for example `eru,bilbo`. The `x-cogitator-model` and `x-cogitator-chain-position` headers likewise list distinct engine names and positions, for example `embeddinggemma-2` and `1/3,2/3`. The activity record keeps the host list and the first listed chain position, and records retries and local model wakes. Matching fingerprints let a later member answer without marking an embedding spread answer degraded.
+The `x-cogitator-host` header lists the nodes that supplied successful chunks, separated by commas, for example `alpha,bravo`. The `x-cogitator-model` and `x-cogitator-chain-position` headers likewise list distinct engine names and positions, for example `embeddinggemma-2` and `1/3,2/3`. The activity record keeps the host list and the first listed chain position, and records retries and local model wakes. Matching fingerprints let a later member answer without marking an embedding spread answer degraded.
 
 ## Backups for a single model
 
 ```toml
 [[engines]]
 id = "gemma-4-12b"
-backups = ["gemma-4-12b@bilbo", "gemma-4-e4b-it-qat@bazzite"]
+backups = ["gemma-4-12b@bravo", "gemma-4-e4b-it-qat@bazzite"]
 ```
 
 The engine key `backups` (default empty) lists `model@peer` members that serve a request naming this engine directly when the engine cannot. Each entry uses the peer's own name for the model, which can be a different, smaller model. The request tries the engine on this node, then each backup in order, and the first member that can serve wins. Fall-through happens on the same events as in a role chain: a closed gate, a full ledger, a draining or shed engine, a crash or 5xx while a later member remains, a stepped-aside elastic engine, or a down peer.

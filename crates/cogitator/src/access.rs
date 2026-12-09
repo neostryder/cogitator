@@ -45,7 +45,7 @@ pub struct Access {
     team: String,
     rules: Validation,
     emails: HashSet<String>,
-    /// Allow-list entries with a `*` in the part before the `@` (`aaron*@example.com`), as (local pattern, domain).
+    /// Allow-list entries with a `*` in the part before the `@` (`owner*@example.com`), as (local pattern, domain).
     patterns: Vec<(String, String)>,
     http: reqwest::Client,
     cache: Mutex<Cache>,
@@ -167,12 +167,12 @@ mod tests {
 
     #[test]
     fn wildcards_match_any_run_including_none() {
-        assert!(glob("aaron*", "aaron"));
-        assert!(glob("aaron*", "aaron-github"));
-        assert!(glob("a*n*b", "aaron-b"));
-        assert!(!glob("aaron*", "xaaron"));
-        assert!(!glob("a*n*b", "ab"));
-        assert!(!glob("aaron*b", "aaron"));
+        assert!(glob("owner*", "owner"));
+        assert!(glob("owner*", "owner-github"));
+        assert!(glob("o*n*b", "owner-b"));
+        assert!(!glob("owner*", "xowner"));
+        assert!(!glob("o*n*b", "ob"));
+        assert!(!glob("owner*b", "owner"));
         assert!(glob("exact", "exact"));
         assert!(!glob("exact", "exactly"));
     }

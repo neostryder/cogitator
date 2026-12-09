@@ -1,14 +1,13 @@
 #!/bin/bash
 # Stage 0 for a Bazzite (Fedora Atomic) machine that joins a Cogitator fleet.
 # Adds a key-only admin account and turns on SSH. Existing accounts and their passwords are left alone.
-# Runs from the desktop (sudo bash setup.sh) or from the GRUB rescue shell (init=/bin/bash).
+# Runs from the desktop (sudo LAN=YOUR_LAN_CIDR bash setup.sh) or from the GRUB rescue shell (init=/bin/bash).
 # Everything after this (engines, models, the service) is installed over SSH by the account this creates.
 
 set -u
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
-ACCOUNT=${ACCOUNT:-claude}
-LAN=${LAN:-192.168.2.0/24}
+ACCOUNT=${ACCOUNT:-cogitator}
 HERE=$(cd "$(dirname "$0")" && pwd)
 KEY_FILE=$HERE/$ACCOUNT.pub
 STATE=/var/lib/cogitator
@@ -28,6 +27,7 @@ mount_fstab() {
     mount -t "$type" -o "$opts" "$src" "$2"
 }
 
+[ -n "${LAN:-}" ] || fail "set LAN to the local IPv4 subnet in CIDR notation"
 [ "$(id -u)" -eq 0 ] || fail "run as root: sudo bash $0"
 grep -q '^ssh-ed25519 ' "$KEY_FILE" 2>/dev/null || fail "the public key file $KEY_FILE is missing or is not an ed25519 key"
 [ -e /usr/lib/systemd/system/sshd.service ] || fail "sshd is not installed on this system"

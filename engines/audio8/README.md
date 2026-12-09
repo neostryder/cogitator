@@ -36,4 +36,4 @@ Send POST /v1/audio/speech with the JSON body `{"input": "...", "temperature": 0
 
 ## Limits
 
-The server handles one request at a time and does not expose voice cloning. The figures below come from one run of the tts-roundtrip suite on Eru, an RTX 5080 desktop. The word error rate was 0.081, measured as the share of words wrong after another model, parakeet, transcribed the audio. Generation took about 1.9 seconds per second of audio, so the engine runs slower than real time.
+The server handles one request at a time and does not expose voice cloning. The figures below come from one run of the tts-roundtrip suite on Alpha, an RTX 5080 desktop. The word error rate was 0.081, measured as the share of words wrong after another model, parakeet, transcribed the audio. Generation took about 1.9 seconds per second of audio, so the engine runs slower than real time.

@@ -242,7 +242,7 @@ mod tests {
     use super::*;
 
     fn event(at_ms: u64, caller: &str, status: u16, woke: bool) -> Event {
-        Event { at_ms, caller: caller.into(), low: false, kind: "chat/completions".into(), asked: "gemma".into(), host: Some("eru".into()), model: Some("gemma-12b".into()), status, error: None, ms: 40, woke, degraded: false, class: "normal".into(), via_augur: false, activity: "chat".into(), source: None, forwarded_by: None, position: None, of: None, tried: Vec::new(), detail: None, bytes: 0, stream: false, structured: false, outcome: "ok".into() }
+        Event { at_ms, caller: caller.into(), low: false, kind: "chat/completions".into(), asked: "gemma".into(), host: Some("alpha".into()), model: Some("gemma-12b".into()), status, error: None, ms: 40, woke, degraded: false, class: "normal".into(), via_augur: false, activity: "chat".into(), source: None, forwarded_by: None, position: None, of: None, tried: Vec::new(), detail: None, bytes: 0, stream: false, structured: false, outcome: "ok".into() }
     }
 
     #[test]

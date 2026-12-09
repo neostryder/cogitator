@@ -283,13 +283,13 @@ async fn a_gateway_with_no_access_config_ignores_the_header_entirely() {
 
 #[tokio::test]
 async fn wildcard_entries_match_before_the_at_sign_only() {
-    let cfg = AccessConfig { manage_emails: vec!["aaron*@example.com".into(), "*@*".into(), "anyone@*.com".into()], ..config() };
+    let cfg = AccessConfig { manage_emails: vec!["owner*@example.com".into(), "*@*".into(), "anyone@*.com".into()], ..config() };
     let access = Access::with_keys(&cfg, serde_json::from_str::<JwkSet>(&keys().jwks).unwrap());
     let token = |email: &'static str| good(&Claims { email: Some(email), ..Claims::default() });
-    assert_eq!(access.verify(&token("aaron@example.com")).await, Ok("aaron@example.com".to_string()));
-    assert_eq!(access.verify(&token("Aaron-GitHub@Example.com")).await, Ok("aaron-github@example.com".to_string()));
-    assert_eq!(access.verify(&token("aaron@other.com")).await, Err(Refusal::NotAllowed(Some("aaron@other.com".into()))));
-    assert_eq!(access.verify(&token("nate@example.com")).await, Err(Refusal::NotAllowed(Some("nate@example.com".into()))));
+    assert_eq!(access.verify(&token("owner@example.com")).await, Ok("owner@example.com".to_string()));
+    assert_eq!(access.verify(&token("Owner-GitHub@Example.com")).await, Ok("owner-github@example.com".to_string()));
+    assert_eq!(access.verify(&token("owner@other.com")).await, Err(Refusal::NotAllowed(Some("owner@other.com".into()))));
+    assert_eq!(access.verify(&token("guest@example.com")).await, Err(Refusal::NotAllowed(Some("guest@example.com".into()))));
     assert_eq!(access.verify(&token("anyone@evil.com")).await, Err(Refusal::NotAllowed(Some("anyone@evil.com".into()))));
-    assert_eq!(access.verify(&token("nate@other.com")).await, Err(Refusal::NotAllowed(Some("nate@other.com".into()))));
+    assert_eq!(access.verify(&token("guest@other.com")).await, Err(Refusal::NotAllowed(Some("guest@other.com".into()))));
 }

@@ -583,7 +583,7 @@ m
 
     #[test]
     fn a_json_body_gets_the_peers_name_for_the_model() {
-        let body = Bytes::from(r#"{"model":"main@bilbo","messages":[{"role":"user","content":"hi"}]}"#);
+        let body = Bytes::from(r#"{"model":"main@bravo","messages":[{"role":"user","content":"hi"}]}"#);
         let out = with_model(Some("application/json"), &body, "gemma-4-e4b-it-qat").unwrap();
         let v: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["model"], "gemma-4-e4b-it-qat");
@@ -593,13 +593,13 @@ m
     #[test]
     fn a_multipart_form_keeps_its_file_bytes_and_swaps_only_the_model() {
         let body = Bytes::from(
-            "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nlisten@bilbo\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nRIFF\0\r\nbytes\r\n--b--\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nlisten@bravo\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nRIFF\0\r\nbytes\r\n--b--\r\n",
         );
         let out = with_model(Some("multipart/form-data; boundary=b"), &body, "parakeet-tdt-0.6b-v3").unwrap();
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("\r\n\r\nparakeet-tdt-0.6b-v3\r\n--b\r\n"));
         assert!(text.contains("RIFF\0\r\nbytes"));
-        assert!(!text.contains("listen@bilbo"));
+        assert!(!text.contains("listen@bravo"));
     }
 
     #[test]

@@ -75,7 +75,7 @@ When more than one reader runs, the merge keeps the lead reader's text and has e
 
 A reply fails the plausibility check when it is empty or under three characters, or, for a table, when it has fewer than three pipe rows or rows of different widths.
 
-These figures come from Eru on the dense-and-figures bench suite. The suite has four pages: a 36-row small-print table, a 28 by 9 price grid in very small print, a bar chart page, and a line and pie chart page. Scores compare the merged text against the expected text.
+These figures come from Alpha on the dense-and-figures bench suite. The suite has four pages: a 36-row small-print table, a 28 by 9 price grid in very small print, a bar chart page, and a line and pie chart page. Scores compare the merged text against the expected text.
 
 | Effort | table_f1 | similarity | Time |
 |---|---|---|---|
@@ -95,7 +95,7 @@ cogitator bench run dense-and-figures --model <effort> --runner read --dir bench
 
 The endpoint uses four roles from `cogitator.toml`:
 
-| Role | Job | On Eru |
+| Role | Job | On Alpha |
 |---|---|---|
 | `read-fast` | Small vision model, first reader at every effort. | LFM3-VL-2B |
 | `ocr` | Careful reader. Runs on failed checks in `balanced` and on every region in `thorough`. | Unlimited-OCR-2 |

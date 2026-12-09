@@ -286,7 +286,7 @@ mod tests {
 
     fn host(budget: u64, free: u64, ram: u64) -> HostSpec {
         HostSpec {
-            name: "eru".into(),
+            name: "alpha".into(),
             up: true,
             this_machine: true,
             budget_mb: budget,

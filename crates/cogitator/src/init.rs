@@ -278,12 +278,12 @@ mod tests {
     fn options(home: &Path) -> InitOptions {
         InitOptions {
             home: home.to_path_buf(),
-            name: Some("bilbo".into()),
+            name: Some("bravo".into()),
             listen: "0.0.0.0:8470".into(),
             ledger_total_mb: 16384,
             ledger_floor_mb: 9500,
-            peers: vec![parse_peer("eru,http://192.168.2.100:8470,/keys/eru.key").unwrap()],
-            roles: vec![parse_role("describe=gemma-4-e4b-it-qat,gemma-4-e4b-it-qat@eru").unwrap(), parse_role("embed=nomic-embed-text-v1.5;refuse").unwrap()],
+            peers: vec![parse_peer("alpha,http://192.0.2.100:8470,/keys/alpha.key").unwrap()],
+            roles: vec![parse_role("describe=gemma-4-e4b-it-qat,gemma-4-e4b-it-qat@alpha").unwrap(), parse_role("embed=nomic-embed-text-v1.5;refuse").unwrap()],
             exe: PathBuf::from(if cfg!(windows) { "C:/bin/cogitator.exe" } else { "/opt/cogitator/cogitator" }),
             gated: false,
             games: Vec::new(),
@@ -295,12 +295,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // The bundled manifest has no build for some platforms (plain Linux), where init reports it rather than guessing.
         let Ok(cfg) = build_config(&options(dir.path())) else { return };
-        assert_eq!(cfg.name.as_deref(), Some("bilbo"));
+        assert_eq!(cfg.name.as_deref(), Some("bravo"));
         assert_eq!(cfg.register.len(), 5);
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         back.validate().unwrap();
-        assert_eq!(back.peers[0].name, "eru");
+        assert_eq!(back.peers[0].name, "alpha");
         assert_eq!(back.roles[1].degrade, Degrade::Refuse);
         assert!(!text.contains("\\\\"), "paths use forward slashes: {text}");
     }
@@ -351,14 +351,14 @@ mod tests {
 
     #[test]
     fn the_systemd_unit_starts_at_boot_restarts_and_keeps_the_machine_awake() {
-        let unit = systemd_unit(Path::new("/usr/local/bin/cogitator"), Path::new("/home/claude/.local/share/cogitator/cogitator.toml"), Path::new("/home/claude/.local/share/cogitator"), Some("claude"));
-        assert!(unit.contains("User=claude\n"));
+        let unit = systemd_unit(Path::new("/usr/local/bin/cogitator"), Path::new("/home/cogitator/.local/share/cogitator/cogitator.toml"), Path::new("/home/cogitator/.local/share/cogitator"), Some("cogitator"));
+        assert!(unit.contains("User=cogitator\n"));
         assert!(unit.contains("WantedBy=multi-user.target"));
         assert!(unit.contains("Restart=always"));
         assert!(unit.contains("Wants=network-online.target cogitator-awake.service"));
         let awake = systemd_awake_unit();
         assert!(awake.contains("PartOf=cogitator.service") && awake.contains("--what=sleep:idle") && awake.contains("--mode=block"));
-        assert!(unit.contains("ExecStart=\"/usr/local/bin/cogitator\" --config \"/home/claude/.local/share/cogitator/cogitator.toml\" serve"));
+        assert!(unit.contains("ExecStart=\"/usr/local/bin/cogitator\" --config \"/home/cogitator/.local/share/cogitator/cogitator.toml\" serve"));
         assert!(!systemd_unit(Path::new("/x"), Path::new("/y"), Path::new("/z"), None).contains("User="));
     }
 }

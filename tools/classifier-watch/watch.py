@@ -17,6 +17,7 @@ Config comes from the environment:
 """
 import json
 import os
+import platform
 import subprocess
 import sys
 import time
@@ -87,7 +88,7 @@ def send(event, notify):
         subprocess.run(notify, input=payload.encode(), shell=True, check=False, timeout=60, **flags)
         return
     kit = os.environ.get("CRESSET_NOTIFY", os.path.expanduser("~/.cresset/cresset_notify.py"))
-    cmd = [sys.executable, kit, "send", "--sender", "cogitator-watch", "--host", "Eru",
+    cmd = [sys.executable, kit, "send", "--sender", "cogitator-watch", "--host", platform.node() or "this machine",
            "--component", "prompt-guard", "--class", event["class"], "--severity", event["severity"],
            "--title", event["title"], "--description", event["description"], "--fingerprint", event["fingerprint"]]
     if event.get("recovers"):

@@ -791,7 +791,7 @@ mod tests {
         HostSpec {
             name: name.into(),
             up: true,
-            this_machine: name == "eru",
+            this_machine: name == "alpha",
             budget_mb: budget,
             free_mb: budget,
             ram_mb: 64_000,
@@ -806,7 +806,7 @@ mod tests {
     }
 
     fn pc() -> Vec<HostSpec> {
-        vec![host("eru", 15_000, false, true)]
+        vec![host("alpha", 15_000, false, true)]
     }
 
     #[test]
@@ -831,42 +831,42 @@ mod tests {
     #[test]
     fn mlx_is_ruled_out_on_a_pc_and_possible_on_a_mac() {
         let mlx = item("mlx-community/Qwen3-8B-4bit", &["mlx", "safetensors", "text-generation"], "text-generation");
-        let on_pc = card_from(&mlx, &pc(), "eru", 8192).unwrap();
+        let on_pc = card_from(&mlx, &pc(), "alpha", 8192).unwrap();
         assert_eq!(on_pc.compat.level, "incompatible");
         assert!(on_pc.compat.reason.contains("Apple silicon") && on_pc.fit.is_none());
-        let fleet = vec![host("eru", 15_000, false, true), host("bilbo", 11_000, true, true)];
-        let c = card_from(&mlx, &fleet, "bilbo", 8192).unwrap();
+        let fleet = vec![host("alpha", 15_000, false, true), host("bravo", 11_000, true, true)];
+        let c = card_from(&mlx, &fleet, "bravo", 8192).unwrap();
         assert_eq!(c.compat.level, "hardware");
         assert!(!c.compat.installable && c.compat.reason.contains("no MLX engine"));
         let fit = c.fit.expect("sized for the Mac");
-        assert_eq!((fit.host.as_str(), fit.tier, fit.quant.as_str()), ("bilbo", Tier::Gpu, "4-bit"));
+        assert_eq!((fit.host.as_str(), fit.tier, fit.quant.as_str()), ("bravo", Tier::Gpu, "4-bit"));
         assert_eq!(c.fits.len(), 1, "the PC is skipped for MLX");
-        let blind = vec![host("eru", 15_000, false, true), host("peer", 0, false, false)];
-        assert_eq!(card_from(&mlx, &blind, "eru", 8192).unwrap().compat.level, "hardware", "a peer that has not said what it is is not ruled out");
+        let blind = vec![host("alpha", 15_000, false, true), host("peer", 0, false, false)];
+        assert_eq!(card_from(&mlx, &blind, "alpha", 8192).unwrap().compat.level, "hardware", "a peer that has not said what it is is not ruled out");
     }
 
     #[test]
     fn gguf_is_servable_and_sized_for_each_machine() {
         let g = item("unsloth/Qwen3-8B-GGUF", &["gguf", "text-generation", "license:apache-2.0", "base_model:quantized:Qwen/Qwen3-8B", "reasoning"], "text-generation");
-        let c = card_from(&g, &pc(), "eru", 8192).unwrap();
+        let c = card_from(&g, &pc(), "alpha", 8192).unwrap();
         assert!(c.compat.installable && c.compat.level == "servable");
         assert_eq!((c.formats.clone(), c.params_b, c.license.as_deref(), c.quantized_from.as_deref()), (vec!["GGUF"], Some(8.0), Some("apache-2.0"), Some("Qwen/Qwen3-8B")));
         assert_eq!(c.traits, vec!["reasoning"]);
         let fit = c.fit.unwrap();
         assert_eq!((fit.tier, fit.quant.as_str()), (Tier::Gpu, "Q8_0"));
-        let big = card_from(&item("x/Llama-70B-GGUF", &["gguf"], "text-generation"), &pc(), "eru", 8192).unwrap();
+        let big = card_from(&item("x/Llama-70B-GGUF", &["gguf"], "text-generation"), &pc(), "alpha", 8192).unwrap();
         assert_eq!(big.fit.unwrap().tier, Tier::Split);
     }
 
     #[test]
     fn what_it_cannot_serve_says_why() {
-        let tts = card_from(&item("a/voice-GGUF", &["gguf"], "text-to-speech"), &pc(), "eru", 8192).unwrap();
+        let tts = card_from(&item("a/voice-GGUF", &["gguf"], "text-to-speech"), &pc(), "alpha", 8192).unwrap();
         assert_eq!(tts.compat.level, "incompatible");
-        let plain = card_from(&item("a/Qwen3-8B", &["safetensors", "transformers"], "text-generation"), &pc(), "eru", 8192).unwrap();
+        let plain = card_from(&item("a/Qwen3-8B", &["safetensors", "transformers"], "text-generation"), &pc(), "alpha", 8192).unwrap();
         assert!(plain.compat.reason.contains("GGUF build"), "{}", plain.compat.reason);
         let mut gated = item("meta/Llama-8B-GGUF", &["gguf"], "text-generation");
         gated["gated"] = json!("manual");
-        let g = card_from(&gated, &pc(), "eru", 8192).unwrap();
+        let g = card_from(&gated, &pc(), "alpha", 8192).unwrap();
         assert!(g.gated && g.compat.level == "servable" && !g.compat.installable && g.compat.reason.contains("gated"));
     }
 
@@ -884,7 +884,7 @@ mod tests {
             item("m/Qwen3-8B-4bit", &["mlx"], "text-generation"),
         ]
         .iter()
-        .map(|i| card_from(i, &fleet, "eru", 8192).unwrap())
+        .map(|i| card_from(i, &fleet, "alpha", 8192).unwrap())
         .collect();
         let kept = |q: &SearchQuery| cards.iter().filter(|c| keeps(c, q)).map(|c| c.name.as_str()).collect::<Vec<_>>();
         assert_eq!(kept(&query(&[])), vec!["Qwen3-8B-GGUF", "Llama-70B-GGUF", "mystery-GGUF"], "the default hides the MLX build");

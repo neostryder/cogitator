@@ -190,9 +190,9 @@ mod tests {
         assert!(waiting.lines.contains(&"2 installs wait for your approval".to_string()));
         let one = summarize(&Inputs { pending_installs: 1, ..busy() });
         assert!(one.lines.contains(&"1 install waits for your approval".to_string()));
-        let down = summarize(&Inputs { pending_installs: 2, down_peers: vec!["bilbo".into()], ..busy() });
+        let down = summarize(&Inputs { pending_installs: 2, down_peers: vec!["bravo".into()], ..busy() });
         assert_eq!(down.look.dot, Dot::Red, "a failure outranks a request");
-        assert!(down.lines.contains(&"bilbo is not answering".to_string()));
+        assert!(down.lines.contains(&"bravo is not answering".to_string()));
         let service = summarize(&Inputs { down_services: vec!["laya-lora".into()], ..busy() });
         assert_eq!(service.look.dot, Dot::Red);
     }
@@ -230,8 +230,8 @@ mod tests {
                     {"id": "other", "state": "installed", "resident": false}
                 ]}},
                 "peers": [
-                    {"name": "bilbo", "up": true, "ledger": {"models": [{"id": "qwen-9b", "state": "busy"}]}},
-                    {"name": "gamemaster", "up": false, "ledger": null}
+                    {"name": "bravo", "up": true, "ledger": {"models": [{"id": "qwen-9b", "state": "busy"}]}},
+                    {"name": "charlie", "up": false, "ledger": null}
                 ]
             },
             "installs": {"requests": [{"status": "pending"}, {"status": "done"}, {"status": "pending"}]},
@@ -242,10 +242,10 @@ mod tests {
     fn a_stream_frame_becomes_fleet_wide_inputs() {
         let i = Inputs::from_doc(&frame(), Some(&serde_json::json!({"enabled": true, "paused_secs": 1800})));
         assert_eq!((i.budget_mb, i.used_mb), (11000, 7600));
-        assert_eq!(i.serving, vec!["gemma-12b".to_string(), "qwen-9b on bilbo".to_string()]);
+        assert_eq!(i.serving, vec!["gemma-12b".to_string(), "qwen-9b on bravo".to_string()]);
         assert_eq!(i.loaded, vec!["gemma-12b".to_string(), "nomic-embed".to_string()]);
         assert_eq!(i.down_services, vec!["laya-lora".to_string()], "only an always-on service that is not running counts");
-        assert_eq!(i.down_peers, vec!["gamemaster".to_string()]);
+        assert_eq!(i.down_peers, vec!["charlie".to_string()]);
         assert_eq!(i.pending_installs, 2);
         assert_eq!((i.has_gate, i.paused_secs), (true, Some(1800)));
         let s = summarize(&i);

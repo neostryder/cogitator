@@ -2,6 +2,18 @@
 
 A fleet is a set of Cogitators that know each other as peers. Each keeps its own config, ledger, and engines, and any of them can be down while the others carry on.
 
+## Contents
+
+- [Peers](#peers).
+- [Roles and chains](#roles-and-chains).
+- [Backups for a single model](#backups-for-a-single-model).
+- [When a link fails](#when-a-link-fails).
+- [Telling other tools what a model is for](#telling-other-tools-what-a-model-is-for).
+- [Finding models that are not being used](#finding-models-that-are-not-being-used).
+- [Reading an answer](#reading-an-answer).
+- [Activity](#activity).
+- [Job events](#job-events).
+
 ## Peers
 
 A peer is another Cogitator that this one calls through its gateway with an `infer` key. Point `key_file` at the key so the secret stays out of the config, and add `manage` scope if the cabinet should show the peer's ledger. Any machine that others must reach needs `listen = "0.0.0.0:8470"`.
@@ -10,9 +22,9 @@ A peer takes `url` for a single address, and it may instead (or also) take `urls
 
 ```toml
 [[peers]]
-name = "bazzite"
+name = "studio"
 urls = ["http://192.0.2.60:8470", "http://198.51.100.28:8470"]
-key_file = "D:/Cogitator/peer-bazzite.key"
+key_file = "keys/studio.key"
 ```
 
 A peer that answers 401 or 403 is marked down, and so is one that cannot be reached. It stays out of the way until it answers again, and a peer whose gate is closed leaves the roster for as long as the gate holds. A request that another Cogitator already forwarded is served from local models only, so two machines never pass one request back and forth.
@@ -26,7 +38,7 @@ A role is a name and a chain in the config:
 ```toml
 [[roles]]
 name = "summarize"
-chain = ["summarize@bazzite", "apple-foundation", "gemma-4-e2b-it-qat"]
+chain = ["summarize@studio", "apple-foundation", "gemma-4-e2b-it-qat"]
 degrade = "ok"
 spread = false
 ```
@@ -40,7 +52,7 @@ An embedding role can distribute requests across nodes:
 ```toml
 [[roles]]
 name = "embed-gemma2"
-chain = ["embeddinggemma-2", "embeddinggemma-2@bravo", "embeddinggemma-2@bazzite"]
+chain = ["embeddinggemma-2", "embeddinggemma-2@bravo", "embeddinggemma-2@studio"]
 spread = true
 spread_timeout_secs = 120
 trust_unhashed = false
@@ -54,7 +66,7 @@ A member without a catalog weights hash is excluded by default. The role option 
 
 An input array of eight or more strings splits into contiguous chunks when at least two matching members are healthy. Each selected member gets at least one input. Split shares use inverse seconds per input rather than full-response latency, measured with the same moving average. Fractional remainders go in chain order on ties. The gateway copies a request template without its input and inserts only each chunk's slice. Chunks run concurrently, keep the caller's key class, and enter each node's normal admission and gate checks. Forwarding sends the caller's class explicitly, so a peer key can only lower the caller's class. Each attempt has a total timeout, including its response body, set by the role's `spread_timeout_secs` (default 120 seconds, valid range 1 through 3600). A request that another node forwarded uses local members only.
 
-Only connection errors, timeouts, non-elastic server errors, and malformed answers put a member in a 30-second cooldown. A success clears a failure only when its request started after that failure was recorded. A failed chunk retries once on another healthy matching member. Client errors, including 429, retain their upstream status, body, content type, and retry headers and do not retry or cool a member. An elastic engine's 503 can try another member without cooldown; peer capabilities identify elastic engines with `elastic = true`. A peer's 401 or 403 skips that member for this request and logs a configuration warning once per role without cooling the fleet. If retries exhaust an upstream error, its real status and body reach the client.
+Only connection errors, timeouts, non-elastic server errors, and malformed answers put a member in a 30-second cooldown. A success clears a failure only when its request started after that failure was recorded. A failed chunk retries once on another healthy matching member. Client errors, including 429, retain their upstream status, body, content type, and retry headers and do not retry or cool a member. An elastic engine's 503 can try another member without cooldown; peer capabilities identify elastic engines with `elastic = true`. A peer's 401 or 403 skips that member for this request and logs a configuration warning once per role without cooling the fleet. If retries exhaust an upstream error, the upstream status and body reach the client.
 
 Requests that do not split relay the upstream body bytes, status, content type, and `x-cogitator-error`, `x-cogitator-retry`, and `retry-after` headers unchanged. A flat token-id array counts as one input and does not split. Empty input arrays and nested arrays return a local `400 bad_request` with an OpenAI error object. Only arrays of strings can split; other inputs go through the unsplit path for engine validation.
 
@@ -67,7 +79,7 @@ The `x-cogitator-host` header lists the nodes that supplied successful chunks, s
 ```toml
 [[engines]]
 id = "gemma-4-12b"
-backups = ["gemma-4-12b@bravo", "gemma-4-e4b-it-qat@bazzite"]
+backups = ["gemma-4-12b@bravo", "gemma-4-e4b-it-qat@studio"]
 ```
 
 The engine key `backups` (default empty) lists `model@peer` members that serve a request naming this engine directly when the engine cannot. Each entry uses the peer's own name for the model, which can be a different, smaller model. The request tries the engine on this node, then each backup in order, and the first member that can serve wins. Fall-through happens on the same events as in a role chain: a closed gate, a full ledger, a draining or shed engine, a crash or 5xx while a later member remains, a stepped-aside elastic engine, or a down peer.
@@ -92,7 +104,7 @@ id = "apple-foundation"
 rejects = ["response_format"]
 ```
 
-A request carrying one of those fields skips that engine and goes to the next member, and when no member can serve it the answer is `503 unsupported_request`. The Apple on-device model cannot do JSON-schema output, so this keeps structured-output requests off it.
+A request carrying one of those fields skips that engine and goes to the next member, and when no member can serve it the answer is `503 unsupported_request`. Use `rejects` for a model that cannot take a field, such as JSON-schema output.
 
 ## Telling other tools what a model is for
 
@@ -124,7 +136,7 @@ Every answer says who served it. `x-cogitator-host` and `x-cogitator-model` name
 
 ## Activity
 
-The cabinet's Activity page and `/api/v1/activity` cover the last 5000 requests. For each one they show the key that sent it and its class, whether Augur routed it (judged from the key name, the user agent, or an `x-cogitator-source` header), what it was for (an `x-cogitator-activity` header, or read from the path), the model asked for and the one that answered, and the chain position. They also show the members passed over and why, the engine's own error text, the request size, whether it streamed or asked for structured output, the time to first byte, and an outcome of ok, degraded, refused, or failed. Failures are grouped by cause, so a problem that repeats a thousand times reads as one row. A Models table (the `models` list in the JSON) groups the same requests by the model that answered, with each model's request count, its share of all answered requests in percent, the median answer time, the slowest 1 in 20 (95th percentile), the failures, and the last request. A request that woke the engine is timed apart in `wake_ms`, the median including the load, so one slow load does not skew the answer times, and a request that no model answered belongs to no row.
+The cabinet's Activity page and `/api/v1/activity` cover the last 5000 requests. For each one they show the key that sent it and its class, whether the request carries an orchestrator mark (`via_augur` is true when the key name or the source string contains `augur`, or when the request has `x-augur-route` or `x-augur-activity`), what it was for (an `x-cogitator-activity` header, or read from the path), the model asked for and the one that answered, and the chain position. They also show the members passed over and why, the engine's own error text, the request size, whether it streamed or asked for structured output, the time to first byte, and an outcome of ok, degraded, refused, or failed. Failures are grouped by cause, so a problem that repeats a thousand times reads as one row. A Models table (the `models` list in the JSON) groups the same requests by the model that answered, with each model's request count, its share of all answered requests in percent, the median answer time, the slowest 1 in 20 (95th percentile), the failures, and the last request. A request that woke the engine is timed apart in `wake_ms`, the median including the load, so one slow load does not skew the answer times, and a request that no model answered belongs to no row.
 
 ## Job events
 

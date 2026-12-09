@@ -1,6 +1,15 @@
 # Job ledger
 
-The job ledger records metadata on each node for media jobs, model requests, model loads and evictions, installs, and downloads. Gateway requests count whether an application calls directly or Cogitator calls a model internally to read a document, score similarity, or read a model card. A node's feed holds only that node's own operations. A forwarded request keeps the caller's stamp, and the node that receives it records its own work.
+The job ledger records metadata on each node for media jobs, model requests, model loads and evictions, installs, and downloads.
+
+## Contents
+
+- [Endpoints](#endpoints).
+- [Snapshots](#snapshots).
+- [Attribution and summaries](#attribution-and-summaries).
+- [Storage and retention](#storage-and-retention).
+
+Gateway requests count whether an application calls directly or Cogitator calls a model internally to read a document, score similarity, or read a model card. A node's feed holds only that node's own operations. A forwarded request keeps the caller's stamp, and the node that receives it records its own work.
 
 ## Endpoints
 
@@ -25,7 +34,7 @@ Each event has `seq`, `at`, and `job`. `seq` is an unsigned 64-bit decimal strin
 
 A page holds the contiguous events after `since`, up to 1000 events and a 3 MiB serialization budget for those events. `next` is the sequence of the last event on the page, or the requested cursor unchanged when the page is empty. `more` tells whether another page is ready. A cursor beyond the end of this node's log returns HTTP 400 with `future_cursor`, and a cursor that is not a valid decimal returns HTTP 400 with `invalid_cursor`.
 
-A cursor older than the retained log returns HTTP 410 with this body: `{"error":{"code":"cursor_expired","message":"The job cursor is older than the retained log.","oldest":"<cursor>","retentionDays":7}}`. `oldest` is the earliest cursor from which the node can still replay events without a gap. The endpoint never resets a cursor for the collector, so a collector must advance to `oldest` itself, and events before `oldest` are gone. Augur does this automatically: it records a history gap, resumes polling from `oldest`, and keeps the node marked reachable.
+A cursor older than the retained log returns HTTP 410 with this body: `{"error":{"code":"cursor_expired","message":"The job cursor is older than the retained log.","oldest":"<cursor>","retentionDays":7}}`. `oldest` is the earliest cursor from which the node can still replay events without a gap. The endpoint never resets a cursor for the collector, so a collector must advance to `oldest` itself, and events before `oldest` are gone. A collector that wants to keep going records that gap and resumes from `oldest`.
 
 ## Snapshots
 

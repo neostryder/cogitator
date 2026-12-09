@@ -2,6 +2,14 @@
 
 Balancing decides which machine and which model answers a request, and which request gets memory when two want it.
 
+## Contents
+
+- [Choosing a link](#choosing-a-link).
+- [Caller classes](#caller-classes).
+- [Memory](#memory).
+- [Failover as balancing](#failover-as-balancing).
+- [Warm models](#warm-models).
+
 ## Choosing a link
 
 A request names a role or a model. A role expands to its chain, and the chain is tried in order. The ledger and the gate decide whether a local member can load, and peers answer for themselves.
@@ -26,7 +34,7 @@ Each machine keeps a ledger. Its budget is the smaller of `cap_percent` of `tota
 
 A resident engine is always on and counts on the ledger. An elastic engine counts zero because it gives the device back when its own gate says the GPU is busy.
 
-On the main desktop the cabinet also shows VRAM read from the device and the per-process figures next to the ledger, and warns when they drift apart or when a program outside Cogitator is using the card.
+Where the platform reports video memory, the cabinet shows the device figures and the per-process figures next to the ledger, and warns when they drift apart or when a program outside Cogitator is using the card.
 
 On a machine whose sensors read video memory, the memory Cogitator may use shrinks as other programs take it: the budget is device total minus external use minus `vram_headroom_mb`. When loaded engines stay over that budget for `pressure_hold_secs`, Cogitator sheds engines and refuses loads that would go over it, so requests move to the next chain member (see Eviction).
 

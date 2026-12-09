@@ -37,7 +37,7 @@ pub struct Sample {
     pub ram_free_mb: Option<u64>,
 }
 
-/// How a media job may use the machine right now (D-72). The gate decides; the queue acts on it.
+/// How a media job may use the machine right now. The gate decides; the queue acts on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaPlan {
     /// Nothing starts and loaded media models are released: a game is running, the owner paused, or the machine has too

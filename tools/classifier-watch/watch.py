@@ -12,8 +12,8 @@ Config comes from the environment:
                            http://host:8470/v1/cogitator (required)
   CLASSIFIER_WATCH_KEY     the Cogitator key to probe with (required)
   CLASSIFIER_WATCH_STATE   state file path (default: classifier-watch-state.json next to this file)
-  CLASSIFIER_WATCH_NOTIFY  command that sends an event; it gets the event JSON on stdin
-                           (default: the Cresset client kit sender cogitator-watch)
+  CLASSIFIER_WATCH_NOTIFY  command that sends an event; it gets the event JSON on stdin.
+                           When unset, a notice is sent only if a local sender is already installed.
 """
 import json
 import os
@@ -71,7 +71,7 @@ def step(state, results, now):
             events.append({
                 "severity": "critical",
                 "title": "Prompt classifier is down on every node",
-                "description": f"No node answered for {state['rounds_down']} checks: {', '.join(down)}. Mercury cannot screen mail until one comes back.",
+                "description": f"No node answered for {state['rounds_down']} checks: {', '.join(down)}. Anything waiting on this classifier stays unanswered until one node comes back.",
                 "fingerprint": FINGERPRINT,
                 "class": "all-down",
             })
@@ -88,6 +88,9 @@ def send(event, notify):
         subprocess.run(notify, input=payload.encode(), shell=True, check=False, timeout=60, **flags)
         return
     kit = os.environ.get("CRESSET_NOTIFY", os.path.expanduser("~/.cresset/cresset_notify.py"))
+    if not os.path.isfile(kit):
+        print("No notify command is configured. Set CLASSIFIER_WATCH_NOTIFY to a program that reads the event JSON on stdin.", file=sys.stderr)
+        return
     cmd = [sys.executable, kit, "send", "--sender", "cogitator-watch", "--host", platform.node() or "this machine",
            "--component", "prompt-guard", "--class", event["class"], "--severity", event["severity"],
            "--title", event["title"], "--description", event["description"], "--fingerprint", event["fingerprint"]]

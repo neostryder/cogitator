@@ -5,6 +5,7 @@
 - Cogitator is released under the Apache License 2.0.
 - Bazzite setup defaults to the `cogitator` account and requires the local IPv4 subnet in `LAN`.
 - Test servers bind to `127.0.0.1`, and integration fixtures suppress desktop notices and notification commands.
+- Share requests support a desktop notice, a local log, and an optional command hook. The classifier watch can write outage and recovery events to stderr or pass them to a command hook.
 
 - Resident engines reserve memory while down, configuration checks report resident and warm capacity, and warm status explains why an engine waits.
 - Passthrough services try configured peer backups after local load or connection failures and report which peer served the request.

@@ -122,6 +122,12 @@ Invalid images, empty or missing `images`, more than 4 inputs, and `images` on a
 
 </details>
 
+### Notifications
+
+Share requests appear under Sharing in the cabinet. The gateway shows a desktop notice on Windows and writes a notice to its local log on other platforms. The optional `on_share_request` setting is a top-level TOML array containing an executable and its fixed arguments. The gateway appends the requester's name and the requested grant as two arguments, so the hook can send an email, post to a webhook, or write a log.
+
+The classifier watch at `tools/classifier-watch/watch.py` writes outage and recovery events as JSON to stderr when no command hook is configured. The `CLASSIFIER_WATCH_NOTIFY` environment variable supplies a command that reads one event as JSON on stdin.
+
 <details>
 <summary>Still unfinished</summary>
 

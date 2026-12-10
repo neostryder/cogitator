@@ -12,8 +12,7 @@ Config comes from the environment:
                            http://host:8470/v1/cogitator (required)
   CLASSIFIER_WATCH_KEY     the Cogitator key to probe with (required)
   CLASSIFIER_WATCH_STATE   state file path (default: classifier-watch-state.json next to this file)
-  CLASSIFIER_WATCH_NOTIFY  command that sends an event; it gets the event JSON on stdin.
-                           When unset, a notice is sent only if a local sender is already installed.
+  CLASSIFIER_WATCH_NOTIFY  The command hook reads event JSON on stdin. With no hook configured, the watcher can write event JSON to stderr.
 """
 import json
 import os
@@ -84,19 +83,23 @@ def step(state, results, now):
 def send(event, notify):
     payload = json.dumps(event)
     flags = {"creationflags": 0x08000000} if os.name == "nt" else {}
+    kit = os.environ.get("CRESSET_NOTIFY", os.path.expanduser("~/.cresset/cresset_notify.py"))
+    if os.path.isfile(kit):
+        cmd = [sys.executable, kit, "send", "--sender", "cogitator-watch", "--host", platform.node() or "this machine",
+               "--component", "prompt-guard", "--class", event["class"], "--severity", event["severity"],
+               "--title", event["title"], "--description", event["description"], "--fingerprint", event["fingerprint"]]
+        if event.get("recovers"):
+            cmd += ["--recovers", event["recovers"]]
+        try:
+            result = subprocess.run(cmd, check=False, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
+            if result.returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     if notify:
         subprocess.run(notify, input=payload.encode(), shell=True, check=False, timeout=60, **flags)
-        return
-    kit = os.environ.get("CRESSET_NOTIFY", os.path.expanduser("~/.cresset/cresset_notify.py"))
-    if not os.path.isfile(kit):
-        print("No notify command is configured. Set CLASSIFIER_WATCH_NOTIFY to a program that reads the event JSON on stdin.", file=sys.stderr)
-        return
-    cmd = [sys.executable, kit, "send", "--sender", "cogitator-watch", "--host", platform.node() or "this machine",
-           "--component", "prompt-guard", "--class", event["class"], "--severity", event["severity"],
-           "--title", event["title"], "--description", event["description"], "--fingerprint", event["fingerprint"]]
-    if event.get("recovers"):
-        cmd += ["--recovers", event["recovers"]]
-    subprocess.run(cmd, check=False, timeout=60, **flags)
+    else:
+        print(payload, file=sys.stderr)
 
 
 def main():

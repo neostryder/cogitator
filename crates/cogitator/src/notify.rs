@@ -1,4 +1,4 @@
-//! A desktop notice for the person at the machine. Only Windows shows one; elsewhere it is a log line.
+//! Notification delivery falls back to the desktop on Windows and the local log elsewhere.
 
 const CRESSET_BRIDGE: &str = r#"
 import { Worker } from "node:worker_threads";
@@ -63,7 +63,7 @@ fn cresset_event(title: &str) -> serde_json::Value {
 fn local_toast(title: &str, body: &str) {
     use tauri_winrt_notification::Toast;
     if let Err(e) = Toast::new(Toast::POWERSHELL_APP_ID).title(title).text1(body).show() {
-        tracing::warn!(error = %e, "could not show the notice");
+        tracing::warn!(%title, error = %e, "could not show the notice");
     }
 }
 
@@ -82,33 +82,36 @@ fn notifications_disabled(value: Option<std::ffi::OsString>) -> bool {
     value.is_some_and(|value| !value.is_empty())
 }
 
-pub fn toast(title: &str, body: &str) {
+fn dispatch_notice(title: &str, body: &str, fallback: impl FnOnce(&str, &str) + Send + 'static) {
     if notifications_disabled(std::env::var_os("COGITATOR_NO_NOTIFY")) {
         return;
     }
     let client = std::env::var_os("CRESSET_CLIENT_PATH").filter(|path| !path.is_empty());
     #[cfg(not(windows))]
     if client.is_none() {
-        return local_toast(title, body);
+        return fallback(title, body);
     }
     let (title, body) = (title.to_owned(), body.to_owned());
     // The bridge and the desktop shell can block the async worker.
     std::thread::spawn(move || {
         deliver_toast(&title, &body, || {
-            client.is_some_and(|client| cresset_delivery(&client, &cresset_event(&title), 10_000))
-        }, local_toast);
+            client.is_some_and(|client| {
+                std::path::Path::new(&client).is_file() && cresset_delivery(&client, &cresset_event(&title), 10_000)
+            })
+        }, fallback);
     });
 }
 
+pub fn toast(title: &str, body: &str) {
+    dispatch_notice(title, body, local_toast);
+}
+
 pub fn share_request(command: Option<&[String]>, person: &str, want: &str) {
-    if notifications_disabled(std::env::var_os("COGITATOR_NO_NOTIFY")) {
-        return;
-    }
     #[cfg(windows)]
-    toast("Cogitator share request", &format!("{person} requested {want}"));
+    let body = &format!("{person} requested {want}");
     #[cfg(not(windows))]
-    toast("Cogitator share request", "A guest requested a grant.");
-    if let Some((program, args)) = command.and_then(|command| command.split_first()) {
+    let body = "A guest requested a grant.";
+    let command = command.and_then(|command| command.split_first()).map(|(program, args)| {
         let mut command = std::process::Command::new(program);
         command.args(args).arg(person).arg(want)
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -117,12 +120,18 @@ pub fn share_request(command: Option<&[String]>, person: &str, want: &str) {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
-        std::thread::spawn(move || {
-            if !command.status().is_ok_and(|status| status.success()) {
-                tracing::warn!("share request notification failed");
-            }
-        });
-    }
+        command
+    });
+    dispatch_notice("Cogitator share request", body, move |title, body| {
+        if let Some(mut command) = command {
+            std::thread::spawn(move || {
+                if !command.status().is_ok_and(|status| status.success()) {
+                    tracing::warn!("share request notification failed");
+                }
+            });
+        }
+        local_toast(title, body);
+    });
 }
 
 #[cfg(test)]

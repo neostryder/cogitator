@@ -43,7 +43,7 @@ When a program outside Cogitator holds video memory and can give it back, list t
 
 A refused request moves to the next chain member. While a game runs or a pause holds, a watcher also unloads idle gated engines, and with `notify` on it shows a notice if the person comes back while one is still loaded. A machine set up with `cogitator init --gated` gates every engine, so a game empties its GPU and the machine leaves the fleet roster until the game exits.
 
-The `[gate].notify` setting enables return and video memory pressure notices. Windows shows them on the desktop and logs the title if a notice cannot be shown. Other platforms write the notice to the local gateway log under `logs/cogitator.log` in the data directory.
+The `[gate].notify` setting enables notices when a person returns or video memory pressure changes. Windows shows them on the desktop and logs the title if a notice cannot be shown. Other platforms write the notice to `logs/cogitator.log` in the data directory. If a configured notification relay accepts the notice, it handles delivery. A nonempty `COGITATOR_NO_NOTIFY` disables gate notices.
 
 An install request (`POST /v1/cogitator/installs`) for a catalog model whose memory (`memory_mb` in the catalog) exceeds this machine's ledger budget is refused at once with HTTP 422 and the code `does_not_fit`. The error names the memory the model needs and the budget, and nothing is queued or downloaded. A model that reserves no memory, such as a CPU embedder, always passes this check. Under each engine's memory figure, the cabinet's Engines table shows that engine's share of the budget, or "over the budget" for an engine that can never load on this machine.
 

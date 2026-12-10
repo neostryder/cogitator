@@ -4,7 +4,7 @@
 
 Cogitator is a host for local AI models on computers you own. It installs models, starts and stops the programs that serve them, and gives every client one API. When one computer is busy, out of memory, or turned off, the request goes to another computer that can answer it.
 
-A client names a role, such as `summarize`, `describe`, or `embed`. A role is an ordered list of models. The first model that can serve the request does, and the answer names the model and the computer that served it.
+A client can ask for a model by name or use a role such as `summarize`. A role lists models in order of preference. Cogitator tries them as capacity and availability allow, and names the model and computer that answered.
 
 ## Contents
 
@@ -13,28 +13,36 @@ A client names a role, such as `summarize`, `describe`, or `embed`. A role is an
 - [Further reading](#further-reading).
 - [Terms](#terms).
 - [The gateway](#the-gateway).
+- [Notifications](#notifications).
 - [Image edits](#image-edits).
 - [Still unfinished](#still-unfinished).
 
 ## Quick start
 
-You need Rust 1.98 or newer. That floor is `rust-version` in [Cargo.toml](Cargo.toml).
+You need Rust 1.98 or newer. Run these commands from the repository root. They create a local config under `target/cogitator-local` and print a management key for the web interface.
 
 ```sh
-cargo build --release --locked
-cargo run --release --locked -- init --name this-machine
-cargo run --release --locked -- serve
+cargo build --release --locked --workspace
+cargo run --release --locked --bin cogitator -- init --home target/cogitator-local --name this-machine
+cargo run --release --locked --bin cogitator -- --config target/cogitator-local/cogitator.toml keys new local-cabinet --scope manage
+cargo run --release --locked --bin cogitator -- --config target/cogitator-local/cogitator.toml serve
 ```
 
-The built program is `target/release/cogitator` (`cogitator.exe` on Windows). `init` writes a config for this computer. On macOS it also writes a launchd file, and on Linux it writes a systemd unit file next to the config. `serve` runs the agent and the gateway in one process. `check` reads the config and exits. `keys new <name>` makes a key for a client or for another computer.
+Open `http://127.0.0.1:8470` and enter the management key. The web interface, called the cabinet, shows loaded models, memory use, and recent requests. Keep the key private. Cogitator prints it only when it creates it.
 
-> [!NOTE]
-> The gateway listens on `127.0.0.1:8470` until you change it. Open that address in a browser for the cabinet, which shows the computers, the loaded models, the memory ledger, and recent requests.
+The built program is `target/release/cogitator` (`target/release/cogitator.exe` on Windows). Use `--config target/cogitator-local/cogitator.toml` with its commands. `check` validates the config and exits. A fresh config has no downloaded models or running engines. To try a text model, stop `serve`, then run the engine and model installs using the same config. The example model needs a ledger budget of at least 4000 MB and a compatible engine build.
+
+```sh
+cargo run --release --locked --bin cogitator -- --config target/cogitator-local/cogitator.toml engines install llama-cpp
+cargo run --release --locked --bin cogitator -- --config target/cogitator-local/cogitator.toml models pull gemma-4-e2b-it-qat
+```
+
+Start `serve` again. Clients can list models at `/v1/models` and use `gemma-4-e2b-it-qat` as the `model` value for `/v1/chat/completions`. Use `keys new <name> --scope infer` with the same config to create a key for a client that only needs inference access.
 
 > [!WARNING]
-> Other computers cannot reach a gateway that listens only on this machine. Pass `--listen 0.0.0.0:8470` to `init` when peers should call it, and give those peers a key. The [fleet](docs/fleet.md) page covers the config.
+> The default listener accepts connections only from this machine. To accept peer traffic, set `listen` to an address on your private network, restrict access with a firewall, and give each peer a key. See [fleet setup](docs/fleet.md).
 
-`cogitator service install` registers a systemd unit on Linux and needs sudo. On Windows, [packaging/windows/install-task.ps1](packaging/windows/install-task.ps1) registers a scheduled task for an install that already lives under `%LOCALAPPDATA%\Cogitator`. On Bazzite, start from [packaging/bazzite/INSTRUCTIONS.txt](packaging/bazzite/INSTRUCTIONS.txt).
+For a persistent install, `init` without `--home` uses `%LOCALAPPDATA%/Cogitator` on Windows, `~/Library/Application Support/Cogitator` on macOS, or `$XDG_DATA_HOME/cogitator` on Linux (`~/.local/share/cogitator` if `XDG_DATA_HOME` is unset). It prints the config path and creates a service file on macOS or Linux. On Linux, `cogitator --config <path> service install` enables and starts the systemd service and needs sudo. On Windows, [packaging/windows/install-task.ps1](packaging/windows/install-task.ps1) registers a task for an install under `%LOCALAPPDATA%/Cogitator`. On Bazzite, see [packaging/bazzite/INSTRUCTIONS.txt](packaging/bazzite/INSTRUCTIONS.txt).
 
 ## How a request moves
 
@@ -126,7 +134,7 @@ Invalid images, empty or missing `images`, more than 4 inputs, and `images` on a
 
 Share requests appear under Sharing in the cabinet. If the configured relay does not accept the notice, the gateway shows a desktop notice on Windows and writes a notice to its local log on other platforms. The optional `on_share_request` setting is a top-level TOML array containing an executable and its fixed arguments. The gateway runs the hook for every request, regardless of relay delivery, and appends the requester's name and requested grant as two arguments. A nonempty `COGITATOR_NO_NOTIFY` disables both notices and the hook.
 
-The classifier watch at `tools/classifier-watch/watch.py` writes outage and recovery events as JSON to stderr when no command hook is configured. The `CLASSIFIER_WATCH_NOTIFY` environment variable supplies a command that reads one event as JSON on stdin.
+The classifier watcher at `tools/classifier-watch/watch.py` probes the gateway bases in `CLASSIFIER_WATCH_BASES`, using `CLASSIFIER_WATCH_KEY`. Supply the final gateway URLs, ending in `/v1/cogitator`, because redirects count as failed checks. A scheduled run checks each base once. The watcher reports an outage after three consecutive rounds with no successful checks, and reports recovery when a node answers again. The optional `CLASSIFIER_WATCH_NOTIFY` command reads one event as JSON on stdin. The watcher writes undelivered events as JSON to stderr. Set `CLASSIFIER_WATCH_STATE` to choose the state file path.
 
 <details>
 <summary>Still unfinished</summary>

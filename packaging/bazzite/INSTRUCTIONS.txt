@@ -1,10 +1,10 @@
 COGITATOR BOX SETUP (Bazzite)
 
-This drive adds an account called cogitator that logs in by SSH key only, and starts the SSH server. It changes no passwords and leaves games and files alone. If a line on screen starts with STOP, do not restart: photograph the screen and get help.
+This drive sets up a dedicated account called cogitator with SSH key access and passwordless sudo, then enables the SSH server. If that account already exists, setup replaces its authorized keys and disables its password. Setup also changes server-wide SSH login settings. If a line on screen starts with STOP, leave the machine running and get help.
 
 Keep the thumb drive (label COGITATOR) plugged into the Bazzite box, and use a regular USB keyboard.
 
-Replace YOUR_LAN_CIDR in the setup command with the local IPv4 subnet in CIDR notation.
+Replace YOUR_LAN_CIDR in the setup command with the local IPv4 subnet in CIDR notation. If the drive was made with a custom account, or if you are reusing an existing service account under another name, also set ACCOUNT to that name before bash in the command. The drive must contain that account's .pub file.
 
 PATH A works if anyone knows the main account's password. Otherwise use PATH B.
 

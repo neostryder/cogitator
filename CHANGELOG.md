@@ -7,6 +7,11 @@
 - Test servers bind to `127.0.0.1`, and integration fixtures suppress desktop notices and notification commands.
 - Share requests support a desktop notice, a local log, and an optional command hook. The classifier watch can write outage and recovery events to stderr or pass them to a command hook.
 - Share request command hooks run even when the notification relay accepts the notice.
+- Invite redemption recognizes both forms of loopback addresses when proxy IP trust is enabled.
+- Labcage limits gateway access to the selected role or model, binds its listeners to the internal network, and keeps the per-run key out of state files. Failed key revocations can be retried.
+- The classifier watcher rejects probe redirects and logs events when its notification command fails. The figure benchmark uses an explicit key file or `COGITATOR_KEY_FILE` and keeps the key off redirected requests.
+- Dependabot auto-merge requires a successful check for the pull request's current head commit.
+- The quick start shows how to create a local config, sign in to the cabinet, and install a first model.
 
 - Resident engines reserve memory while down, configuration checks report resident and warm capacity, and warm status explains why an engine waits.
 - Passthrough services try configured peer backups after local load or connection failures and report which peer served the request.

@@ -6,7 +6,7 @@ use axum::body::to_bytes;
 use axum::extract::{
     ConnectInfo, DefaultBodyLimit, Extension, Path, Request, State, rejection::JsonRejection,
 };
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -201,23 +201,39 @@ struct Redeemed {
     grants: Vec<ShareGrant>,
 }
 
-pub(super) async fn redeem(State(state): State<AppState>, req: Request) -> Response {
-    let peer = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|addr| addr.ip());
-    let trusted = state.sharing.config.trust_cloudflare_connecting_ip
-        && peer.is_some_and(|ip| ip.is_loopback());
-    let ip = if trusted {
-        req.headers()
+fn redeem_client_ip(peer: Option<IpAddr>, trust_proxy: bool, headers: &HeaderMap) -> Option<IpAddr> {
+    let peer = peer.map(|ip| ip.to_canonical());
+    if trust_proxy && peer.is_some_and(|ip| ip.is_loopback()) {
+        headers
             .get("cf-connecting-ip")
             .and_then(|ip| ip.to_str().ok())
             .and_then(|ip| ip.parse::<IpAddr>().ok())
+            .map(|ip| ip.to_canonical())
             .or(peer)
     } else {
         peer
     }
-    .map(|ip| ip.to_canonical());
+}
+
+#[test]
+fn redemption_trusts_configured_loopback_proxies_in_both_address_forms() {
+    let mut headers = HeaderMap::new();
+    headers.insert("cf-connecting-ip", HeaderValue::from_static("::ffff:192.0.2.42"));
+    let client = "192.0.2.42".parse().ok();
+    let loopback = "127.0.0.1".parse().ok();
+    let remote = "192.0.2.10".parse().ok();
+    assert_eq!(redeem_client_ip(loopback, true, &headers), client);
+    assert_eq!(redeem_client_ip("::ffff:127.0.0.1".parse().ok(), true, &headers), client);
+    assert_eq!(redeem_client_ip(loopback, false, &headers), loopback);
+    assert_eq!(redeem_client_ip(remote, true, &headers), remote);
+    assert_eq!(redeem_client_ip(None, true, &headers), None);
+    headers.insert("cf-connecting-ip", HeaderValue::from_static("invalid"));
+    assert_eq!(redeem_client_ip(loopback, true, &headers), loopback);
+}
+
+pub(super) async fn redeem(State(state): State<AppState>, req: Request) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|addr| addr.ip());
+    let ip = redeem_client_ip(peer, state.sharing.config.trust_cloudflare_connecting_ip, req.headers());
     let body = tokio::time::timeout(
         Duration::from_secs(5),
         to_bytes(req.into_body(), BODY_LIMIT),

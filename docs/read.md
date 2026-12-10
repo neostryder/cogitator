@@ -93,7 +93,7 @@ These figures come from one desktop run of the dense-and-figures bench suite. Th
 | `balanced` | 0.394 | 0.744 | 26 s |
 | `thorough` | 1.000 | 0.805 | 274 s |
 
-`balanced` matched `fast` because every `read-fast` reply passed the check, so `ocr` never ran. In `thorough`, each dense table page took 96 to 106 s. The small model alone read the 36-row table perfectly in 10 s but scored 0.40 similarity on the 9-column grid. With the careful reader merged in, the grid scored 0.996. Figure descriptions passed the rubric 3 of 3 times, as checked by `check_descriptions.py` in `bench/document/dense-and-figures`.
+`balanced` matched `fast` because every `read-fast` reply passed the check, so `ocr` never ran. In `thorough`, each dense table page took 96 to 106 s. The small model alone read the 36-row table perfectly in 10 s but scored 0.40 similarity on the 9-column grid. With the careful reader merged in, the grid scored 0.996. Figure descriptions passed the rubric 3 of 3 times in that run. To check the descriptions against the rubric, run `python bench/document/dense-and-figures/check_descriptions.py --key-file path/to/infer.key`. You can also provide the key file path in `COGITATOR_KEY_FILE`.
 
 To run a suite through this endpoint, pass the effort level as the model name:
 

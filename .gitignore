@@ -4,6 +4,8 @@ target/
 .dev/
 tools/labcage/state/
 tools/labcage/work/
+tools/classifier-watch/classifier-watch-state.json
+tools/classifier-watch/classifier-watch-state.json.tmp
 __pycache__/
 *.pyc
 .cargo/

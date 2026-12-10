@@ -1,6 +1,8 @@
 import io
 import json
 import unittest
+import urllib.error
+import urllib.request
 from unittest import mock
 
 import watch
@@ -57,7 +59,7 @@ class SendTests(unittest.TestCase):
 
     def test_relay_failure_falls_back_to_the_command_hook(self):
         with mock.patch.object(watch.os.path, "isfile", return_value=True), mock.patch.object(watch.subprocess, "run") as run:
-            run.return_value.returncode = 1
+            run.side_effect = [mock.Mock(returncode=1), mock.Mock(returncode=0)]
             watch.send(self.event, "local-hook")
         self.assertEqual(run.call_count, 2)
         self.assertEqual(run.call_args.args, ("local-hook",))
@@ -67,6 +69,38 @@ class SendTests(unittest.TestCase):
         with mock.patch.object(watch.os.path, "isfile", return_value=False), mock.patch.object(watch.sys, "stderr", new_callable=io.StringIO) as log:
             watch.send(self.event, None)
         self.assertEqual(json.loads(log.getvalue()), self.event)
+
+    def test_failed_hook_logs_the_event(self):
+        for failure in [mock.Mock(returncode=1), OSError(), watch.subprocess.TimeoutExpired("local-hook", 60)]:
+            with self.subTest(failure=failure), mock.patch.object(watch.os.path, "isfile", return_value=False), mock.patch.object(watch.subprocess, "run", side_effect=[failure]), mock.patch.object(watch.sys, "stderr", new_callable=io.StringIO) as log:
+                watch.send(self.event, "local-hook")
+            self.assertEqual(json.loads(log.getvalue()), self.event)
+
+
+class ProbeTests(unittest.TestCase):
+    def test_redirect_does_not_open_another_url(self):
+        handler = watch.NoProbeRedirect()
+        handler.parent = mock.Mock()
+        request = urllib.request.Request("https://gateway.example", data=b"{}")
+        response = handler.http_error_302(request, io.BytesIO(), 302, "Found", {"location": "https://other.example"})
+        self.assertIsNone(response)
+        handler.parent.open.assert_not_called()
+
+    def test_probe_treats_redirects_and_non_object_responses_as_failed_checks(self):
+        with mock.patch.object(watch.urllib.request, "build_opener") as build_opener:
+            opener = build_opener.return_value
+            with urllib.error.HTTPError(None, 302, "Found", {}, io.BytesIO()) as error:
+                opener.open.side_effect = error
+                self.assertFalse(watch.probe("https://gateway.example", "unused"))
+            self.assertIsInstance(build_opener.call_args.args[0], watch.NoProbeRedirect)
+            response = mock.MagicMock(status=200)
+            response.__enter__.return_value = response
+            opener.open.side_effect = None
+            opener.open.return_value = response
+            response.read.return_value = "[]"
+            self.assertFalse(watch.probe("https://gateway.example", "unused"))
+            response.read.return_value = '{"label": "SAFE"}'
+            self.assertTrue(watch.probe("https://gateway.example", "unused"))
 
 
 if __name__ == "__main__":

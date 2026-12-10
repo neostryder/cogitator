@@ -1676,15 +1676,13 @@ pub fn spawn_gate_watch(manager: Arc<Manager>) {
             }
             if gate.config().pressure_shed {
                 manager.shed_pressure().await;
-                if gate.config().notify {
-                    if let Some(status) = manager.pressure_status() {
-                        if let Some((title, body)) = pressure_notice(&status, &mut told, &mut pressure_was_active) {
-                            if last_pressure_toast.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
-                                crate::notify::toast(title, &body);
-                                last_pressure_toast = Some(Instant::now());
-                            }
-                        }
-                    }
+                if gate.config().notify
+                    && let Some(status) = manager.pressure_status()
+                    && let Some((title, body)) = pressure_notice(&status, &mut told, &mut pressure_was_active)
+                    && last_pressure_toast.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+                {
+                    crate::notify::toast(title, &body);
+                    last_pressure_toast = Some(Instant::now());
                 }
             }
             let now_present = gate.sample().idle_secs < gate.config().idle_secs;

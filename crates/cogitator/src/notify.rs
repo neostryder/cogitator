@@ -82,14 +82,14 @@ fn notifications_disabled(value: Option<std::ffi::OsString>) -> bool {
     value.is_some_and(|value| !value.is_empty())
 }
 
-fn dispatch_notice(title: &str, body: &str, fallback: impl FnOnce(&str, &str) + Send + 'static) {
+pub fn toast(title: &str, body: &str) {
     if notifications_disabled(std::env::var_os("COGITATOR_NO_NOTIFY")) {
         return;
     }
     let client = std::env::var_os("CRESSET_CLIENT_PATH").filter(|path| !path.is_empty());
     #[cfg(not(windows))]
     if client.is_none() {
-        return fallback(title, body);
+        return local_toast(title, body);
     }
     let (title, body) = (title.to_owned(), body.to_owned());
     // The bridge and the desktop shell can block the async worker.
@@ -98,20 +98,40 @@ fn dispatch_notice(title: &str, body: &str, fallback: impl FnOnce(&str, &str) + 
             client.is_some_and(|client| {
                 std::path::Path::new(&client).is_file() && cresset_delivery(&client, &cresset_event(&title), 10_000)
             })
-        }, fallback);
+        }, local_toast);
     });
 }
 
-pub fn toast(title: &str, body: &str) {
-    dispatch_notice(title, body, local_toast);
+pub fn share_request(command: Option<&[String]>, person: &str, want: &str) {
+    share_request_with(
+        notifications_disabled(std::env::var_os("COGITATOR_NO_NOTIFY")), command, person, want, toast,
+        |mut command| {
+            std::thread::spawn(move || {
+                if !command.status().is_ok_and(|status| status.success()) {
+                    tracing::warn!("share request notification failed");
+                }
+            });
+        },
+    );
 }
 
-pub fn share_request(command: Option<&[String]>, person: &str, want: &str) {
+fn share_request_with(
+    disabled: bool,
+    command: Option<&[String]>,
+    person: &str,
+    want: &str,
+    notice: impl FnOnce(&str, &str),
+    run: impl FnOnce(std::process::Command),
+) {
+    if disabled {
+        return;
+    }
     #[cfg(windows)]
     let body = &format!("{person} requested {want}");
     #[cfg(not(windows))]
     let body = "A guest requested a grant.";
-    let command = command.and_then(|command| command.split_first()).map(|(program, args)| {
+    notice("Cogitator share request", body);
+    if let Some((program, args)) = command.and_then(|command| command.split_first()) {
         let mut command = std::process::Command::new(program);
         command.args(args).arg(person).arg(want)
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -120,23 +140,36 @@ pub fn share_request(command: Option<&[String]>, person: &str, want: &str) {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
-        command
-    });
-    dispatch_notice("Cogitator share request", body, move |title, body| {
-        if let Some(mut command) = command {
-            std::thread::spawn(move || {
-                if !command.status().is_ok_and(|status| status.success()) {
-                    tracing::warn!("share request notification failed");
-                }
-            });
-        }
-        local_toast(title, body);
-    });
+        run(command);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_request_runs_the_hook_regardless_of_relay_acknowledgment() {
+        let command = ["stub-hook".into(), "fixed-arg".into()];
+        for (disabled, acknowledged, hooks, toasts) in [
+            (false, true, 1, 0),
+            (false, false, 1, 1),
+            (true, false, 0, 0),
+        ] {
+            let (mut sent, mut shown, mut ran) = (0, 0, 0);
+            share_request_with(disabled, Some(&command), "Guest", "Chat", |title, body| {
+                deliver_toast(title, body, || {
+                    sent += 1;
+                    acknowledged
+                }, |_, _| shown += 1);
+            }, |command| {
+                assert_eq!(command.get_program(), "stub-hook");
+                assert_eq!(command.get_args().collect::<Vec<_>>(), ["fixed-arg", "Guest", "Chat"]);
+                ran += 1;
+            });
+            assert_eq!((sent, shown, ran), (usize::from(!disabled), toasts, hooks));
+        }
+    }
 
     #[test]
     fn cresset_acknowledgment_suppresses_the_toast_and_failures_are_never_retried() {

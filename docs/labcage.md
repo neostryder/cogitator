@@ -31,7 +31,7 @@ Run `labcage.sh build` once to build the agent image, and again after a version 
 
 ## The key
 
-Running `up` creates a `share` key for the selected role or model with class `low`. That class makes the cage wait for capacity and prevents it from evicting other work. The key cannot call management, install, or passthrough service endpoints. The script passes the key to the container through its environment without writing it to a cage state file. Anyone who can inspect the container through the runtime can read its environment. The key stays valid until it is revoked.
+Running `up` creates a `share` key for the selected role or model with class `low`. The ID must contain no commas or control characters. That class makes the cage wait for capacity and prevents it from evicting other work. The key cannot call management, install, or passthrough service endpoints. The script passes the key to the container through its environment without writing it to a cage state file. Anyone who can inspect the container through the runtime can read its environment. The key stays valid until it is revoked.
 
 ## Scope
 

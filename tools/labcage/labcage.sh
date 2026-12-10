@@ -74,7 +74,7 @@ validate_scope() {
 }
 
 make_opencode_conf() {
-  model="$1"
+  json_model=$(printf '%s' "$1" | sed 's/[\\"]/\\&/g')
   cat > "$STATE/opencode.json" <<EOF
 {
   "\$schema": "https://opencode.ai/config.json",
@@ -85,10 +85,10 @@ make_opencode_conf() {
       "npm": "@ai-sdk/openai-compatible",
       "name": "Cogitator (labcage)",
       "options": { "baseURL": "http://lab-gw:$GWPORT/v1", "apiKey": "{env:LAB_KEY}" },
-      "models": { "$model": { "name": "$model", "limit": { "context": 32768, "output": 8192 } } }
+      "models": { "$json_model": { "name": "$json_model", "limit": { "context": 32768, "output": 8192 } } }
     }
   },
-  "model": "cogitator/$model"
+  "model": "cogitator/$json_model"
 }
 EOF
 }
@@ -113,9 +113,9 @@ case "$cmd" in
     ;;
   up)
     model="${1:-lab-agent}"
-    case "$model" in
-      *[!A-Za-z0-9._:/@-]*) echo "The role or model ID contains unsupported characters." >&2; exit 2 ;;
-    esac
+    if [ "${model#*,}" != "$model" ] || [ "$(printf '%s' "$model" | LC_ALL=C tr -d '[:cntrl:]')" != "$model" ]; then
+      echo "The role or model ID cannot contain commas or control characters." >&2; exit 2
+    fi
     validate_scope
     down || { echo "The previous cage key could not be revoked. Check the gateway config and run 'labcage.sh down'." >&2; exit 1; }
     cp "$SCOPE" "$EFFECTIVE"

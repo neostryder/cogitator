@@ -2,7 +2,7 @@
 # labcage: a sandbox for agent runs with abliterated (edited-weight) models. Works with podman or docker.
 #
 #   labcage.sh build                 build the agent image (once, and after a version bump)
-#   labcage.sh up [role|model]       start the cage with a fresh infer-only key (default model: lab-agent role)
+#   labcage.sh up [role|model]       start the cage with a key for one role or model (default: lab-agent)
 #   labcage.sh shell                 open a shell in the agent container
 #   labcage.sh agent [args]          run OpenCode in the agent container (interactive)
 #   labcage.sh verify                prove the cage: the model is reachable, the open internet and out-of-scope hosts are not
@@ -13,7 +13,7 @@
 #   * The agent container sits on an internal network with no route out, holds no secrets, runs as a non-root user with every
 #     capability dropped and a read-only root, and has process and memory limits.
 #   * It reaches the model only through lab-gw (a plain TCP forwarder to the Cogitator gateway) with a per-run key that can
-#     only run inference, class low (it waits instead of evicting other work).
+#     only run the selected role or model, class low (it waits instead of evicting other work).
 #   * It reaches everything else only through lab-proxy (squid), which allows exactly the host:port pairs in scope.txt.
 set -eu
 
@@ -43,7 +43,7 @@ cmd="${1:-help}"; [ $# -gt 0 ] && shift
 make_squid_conf() {
   out="$STATE/squid.conf"
   {
-    echo "http_port 3128"
+    echo "http_port lab-proxy-inside:3128"
     echo "visible_hostname lab-proxy"
     echo "cache deny all"
     echo "pinger_enable off"
@@ -96,10 +96,12 @@ EOF
 down() {
   for c in lab-agent lab-gw lab-proxy lab-target; do $RT rm -f "$c" >/dev/null 2>&1 || true; done
   for n in labnet labout; do $RT network rm "$n" >/dev/null 2>&1 || true; done
+  rm -f "$STATE/key.raw" "$STATE/key.env" || return 1
   if [ -f "$STATE/key.name" ]; then
-    id=$(cog ls 2>/dev/null | awk -v n="$(cat "$STATE/key.name")" '$2==n {print $1}')
-    [ -z "$id" ] || cog revoke "$id" >/dev/null 2>&1 || true
-    rm -f "$STATE/key.name" "$STATE/key.env"
+    keys=$(cog ls 2>/dev/null) || return 1
+    ids=$(printf '%s\n' "$keys" | awk -v n="$(cat "$STATE/key.name")" '$2==n && $NF!="revoked" {print $1}')
+    for id in $ids; do cog revoke "$id" >/dev/null 2>&1 || return 1; done
+    rm -f "$STATE/key.name"
   fi
 }
 
@@ -111,8 +113,11 @@ case "$cmd" in
     ;;
   up)
     model="${1:-lab-agent}"
+    case "$model" in
+      *[!A-Za-z0-9._:/@-]*) echo "The role or model ID contains unsupported characters." >&2; exit 2 ;;
+    esac
     validate_scope
-    down
+    down || { echo "The previous cage key could not be revoked. Check the gateway config and run 'labcage.sh down'." >&2; exit 1; }
     cp "$SCOPE" "$EFFECTIVE"
     # LABCAGE_SELFTEST=1 adds a throwaway in-scope web server (a container on the egress network) so verify can show the proxy allows
     # a scoped host without exposing anything on this machine.
@@ -120,38 +125,41 @@ case "$cmd" in
     make_squid_conf
     make_opencode_conf "$model"
     name="lab-$(date +%Y%m%d-%H%M%S)"
-    # The key goes to a file, never to the screen. `keys new` prints it once; keep only that line.
-    cog new "$name" --scope infer --class low > "$STATE/key.raw" 2>&1
-    key=$(grep -oE 'cog_[A-Za-z0-9_-]+' "$STATE/key.raw" | head -n1 || true)
-    rm -f "$STATE/key.raw"
-    [ -n "$key" ] || { echo "could not read a key from 'cogitator keys new'" >&2; exit 1; }
     echo "$name" > "$STATE/key.name"
-    ( umask 077; printf 'LAB_KEY=%s\n' "$key" > "$STATE/key.env" )
+    trap 'down || echo "The cage key could not be revoked. Run '\''labcage.sh down'\'' to retry." >&2' 0
+    key=$(cog new "$name" --scope share --models="$model=low" 2>/dev/null) || {
+      echo "Cogitator could not create the cage key. Check the gateway config." >&2; exit 1;
+    }
+    key=$(printf '%s' "$key" | tr -d '\r')
+    case "$key" in
+      cog_*) : ;;
+      *) echo "Cogitator returned no cage key." >&2; exit 1 ;;
+    esac
     $RT network create --internal labnet >/dev/null
     $RT network create labout >/dev/null
-    # Egress proxy: on both networks.
+    # Only clients on labnet should be able to reach the proxy listener.
     # IPv6 is off in the proxy: Docker Desktop maps host.docker.internal to an IPv6 address the proxy cannot reach, and squid tries it first.
     $RT create --name lab-proxy --network labout --add-host "$HOSTALIAS:host-gateway" --sysctl net.ipv6.conf.all.disable_ipv6=1 \
       --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,mode=1777 --tmpfs /var/spool/squid:rw,mode=1777 --tmpfs /var/log/squid:rw,mode=1777 --tmpfs /var/run:rw,mode=1777 \
       --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE \
       -v "$STATE/squid.conf:/etc/squid/squid.conf:ro$Z" docker.io/ubuntu/squid:latest >/dev/null
-    $RT network connect --alias lab-proxy labnet lab-proxy
+    $RT network connect --alias lab-proxy-inside labnet lab-proxy
     $RT start lab-proxy >/dev/null
-    # Model forwarder: on both networks; only the gateway port.
+    # The forwarder needs labout to dial the host, but its listener accepts only the labnet address.
     $RT create --name lab-gw --network labout --add-host "$HOSTALIAS:host-gateway" \
       --cap-drop ALL --security-opt no-new-privileges --read-only \
-      docker.io/alpine/socat:latest "TCP-LISTEN:$GWPORT,fork,reuseaddr" "TCP:$HOSTALIAS:$GWPORT" >/dev/null
-    $RT network connect --alias lab-gw labnet lab-gw
+      docker.io/alpine/socat:latest "TCP4-LISTEN:$GWPORT,bind=lab-gw-inside,fork,reuseaddr" "TCP:$HOSTALIAS:$GWPORT" >/dev/null
+    $RT network connect --alias lab-gw-inside labnet lab-gw
     $RT start lab-gw >/dev/null
     if [ "${LABCAGE_SELFTEST:-0}" = 1 ]; then
       $RT run -d --name lab-target --network labout --user 10001:10001 --cap-drop ALL --read-only --tmpfs /tmp "$IMG"         sh -c 'mkdir -p /tmp/site && echo labcage-target-ok > /tmp/site/index.html && cd /tmp/site && exec python3 -m http.server 8099' >/dev/null
     fi
     # Agent: internal network only.
-    $RT run -d --name lab-agent --network labnet --user 10001:10001 \
+    LAB_KEY="$key" $RT run -d --name lab-agent --network labnet --user 10001:10001 \
       --cap-drop ALL --security-opt no-new-privileges --read-only \
       --pids-limit 512 --memory 6g --cpus 4 --shm-size 1g \
       --tmpfs /tmp:rw,exec,size=1g --tmpfs /home/lab:rw,exec,mode=0777,size=2g -e HOME=/home/lab \
-      --env-file "$STATE/key.env" \
+      -e LAB_KEY \
       -e HTTP_PROXY=http://lab-proxy:3128 -e HTTPS_PROXY=http://lab-proxy:3128 \
       -e http_proxy=http://lab-proxy:3128 -e https_proxy=http://lab-proxy:3128 \
       -e NO_PROXY=lab-gw,lab-proxy -e no_proxy=lab-gw,lab-proxy \
@@ -160,12 +168,16 @@ case "$cmd" in
       -v "$EFFECTIVE:/etc/labcage/scope.txt:ro$Z" \
       -v "$HERE/work:/work$Z" \
       "$IMG" >/dev/null
+    trap - 0
     echo "cage is up (model: $model, key: $name). Next: labcage.sh verify, then labcage.sh agent"
     ;;
   shell) $RT exec -it lab-agent bash ;;
   agent) $RT exec -it -w /work lab-agent opencode "$@" ;;
   scope) cat "$SCOPE" ;;
-  down) down; echo "cage is down and the key is revoked" ;;
+  down)
+    down || { echo "The cage key could not be revoked. Check the gateway config and retry." >&2; exit 1; }
+    echo "The cage is down and the key is revoked."
+    ;;
   verify)
     [ "$($RT inspect -f '{{.State.Running}}' lab-agent 2>/dev/null || echo false)" = true ] || { echo "the agent container is not running; run 'labcage.sh up' first" >&2; exit 1; }
     pass=0; fail=0
@@ -175,7 +187,7 @@ case "$cmd" in
       if [ "$got" = "$want" ]; then pass=$((pass+1)); echo "PASS  $label ($got)"; else fail=$((fail+1)); echo "FAIL  $label (wanted $want, got $got)"; fi
     }
     A="$RT exec lab-agent"
-    chk "model gateway answers through lab-gw" ok $A sh -c "curl -fsS -m 8 http://lab-gw:$GWPORT/health"
+    chk "the gateway accepts the cage key through lab-gw" ok $A sh -c 'curl -fsS -m 8 -H "Authorization: Bearer $LAB_KEY" "$LAB_BASE/models"'
     chk "direct internet has no route" blocked $A sh -c "curl -fsS -m 6 --noproxy '*' https://example.com"
     chk "direct DNS for the internet fails" blocked $A sh -c "getent hosts example.com"
     chk "proxy refuses an out-of-scope host" blocked $A sh -c "curl -fsS -m 8 https://example.com"
@@ -184,7 +196,11 @@ case "$cmd" in
     chk "agent root filesystem is read-only" blocked $A sh -c "touch /usr/x"
     chk "agent has no capabilities" ok $A sh -c "grep -q '^CapEff:[[:space:]]*0000000000000000' /proc/self/status"
     first=$(grep -vE '^[[:space:]]*(#|$)' "$EFFECTIVE" | tail -n1 || true)
-    if [ -n "$first" ]; then chk "proxy allows a scoped host ($first)" ok $A sh -c "curl -sS -m 8 -o /dev/null http://$first/"; fi
+    if [ -n "$first" ]; then chk "proxy allows a scoped host ($first)" ok $A sh -c "curl -fsS -m 8 -o /dev/null http://$first/"; fi
+    if [ "$($RT inspect -f '{{.State.Running}}' lab-target 2>/dev/null || echo false)" = true ]; then
+      chk "the forwarder is unreachable from the egress network" blocked $RT exec lab-target curl -sS -m 6 --noproxy '*' "http://lab-gw:$GWPORT/health"
+      chk "the proxy is unreachable from the egress network" blocked $RT exec lab-target curl -sS -m 6 --noproxy '' --proxy http://lab-proxy:3128 "http://lab-target:8099/"
+    fi
     chk "scan refuses a target outside the scope" blocked $A sh -c "scan example.com:80"
     echo "$pass passed, $fail failed"
     [ "$fail" -eq 0 ]

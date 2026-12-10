@@ -23,15 +23,15 @@ An abliterated model has had its refusal behavior edited out of the weights, so 
 
 ## Commands
 
-Run `labcage.sh build` once to build the agent image, and again after a version bump. `labcage.sh up [role]` starts the cage with a fresh key, and the role defaults to lab-agent. `verify` runs the isolation checks described below, `shell` opens a shell, `agent` runs OpenCode in the agent container, and `scope` prints the scope file. `down` stops everything and revokes the key.
+Run `labcage.sh build` once to build the agent image, and again after a version bump. `labcage.sh up [role|model]` starts the cage with a fresh key. The default role is `lab-agent`. `verify` runs the isolation checks described below, `shell` opens a shell, `agent` runs OpenCode in the agent container, and `scope` prints the scope file. `down` stops the containers and revokes the key. If revocation fails, the script keeps the key's name so `down` can retry.
 
 ## Containers
 
-`lab-agent` runs on an internal network, `labnet`, that has no route out. It runs as a non-root user (uid 10001) with every Linux capability dropped, a read-only root filesystem, a process limit of 512, 6 GB of memory, and 4 CPUs. It holds no secrets except its own per-run key. `lab-gw` is a plain TCP forwarder (socat) that carries only the gateway port (8470) from the cage to Cogitator on the host. `lab-proxy` is a squid proxy attached to both networks and is the only way out. `lab-target` exists only in self-test mode.
+`lab-agent` runs on the internal network, `labnet`. It runs as a non-root user (uid 10001) with every Linux capability dropped, a read-only root filesystem, a process limit of 512, 6 GB of memory, and 4 CPUs. It holds its own per-run key. The `lab-gw` TCP forwarder and `lab-proxy` Squid proxy listen on `labnet` and use `labout` for outbound connections. The forwarder connects to the Cogitator gateway on the host (port 8470 by default). `lab-target` exists only in self-test mode.
 
 ## The key
 
-Running `up` creates a key with `cogitator keys new lab-<date>-<time> --scope infer --class low`. The key can run inference, and it cannot make admin or install calls. Class low means the cage waits for the gate instead of evicting other work. The key lives in a mode-0600 file in the state folder and is never printed, and it stays valid until `down` revokes it.
+Running `up` creates a `share` key for the selected role or model with class `low`. That class makes the cage wait for capacity and prevents it from evicting other work. The key cannot call management, install, or passthrough service endpoints. The script passes the key to the container through its environment without writing it to a cage state file. Anyone who can inspect the container through the runtime can read its environment. The key stays valid until it is revoked.
 
 ## Scope
 
@@ -43,7 +43,7 @@ The agent image is node 24 on Debian bookworm slim with OpenCode 1.19.5 (MIT) as
 
 ## Verify
 
-`labcage.sh verify` runs ten checks and exits nonzero if any of them fails. It confirms that the model gateway answers through lab-gw, that direct internet access has no route, that direct DNS for the internet fails, that the proxy refuses an out-of-scope host, that the proxy refuses a scoped host on a wrong port, that the agent holds no cloud or host secrets, that the root filesystem is read-only, that the agent has no capabilities, that the proxy allows a scoped host, and that `scan` refuses a target outside the scope. It does not run if the agent container is not up, and the allow check needs at least one scope entry. Set `LABCAGE_SELFTEST=1` when running `up` to start a throwaway web server container and add it to the scope, which gives the allow check a target without exposing anything on the machine.
+`labcage.sh verify` requires a running cage and exits nonzero if a check fails. It checks that the gateway accepts the cage key, that direct internet connections and DNS lookups fail, and that the proxy rejects an out-of-scope host and port. It also checks the container's environment, read-only root filesystem, and dropped capabilities, and confirms that `scan` refuses an out-of-scope target. If the scope has entries, its last target must return a successful HTTP response through the proxy. Set `LABCAGE_SELFTEST=1` when running `up` to add a throwaway web server on `labout`. This gives the allow check a target and checks that the forwarder and proxy refuse connections from `labout`.
 
 ## Environment variables
 
@@ -51,7 +51,7 @@ The agent image is node 24 on Debian bookworm slim with OpenCode 1.19.5 (MIT) as
 
 ## Limits
 
-The cage controls what the agent can reach. It does not control what the agent writes inside its work folder, `tools/labcage/work`, which is mounted at /work. Anything an edited model produces is untrusted and has to be read before it is used anywhere else. The proxy does not inspect HTTPS contents and allows or denies only by host and port. Scan only apps you run.
+The cage limits network access through its proxy and forwarder. The proxy decides by host and port and cannot inspect encrypted HTTPS contents. The host firewall must also restrict services reachable from the container networks. Treat everything written to `tools/labcage/work`, which is mounted at `/work`, as untrusted. Scan only apps you run.
 
 ## Platform notes
 

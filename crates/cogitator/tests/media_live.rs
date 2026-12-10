@@ -60,7 +60,7 @@ async fn a_real_comfyui_makes_a_picture_through_the_queue() {
     let keys_path = dir.join("keys.json");
     let key = KeyStore::open(&keys_path).unwrap().create("live", Scope::Infer).unwrap();
     let manager = Manager::new(&cfg);
-    let state = gateway::app_state(manager.clone(), keys_path).unwrap();
+    let state = gateway::app_state(manager.clone(), keys_path).unwrap().without_share_request_notifications();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });

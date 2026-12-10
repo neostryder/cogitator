@@ -172,7 +172,7 @@ async fn gateway(access: Option<AccessConfig>) -> Gateway {
     let manage_key = store.create("test-manage", Scope::Manage).unwrap();
     let share_key = store.create_share("guest", vec![ShareModel { id: "chat".into(), class: Class::Low }]).unwrap();
     let manager = Manager::new(&cfg);
-    let mut state = gateway::app_state(manager, keys_path).unwrap();
+    let mut state = gateway::app_state(manager, keys_path).unwrap().without_share_request_notifications();
     if let Some(access) = &access {
         state = state.with_access(std::sync::Arc::new(Access::with_keys(access, serde_json::from_str::<JwkSet>(&keys().jwks).unwrap())));
     }

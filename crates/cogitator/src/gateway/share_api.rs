@@ -545,11 +545,13 @@ async fn request_access(
         )
     }) {
         Ok(request) => {
-            crate::notify::share_request(
-                state.sharing.config.on_share_request.as_deref(),
-                &identity.person,
-                &request.want,
-            );
+            if state.share_request_notifications {
+                crate::notify::share_request(
+                    state.sharing.config.on_share_request.as_deref(),
+                    &identity.person,
+                    &request.want,
+                );
+            }
             (StatusCode::CREATED, Json(request)).into_response()
         }
         Err(err) => share_error(err),

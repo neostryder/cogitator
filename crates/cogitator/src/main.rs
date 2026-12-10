@@ -718,9 +718,7 @@ async fn main() -> Result<()> {
             let doc = cogitator::discovery::build(&manager, &cfg.listen);
             cogitator::discovery::write(&cfg.data_dir, &doc).context("writing the discovery file")?;
             let listener = tokio::net::TcpListener::bind(&cfg.listen).await.with_context(|| format!("binding {}", cfg.listen))?;
-            if cfg.sharing.trust_cloudflare_connecting_ip
-                && !listener.local_addr()?.ip().to_canonical().is_loopback()
-            {
+            if cloudflare_client_ip_warning(cfg.sharing.trust_cloudflare_connecting_ip, listener.local_addr()?) {
                 tracing::warn!(listen = %cfg.listen, "trust_cloudflare_connecting_ip is enabled on a non-loopback listener. Only loopback proxies can supply the client IP.");
             }
             let usage_state = state.clone();
@@ -758,6 +756,18 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn cloudflare_client_ip_warning(trust: bool, listen: std::net::SocketAddr) -> bool {
+    trust && !listen.ip().to_canonical().is_loopback()
+}
+
+#[test]
+fn cloudflare_client_ip_warning_requires_trust_and_a_non_loopback_address() {
+    assert!(cloudflare_client_ip_warning(true, "0.0.0.0:0".parse().unwrap()));
+    assert!(!cloudflare_client_ip_warning(false, "0.0.0.0:0".parse().unwrap()));
+    assert!(!cloudflare_client_ip_warning(true, "127.0.0.1:0".parse().unwrap()));
+    assert!(!cloudflare_client_ip_warning(true, "[::ffff:127.0.0.1]:0".parse().unwrap()));
 }
 
 fn run_init(args: &InitArgs) -> Result<()> {

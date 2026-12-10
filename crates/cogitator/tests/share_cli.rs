@@ -13,7 +13,7 @@ fn command(config: &Path, args: &[&str]) -> Command {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    command.arg("--config").arg(config).args(args);
+    command.arg("--config").arg(config).args(args).env("COGITATOR_NO_NOTIFY", "1");
     command
 }
 
@@ -277,46 +277,35 @@ fn share_cli_manages_invites_grants_and_requests() {
 }
 
 #[test]
-fn serve_warns_once_when_trusting_cloudflare_ip_on_a_non_loopback_listener() {
+fn serve_accepts_cloudflare_ip_trust_on_loopback_without_a_warning() {
     use std::time::{Duration, Instant};
 
-    for (listen, trust, expected) in [
-        ("0.0.0.0:0", true, 1),
-        ("127.0.0.1:0", true, 0),
-        ("0.0.0.0:0", false, 0),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("cogitator.toml");
-        let data_dir = dir.path().to_string_lossy().replace('\\', "/");
-        let log = dir.path().join("logs/cogitator.log");
-        std::fs::write(
-            &config,
-            format!(
-                "data_dir = {}\nlisten = '{listen}'\ntrust_cloudflare_connecting_ip = {trust}\n",
-                json!(data_dir)
-            ),
-        )
-        .unwrap();
-        let mut child = command(&config, &["serve"]).spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let output = loop {
-            let output = std::fs::read_to_string(&log).unwrap_or_default();
-            if output.contains("cogitator is up")
-                || Instant::now() >= deadline
-                || child.try_wait().unwrap().is_some()
-            {
-                break output;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        let _ = child.kill();
-        child.wait().unwrap();
-        assert!(output.contains("cogitator is up"));
-        assert_eq!(
-            output
-                .matches("trust_cloudflare_connecting_ip is enabled")
-                .count(),
-            expected
-        );
-    }
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("cogitator.toml");
+    let data_dir = dir.path().to_string_lossy().replace('\\', "/");
+    let log = dir.path().join("logs/cogitator.log");
+    std::fs::write(
+        &config,
+        format!(
+            "data_dir = {}\nlisten = '127.0.0.1:0'\ntrust_cloudflare_connecting_ip = true\n",
+            json!(data_dir)
+        ),
+    )
+    .unwrap();
+    let mut child = command(&config, &["serve"]).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let output = loop {
+        let output = std::fs::read_to_string(&log).unwrap_or_default();
+        if output.contains("cogitator is up")
+            || Instant::now() >= deadline
+            || child.try_wait().unwrap().is_some()
+        {
+            break output;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert!(output.contains("cogitator is up"));
+    assert!(!output.contains("trust_cloudflare_connecting_ip is enabled"));
 }

@@ -52,6 +52,7 @@ pub struct AppState {
     access: Option<Arc<crate::access::Access>>,
     embeddings: Arc<embedding_spread::Spread>,
     sharing: Arc<share_api::Settings>,
+    share_request_notifications: bool,
 }
 
 impl AppState {
@@ -87,6 +88,12 @@ impl AppState {
 
     pub fn with_sharing(mut self, config: cogitator_core::config::ShareConfig, tokens: Option<Arc<dyn crate::cloudflare::ServiceTokens>>) -> Self {
         self.sharing = Arc::new(share_api::Settings::new(config, tokens));
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn without_share_request_notifications(mut self) -> Self {
+        self.share_request_notifications = false;
         self
     }
 
@@ -163,7 +170,7 @@ pub fn app_state(manager: Arc<Manager>, keys_path: PathBuf) -> Result<AppState, 
     let installs = InstallQueue::open(manager.data_dir().to_path_buf(), installer::hf_endpoint())
         .with_registrar(Arc::new(move || registrar.register_installed()))
         .with_budget(Arc::new(move || budgeter.view().budget_mb));
-    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default(), media, sources, profiles, samples, access: None, embeddings: Arc::default(), sharing: Arc::default() })
+    Ok(AppState { manager, keys: Arc::new(Mutex::new(KeyCache::open(keys_path)?)), listen: "127.0.0.1:8470".into(), installs, fleet: Arc::new(Fleet::solo("cogitator")), hf: installer::hf_endpoint().trim_end_matches('/').to_string(), activity: Arc::default(), browse: Arc::default(), media, sources, profiles, samples, access: None, embeddings: Arc::default(), sharing: Arc::default(), share_request_notifications: true })
 }
 
 pub fn router(state: AppState) -> Router {

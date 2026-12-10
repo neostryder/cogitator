@@ -17,10 +17,10 @@ fn version_tokens(version: &str) -> Vec<String> {
     if let Some(bare) = version.strip_prefix('v') {
         tokens.push(bare.to_string());
     }
-    if version.starts_with("master-") {
-        if let Some(hash) = version.rsplit('-').next() {
-            tokens.push(format!("master-{hash}"));
-        }
+    if version.starts_with("master-")
+        && let Some(hash) = version.rsplit('-').next()
+    {
+        tokens.push(format!("master-{hash}"));
     }
     tokens.sort_by_key(|t| std::cmp::Reverse(t.len()));
     tokens.dedup();

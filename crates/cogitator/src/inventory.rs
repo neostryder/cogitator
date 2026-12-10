@@ -126,10 +126,10 @@ pub async fn newest_release(client: &reqwest::Client, engine: &str) -> Result<Re
     let (_, repo, marker) = UPSTREAM.iter().find(|(id, _, _)| *id == engine).ok_or_else(|| "no known upstream".to_string())?;
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=15");
     let mut req = client.get(url).header("Accept", "application/vnd.github+json");
-    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
-        if !token.trim().is_empty() {
-            req = req.bearer_auth(token.trim());
-        }
+    if let Ok(token) = std::env::var("GITHUB_TOKEN")
+        && !token.trim().is_empty()
+    {
+        req = req.bearer_auth(token.trim());
     }
     let resp = req.send().await.map_err(|e| format!("feed unreachable: {e}"))?;
     let status = resp.status();
@@ -162,10 +162,10 @@ fn now_secs() -> u64 {
 pub async fn newest_release_cached(client: &reqwest::Client, data_dir: &Path, engine: &str) -> Result<Release, String> {
     let file = data_dir.join("updates").join(format!("feed-{engine}.json"));
     let stored: Option<Cached> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    if let Some(c) = &stored {
-        if now_secs().saturating_sub(c.fetched) < FEED_TTL_SECS {
-            return Ok(c.release.clone());
-        }
+    if let Some(c) = &stored
+        && now_secs().saturating_sub(c.fetched) < FEED_TTL_SECS
+    {
+        return Ok(c.release.clone());
     }
     match newest_release(client, engine).await {
         Ok(release) => {

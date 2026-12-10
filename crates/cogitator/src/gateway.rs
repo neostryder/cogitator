@@ -1673,11 +1673,11 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
         let _ = log.patch(&id, |job| job.model = Some(crate::jobs::metadata_line(&model)));
     }
     note.bytes = bytes.len() as u64;
-    if !upload {
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            note.stream = v["stream"].as_bool().unwrap_or(false);
-            note.structured = v.get("response_format").is_some_and(|x| !x.is_null());
-        }
+    if !upload
+        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    {
+        note.stream = v["stream"].as_bool().unwrap_or(false);
+        note.structured = v.get("response_format").is_some_and(|x| !x.is_null());
     }
 
     let exact = shared.is_some_and(|model| model.0.kind == GrantKind::Model && state.manager.is_role(&model.0.id));

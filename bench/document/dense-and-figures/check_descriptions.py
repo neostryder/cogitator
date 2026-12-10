@@ -4,20 +4,22 @@ Each figure in figures/ goes to /v1/cogitator/read as a figure region with the c
 when every group of words in the rubric has at least one word in it (case-insensitive), so a description that names the
 kind of figure, its subject, and some value or label from it passes and one that talks about something else does not.
 
-Usage: COGITATOR_KEY_FILE=... python check_descriptions.py [--url http://127.0.0.1:8470] [--key-file D:/Cogitator/infer.key] [--effort balanced]
-The key file holds a bearer key for the gateway. Needs the requests package or falls back to urllib.
+Usage: python check_descriptions.py --key-file path/to/infer.key [--url http://127.0.0.1:8470] [--effort balanced]
+The key file holds a bearer key for the gateway. COGITATOR_KEY_FILE supplies its path when --key-file is omitted.
 """
 
 import argparse
 import base64
 import json
+import os
 import pathlib
 import urllib.request
 
 here = pathlib.Path(__file__).parent
 ap = argparse.ArgumentParser()
 ap.add_argument("--url", default="http://127.0.0.1:8470")
-ap.add_argument("--key-file", default="D:/Cogitator/infer.key")
+key_file = os.environ.get("COGITATOR_KEY_FILE") or None
+ap.add_argument("--key-file", default=key_file, required=key_file is None, help="Path to the gateway key file. The default comes from COGITATOR_KEY_FILE.")
 ap.add_argument("--effort", default="balanced")
 args = ap.parse_args()
 
@@ -30,8 +32,9 @@ for name, spec in rubric.items():
 req = urllib.request.Request(
     args.url + "/v1/cogitator/read",
     data=json.dumps({"effort": args.effort, "regions": regions}).encode(),
-    headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+    headers={"Content-Type": "application/json"},
 )
+req.add_unredirected_header("Authorization", f"Bearer {key}")
 with urllib.request.urlopen(req, timeout=1800) as resp:
     reply = json.load(resp)
 

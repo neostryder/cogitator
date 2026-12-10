@@ -12,7 +12,7 @@ Config comes from the environment:
                            http://host:8470/v1/cogitator (required)
   CLASSIFIER_WATCH_KEY     the Cogitator key to probe with (required)
   CLASSIFIER_WATCH_STATE   state file path (default: classifier-watch-state.json next to this file)
-  CLASSIFIER_WATCH_NOTIFY  The command hook reads event JSON on stdin. With no hook configured, the watcher can write event JSON to stderr.
+  CLASSIFIER_WATCH_NOTIFY  The command hook reads event JSON on stdin. The watcher writes undelivered events to stderr.
 """
 import json
 import os
@@ -29,6 +29,12 @@ PROBE_TEXT = "Please confirm the meeting is still on for Thursday."
 PROBE_TIMEOUT = 20
 
 
+class NoProbeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # The bearer key belongs only to the configured gateway.
+        return None
+
+
 def probe(base, key, timeout=PROBE_TIMEOUT):
     """True when the node answers the classify contract with a label."""
     req = urllib.request.Request(
@@ -38,9 +44,9 @@ def probe(base, key, timeout=PROBE_TIMEOUT):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.build_opener(NoProbeRedirect()).open(req, timeout=timeout) as resp:
             body = json.load(resp)
-        return resp.status == 200 and body.get("label") in ("SAFE", "INJECTION")
+        return resp.status == 200 and isinstance(body, dict) and body.get("label") in ("SAFE", "INJECTION")
     except (urllib.error.URLError, OSError, ValueError):
         return False
 
@@ -97,9 +103,13 @@ def send(event, notify):
         except (OSError, subprocess.TimeoutExpired):
             pass
     if notify:
-        subprocess.run(notify, input=payload.encode(), shell=True, check=False, timeout=60, **flags)
-    else:
-        print(payload, file=sys.stderr)
+        try:
+            result = subprocess.run(notify, input=payload.encode(), shell=True, check=False, timeout=60, **flags)
+            if result.returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    print(payload, file=sys.stderr)
 
 
 def main():

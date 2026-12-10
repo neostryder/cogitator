@@ -78,7 +78,14 @@ fn deliver_toast(title: &str, body: &str, send: impl FnOnce() -> bool, show: imp
     }
 }
 
+fn notifications_disabled(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|value| !value.is_empty())
+}
+
 pub fn toast(title: &str, body: &str) {
+    if notifications_disabled(std::env::var_os("COGITATOR_NO_NOTIFY")) {
+        return;
+    }
     let client = std::env::var_os("CRESSET_CLIENT_PATH").filter(|path| !path.is_empty());
     #[cfg(not(windows))]
     if client.is_none() {
@@ -94,6 +101,9 @@ pub fn toast(title: &str, body: &str) {
 }
 
 pub fn share_request(command: Option<&[String]>, person: &str, want: &str) {
+    if notifications_disabled(std::env::var_os("COGITATOR_NO_NOTIFY")) {
+        return;
+    }
     #[cfg(windows)]
     toast("Cogitator share request", &format!("{person} requested {want}"));
     #[cfg(not(windows))]
@@ -216,11 +226,11 @@ export function httpPost() {
         assert_eq!(cresset_event("private title")["title"], "Cogitator load gate notice");
     }
 
-    /// Shows a real notice; run by hand with `cargo test shows_a_notice -- --ignored` to see the desktop toast.
     #[test]
-    #[ignore = "shows a desktop notice"]
-    fn shows_a_notice() {
-        super::toast("Cogitator is still using the GPU", "gemma-4-12b (6.8 GB) is idle and releases in about 1 min 40 s. Nothing new loads until the machine has been quiet for 5 min.");
-        std::thread::sleep(std::time::Duration::from_secs(3));
+    fn any_nonempty_setting_disables_notifications() {
+        assert!(!notifications_disabled(None));
+        assert!(!notifications_disabled(Some("".into())));
+        assert!(notifications_disabled(Some("1".into())));
+        assert!(notifications_disabled(Some("0".into())));
     }
 }

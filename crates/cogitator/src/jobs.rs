@@ -279,6 +279,14 @@ fn local_process(peer: SocketAddr) -> Option<(u32, u32, String)> {
     if unsafe { GetExtendedTcpTable(words.as_mut_ptr().cast(), &mut size, 0, family, 5, 0) } != 0 {
         return None;
     }
+    let pid = windows_socket_pid(&words, peer)?;
+    crate::gate::process_table()
+        .into_iter()
+        .find(|(p, _, _)| *p == pid)
+}
+
+#[cfg(windows)]
+fn windows_socket_pid(words: &[u32], peer: SocketAddr) -> Option<u32> {
     let pid = match peer.ip() {
         std::net::IpAddr::V4(ip) => {
             let ip = u32::from_ne_bytes(ip.octets());
@@ -307,9 +315,7 @@ fn local_process(peer: SocketAddr) -> Option<(u32, u32, String)> {
                 .find(|row| row[..4] == address && u16::from_be(row[5] as u16) == peer.port())?[13]
         }
     };
-    crate::gate::process_table()
-        .into_iter()
-        .find(|(p, _, _)| *p == pid)
+    Some(pid)
 }
 
 #[cfg(target_os = "linux")]
@@ -2201,14 +2207,14 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn local_fallback_finds_an_ipv6_loopback_process() {
-        let listener = std::net::TcpListener::bind("[::1]:0").unwrap();
-        let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (_accepted, peer) = listener.accept().unwrap();
-        let metadata = Metadata::from_headers(&HeaderMap::new(), Some(peer));
-        assert_eq!(metadata.stamp.pid, Some(std::process::id() as u64));
-        assert_eq!(metadata.attribution.process, Source::Inferred);
-        drop(socket);
+    fn windows_socket_table_matches_an_ipv6_loopback_process() {
+        let mut row = [0; 14];
+        row[3] = u32::from_ne_bytes([0, 0, 0, 1]);
+        row[5] = u32::from(50000u16.to_be());
+        row[13] = 42;
+        let mut table = vec![1];
+        table.extend(row);
+        assert_eq!(windows_socket_pid(&table, "[::1]:50000".parse().unwrap()), Some(42));
     }
 
     #[test]

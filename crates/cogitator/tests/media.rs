@@ -119,7 +119,7 @@ async fn start_with(tag: &str, with_media: bool, keep_results_secs: u64) -> Harn
     let low = store.create_with_class("forge-low", Scope::Infer, Class::Low).unwrap();
     let manager = Manager::new(&cfg);
     cogitator::manager::spawn_idle_sweeper(manager.clone());
-    let state = gateway::app_state(manager.clone(), keys_path).unwrap();
+    let state = gateway::app_state(manager.clone(), keys_path).unwrap().without_share_request_notifications();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });
@@ -538,7 +538,7 @@ async fn restart_over(old: &Harness) -> Harness {
         sharing: Default::default(),
     };
     let manager = Manager::new(&cfg);
-    let state = gateway::app_state(manager.clone(), old.dir.join("keys.json")).unwrap();
+    let state = gateway::app_state(manager.clone(), old.dir.join("keys.json")).unwrap().without_share_request_notifications();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });
@@ -572,7 +572,7 @@ async fn the_engine_idles_out_after_its_ttl_like_any_other() {
     let key = store.create("forge", Scope::Infer).unwrap();
     let manager = Manager::new(&cfg);
     cogitator::manager::spawn_idle_sweeper(manager.clone());
-    let state = gateway::app_state(manager.clone(), keys_path).unwrap();
+    let state = gateway::app_state(manager.clone(), keys_path).unwrap().without_share_request_notifications();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });
@@ -666,7 +666,7 @@ async fn mode_node(tag: &str, gate: Option<Arc<Gate>>) -> Harness {
     let other = store.create("agent", Scope::Infer).unwrap();
     let low = store.create_with_class("forge-low", Scope::Infer, Class::Low).unwrap();
     let manager = Manager::with_gate(&cfg, gate);
-    let state = gateway::app_state(manager.clone(), keys_path).unwrap();
+    let state = gateway::app_state(manager.clone(), keys_path).unwrap().without_share_request_notifications();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });

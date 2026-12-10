@@ -130,7 +130,7 @@ async fn start(tag: &str) -> Harness {
     let mut store = KeyStore::open(&keys_path).unwrap();
     let manage = store.create("t-manage", Scope::Manage).unwrap();
     let manager = Manager::new(&cfg);
-    let state = gateway::app_state(manager, keys_path).unwrap().with_hf_endpoint(&hf_base);
+    let state = gateway::app_state(manager, keys_path).unwrap().without_share_request_notifications().with_hf_endpoint(&hf_base);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });

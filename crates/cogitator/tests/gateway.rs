@@ -99,7 +99,7 @@ async fn media_edits_advertise_models_validate_inputs_and_return_downloads() {
     let guest = keys.create_share("media-test", vec![shared_model("editor", Class::Low)]).unwrap();
     let other = keys.create_share("media-test", vec![shared_model("editor", Class::Normal)]).unwrap();
     let manager = Manager::new(&cfg);
-    let state = gateway::app_state(manager.clone(), keys_path).unwrap();
+    let state = gateway::app_state(manager.clone(), keys_path).unwrap().without_share_request_notifications();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });
@@ -280,6 +280,7 @@ async fn start_node_gated(
     let low = store.create_with_class("test-low", Scope::Infer, Class::Low).unwrap();
     let interactive = store.create_with_class("test-person", Scope::Manage, Class::Interactive).unwrap();
 
+    assert!(gate.as_ref().is_none_or(|gate| !gate.config().notify));
     let manager = Manager::with_gate(&cfg, gate);
     cogitator::manager::spawn_idle_sweeper(manager.clone());
     cogitator::manager::spawn_resident_watchdog(manager.clone());
@@ -288,7 +289,7 @@ async fn start_node_gated(
     let installs = cogitator::installs::InstallQueue::open(dir.clone(), "http://127.0.0.1:9".into());
     let fleet = std::sync::Arc::new(cogitator::fleet::Fleet::from_config(&cfg).unwrap());
     fleet.spawn_poller();
-    let state = gateway::app_state(manager.clone(), keys_path).unwrap().with_installs(installs).with_fleet(fleet);
+    let state = gateway::app_state(manager.clone(), keys_path).unwrap().without_share_request_notifications().with_installs(installs).with_fleet(fleet);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let state = state.with_listen(&listener.local_addr().unwrap().to_string());
@@ -1884,7 +1885,7 @@ fn check_warns_about_more_than_two_engine_backups() {
     let path = dir.path().join("backups.toml");
     std::fs::write(&path, "data_dir = \"d\"\nname = \"near\"\n[[peers]]\nname = \"far\"\nurl = \"http://127.0.0.1:9\"\n[[engines]]\nid = \"heavy\"\ncommand = \"unused\"\nport = 9000\nmemory_mb = 100\nbackups = [\"heavy@far\", \"small@far\", \"tiny@far\"]\n").unwrap();
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cogitator"));
-    command.arg("--config").arg(&path).arg("check");
+    command.arg("--config").arg(&path).arg("check").env("COGITATOR_NO_NOTIFY", "1");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -3162,8 +3163,8 @@ async fn a_load_that_the_card_cannot_hold_evicts_an_idle_warm_engine_even_when_t
     newcomer.gated = true;
     let h = start_node_gated("gate-measured", "test", vec![keeper, newcomer], Vec::new(), Default::default(), Vec::new(), Some(gate)).await;
     assert!(wait_for_state(&h, "keeper", "ready", 12).await);
-    // The ledger has 3000 MB free after the keeper (budget 7000), but the card reports only 500 MB free, so 3500 must come back.
-    dial.lock().unwrap().vram_free_mb = Some(500);
+    // Free VRAM stays above the watcher's headroom threshold so the request must evict the keeper itself.
+    dial.lock().unwrap().vram_free_mb = Some(1500);
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     assert_eq!(h.chat("newcomer", json!({})).await.status(), 200);
     assert_eq!(Harness::state_of(&h.ledger().await, "keeper"), "installed", "the warm engine made room the ledger did not know it needed");
@@ -3413,7 +3414,7 @@ async fn requests_can_start_a_cold_engine_while_the_job_log_is_unavailable() {
     let mut keys = KeyStore::open(&keys_path).unwrap();
     let manage = keys.create("test-manage", Scope::Manage).unwrap();
     let manager = Manager::new(&cfg);
-    let state = gateway::app_state(manager.clone(), keys_path).unwrap();
+    let state = gateway::app_state(manager.clone(), keys_path).unwrap().without_share_request_notifications();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });
@@ -3519,7 +3520,7 @@ async fn job_feed_reports_an_expired_cursor_without_resetting_it() {
     let mut keys = KeyStore::open(&keys_path).unwrap();
     let manage = keys.create("reader", Scope::Manage).unwrap();
     let manager = Manager::new(&cfg);
-    let state = gateway::app_state(manager, keys_path).unwrap();
+    let state = gateway::app_state(manager, keys_path).unwrap().without_share_request_notifications();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/api/v1/jobs", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, gateway::router(state)).await.unwrap() });
@@ -3620,7 +3621,7 @@ async fn backups_suggest_reads_full_and_reduced_peers_and_writes_valid_config() 
     std::fs::write(&path, &original).unwrap();
     let command = || {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cogitator"));
-        command.arg("--config").arg(&path).args(["backups", "suggest"]).env_remove("RUST_LOG");
+        command.arg("--config").arg(&path).args(["backups", "suggest"]).env_remove("RUST_LOG").env("COGITATOR_NO_NOTIFY", "1");
         #[cfg(windows)]
         command.creation_flags(0x08000000);
         command
@@ -3711,7 +3712,7 @@ async fn backups_suggest_checks_peer_ledger_budgets_and_labels_unknown_capacity(
         cfg.validate().unwrap();
         std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cogitator"));
-        command.arg("--config").arg(&path).args(["backups", "suggest"]).env_remove("RUST_LOG");
+        command.arg("--config").arg(&path).args(["backups", "suggest"]).env_remove("RUST_LOG").env("COGITATOR_NO_NOTIFY", "1");
         #[cfg(windows)]
         command.creation_flags(0x08000000);
         let output = command.output().await.unwrap();
@@ -3744,7 +3745,7 @@ async fn backups_suggest_uses_the_model_list_when_capabilities_are_unreadable() 
     cfg.engines = vec![engine("model", 100, 1, 600), engine("role-only", 100, 1, 600)];
     std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cogitator"));
-    command.arg("--config").arg(&path).args(["backups", "suggest"]).env_remove("RUST_LOG");
+    command.arg("--config").arg(&path).args(["backups", "suggest"]).env_remove("RUST_LOG").env("COGITATOR_NO_NOTIFY", "1");
     #[cfg(windows)]
     command.creation_flags(0x08000000);
     let output = command.output().await.unwrap();
@@ -4034,7 +4035,7 @@ async fn share_listener(h: &Harness, tokens: Option<std::sync::Arc<dyn cogitator
         trust_cloudflare_connecting_ip: true,
         ..Default::default()
     };
-    let state = gateway::app_state(h.manager.clone(), h.dir.join("keys.json")).unwrap().with_sharing(config, tokens);
+    let state = gateway::app_state(h.manager.clone(), h.dir.join("keys.json")).unwrap().without_share_request_notifications().with_sharing(config, tokens);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {

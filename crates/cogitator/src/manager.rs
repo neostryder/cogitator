@@ -125,6 +125,16 @@ pub struct Manager {
 
 /// How long a manual unload or yield keeps the warm keeper from loading a warm engine again.
 const WARM_HOLD: Duration = Duration::from_secs(15 * 60);
+
+/// How long a request waits for an elastic guest to report ready after models were unloaded to make room for it. The
+/// guest's own gate needs about ten seconds of a clear card before it says so.
+const GUEST_ROOM_WAIT: Duration = Duration::from_secs(40);
+
+/// An elastic guest's status answer, reduced to what making room needs.
+struct GuestStatus {
+    ready: bool,
+    reasons: Vec<String>,
+}
 const SELF_HEAL_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const RESIDENT_REFUSAL_REMINDER: Duration = Duration::from_secs(10 * 60);
 
@@ -713,6 +723,62 @@ impl Manager {
             }
         }
         freed
+    }
+
+    /// Makes room for an elastic guest that answered 503 because other programs hold the video memory. Every loaded
+    /// model with nothing in flight is unloaded unless it is resident or pinned, warm ones included: the warm keeper
+    /// loads each back after `WARM_HOLD`, by which time an idle guest has let go of its own memory. Then the guest's
+    /// status is polled until it says it is ready and not busy, for up to `GUEST_ROOM_WAIT`. Returns whether the guest
+    /// can be asked again. A guest that stepped aside for any other reason (a game, a busy GPU) gets nothing freed,
+    /// because unloading models would not bring it back.
+    pub async fn make_room_for_guest(self: &Arc<Self>, id: &str) -> bool {
+        let Some(engine) = self.engine(id) else { return false };
+        let (true, Some(path)) = (engine.cfg.elastic, engine.cfg.status_path.clone()) else { return false };
+        let url = format!("http://127.0.0.1:{}{}", engine.cfg.port, path);
+        let Some(first) = self.guest_status(&url).await else { return false };
+        if first.ready {
+            return true;
+        }
+        if first.reasons.is_empty() || !first.reasons.iter().all(|r| r.contains("video memory")) {
+            return false;
+        }
+        let victims: Vec<String> = {
+            let ledger = self.ledger.lock().unwrap();
+            ledger
+                .entries()
+                .iter()
+                .filter(|e| e.id != id && e.in_flight == 0)
+                .filter(|e| self.engine(&e.id).is_some_and(|en| !en.cfg.resident && !en.cfg.pinned && !en.cfg.cpu_only()))
+                .map(|e| e.id.clone())
+                .collect()
+        };
+        let mut freed = Vec::new();
+        for victim in victims {
+            if self.unload_with(&victim, true).await == Unload::Done {
+                freed.push(victim);
+            }
+        }
+        if freed.is_empty() {
+            return false;
+        }
+        tracing::info!(guest = %id, models = %freed.join(", "), "unloaded idle models to make room for a guest that stepped aside for video memory");
+        let deadline = Instant::now() + GUEST_ROOM_WAIT;
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if self.guest_status(&url).await.is_some_and(|s| s.ready) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// An elastic guest's own status answer: whether it can take a request now, and why not when it cannot.
+    async fn guest_status(&self, url: &str) -> Option<GuestStatus> {
+        let resp = self.http.get(url).timeout(Duration::from_secs(2)).send().await.ok()?;
+        let doc = resp.json::<serde_json::Value>().await.ok()?;
+        let busy = doc["busy"].as_bool().unwrap_or(false) || doc["ready"].as_bool() == Some(false);
+        let reasons = doc["reasons"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect()).unwrap_or_default();
+        Some(GuestStatus { ready: !busy, reasons })
     }
 
     /// Stops every elastic GPU engine that has nothing in flight, returning the ids. A game or a pause means the GPU is

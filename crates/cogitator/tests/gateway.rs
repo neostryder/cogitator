@@ -2423,6 +2423,26 @@ async fn an_elastic_engine_counts_for_nothing_on_the_ledger_and_steps_aside_for_
 }
 
 #[tokio::test]
+async fn an_elastic_guest_that_stepped_aside_for_video_memory_gets_idle_models_unloaded() {
+    // The guest reports "video memory over 80%" for its first ten seconds. A request for it unloads the idle model that
+    // holds the memory, waits for the guest to report ready, and then serves the request from the guest.
+    let mut guest = engine("guest", 0, 1, 600);
+    guest.elastic = true;
+    guest.status_path = Some("/load".into());
+    guest.args.extend(["--busy-secs".into(), "10".into()]);
+    let incumbent = engine("incumbent", 4000, 1, 600);
+    let h = start_with("elastic-room", vec![guest, incumbent], Vec::new()).await;
+    assert!(wait_for_state(&h, "guest", "ready", 12).await, "an elastic engine is always on");
+    assert_eq!(h.chat("incumbent", json!({})).await.status(), 200);
+    assert_eq!(Harness::state_of(&h.ledger().await, "incumbent"), "ready", "the incumbent holds memory");
+    let r = h.chat("guest", json!({})).await;
+    assert_eq!(r.status(), 200, "the guest answers once the memory is free");
+    assert_eq!(r.headers()["x-cogitator-model"], "guest");
+    assert_ne!(Harness::state_of(&h.ledger().await, "incumbent"), "ready", "the incumbent was unloaded to make room");
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn resident_watchdog_restarts_a_stuck_busy_engine_once_when_it_is_safe() {
     let gate_cfg = cogitator_core::config::GateConfig { notify: false, pressure_shed: false, ..Default::default() };
     let dial = Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 900, ..Default::default() }));

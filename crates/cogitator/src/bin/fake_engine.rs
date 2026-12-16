@@ -10,7 +10,7 @@ use clap::Parser;
 use futures_util::stream;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,9 @@ struct Args {
     /// Report busy on /load and answer 503 to chat, like a GPU service that has stepped aside.
     #[arg(long)]
     busy: bool,
+    /// Report busy for this many seconds after start, then ready, like a GPU service whose card has just been freed.
+    #[arg(long, default_value_t = 0)]
+    busy_secs: u64,
     /// Answer every chat request with a 500, like an engine that cannot serve what it was sent.
     #[arg(long)]
     error_on_chat: bool,
@@ -40,7 +43,7 @@ struct Args {
 struct Fake {
     name: String,
     crash: bool,
-    busy: bool,
+    busy: Arc<AtomicBool>,
     error: bool,
     reply: Option<String>,
 }
@@ -52,6 +55,15 @@ async fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = Args::parse_from(std::iter::once("fake_engine".to_string()).chain(known_flags(&argv)));
     tokio::time::sleep(Duration::from_millis(args.startup_delay_ms)).await;
+    let busy = Arc::new(AtomicBool::new(args.busy || args.busy_secs > 0));
+    if args.busy_secs > 0 && !args.busy {
+        let clear = busy.clone();
+        let secs = args.busy_secs;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            clear.store(false, Ordering::SeqCst);
+        });
+    }
     let app = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/v1/chat/completions", post(chat))
@@ -61,7 +73,7 @@ async fn main() {
         .route("/whoami", get(whoami))
         .route("/load", get(load))
         .route("/classify", post(classify))
-        .with_state(Fake { name: args.name, crash: args.crash_on_chat, busy: args.busy, error: args.error_on_chat, reply: args.reply.map(|r| r.replace("\\n", "\n")) })
+        .with_state(Fake { name: args.name, crash: args.crash_on_chat, busy, error: args.error_on_chat, reply: args.reply.map(|r| r.replace("\\n", "\n")) })
         .merge(comfy_routes(argv))
         .merge(sd_routes());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await.expect("bind");
@@ -74,7 +86,7 @@ fn known_flags(argv: &[String]) -> Vec<String> {
     let mut i = 0;
     while i < argv.len() {
         match argv[i].as_str() {
-            "--port" | "--startup-delay-ms" | "--name" | "--reply" if i + 1 < argv.len() => {
+            "--port" | "--startup-delay-ms" | "--name" | "--reply" | "--busy-secs" if i + 1 < argv.len() => {
                 kept.extend([argv[i].clone(), argv[i + 1].clone()]);
                 i += 1;
             }
@@ -93,7 +105,7 @@ async fn chat(State(Fake { name, crash, busy, error, reply }): State<Fake>, Json
     if error {
         return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "the engine cannot serve this"}))).into_response();
     }
-    if busy {
+    if busy.load(Ordering::SeqCst) {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "busy"}))).into_response();
     }
     if let Some(ms) = body.get("sleep_ms").and_then(Value::as_u64) {
@@ -120,7 +132,7 @@ async fn chat(State(Fake { name, crash, busy, error, reply }): State<Fake>, Json
 
 /// The load gate's answer: busy with a reason, or free.
 async fn load(State(Fake { busy, .. }): State<Fake>) -> Json<Value> {
-    if busy {
+    if busy.load(Ordering::SeqCst) {
         Json(json!({"busy": true, "ready": false, "reasons": ["video memory over 80%"]}))
     } else {
         Json(json!({"busy": false, "ready": true, "reasons": []}))

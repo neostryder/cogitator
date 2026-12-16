@@ -1726,7 +1726,17 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
             }
             Err(e) => return cut.map_or_else(|| load_error(e, &model), preempted),
         };
-        match send_local(state, &parts, &bytes, path, &lease).await {
+        let mut result = send_local(state, &parts, &bytes, path, &lease).await;
+        // An elastic guest that stepped aside for video memory gets the memory: idle models unload, warm ones included,
+        // and the request goes in once more. A low-class caller never evicts anything.
+        if class != Class::Low
+            && state.manager.is_elastic(&served_by)
+            && matches!(&result, Ok(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE)
+            && state.manager.make_room_for_guest(&served_by).await
+        {
+            result = send_local(state, &parts, &bytes, path, &lease).await;
+        }
+        match result {
             // A server error from one engine goes to the next member while there is one; the last is relayed as it is.
             Ok(resp) if resp.status().is_server_error() && failed.len() + 1 < chain.len() => {
                 let status = resp.status().as_u16();
@@ -1908,7 +1918,18 @@ async fn proxy_chain(
                         continue;
                     }
                 };
-                match send_local(state, parts, &bytes, path, &lease).await {
+                let mut result = send_local(state, parts, &bytes, path, &lease).await;
+                // An elastic guest that stepped aside for video memory (and could not hand the request to a server on
+                // another machine) gets the memory: idle models unload, warm ones included, and the request goes in once
+                // more. A low-class caller never evicts anything.
+                if class != Class::Low
+                    && state.manager.is_elastic(name)
+                    && matches!(&result, Ok(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE)
+                    && state.manager.make_room_for_guest(name).await
+                {
+                    result = send_local(state, parts, &bytes, path, &lease).await;
+                }
+                match result {
                     // An elastic engine that has stepped aside answers 503: try the next member, and leave the engine running.
                     Ok(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE && state.manager.is_elastic(name) => {
                         drop(lease);

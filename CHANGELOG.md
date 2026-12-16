@@ -12,6 +12,7 @@
 - The classifier watcher rejects probe redirects and logs events when its notification command fails. The figure benchmark uses an explicit key file or `COGITATOR_KEY_FILE` and keeps the key off redirected requests.
 - Dependabot auto-merge requires a successful check for the pull request's current head commit.
 - The quick start shows how to create a local config, sign in to the cabinet, and install a first model.
+- An elastic engine such as Laya that answers 503 because other programs hold the video memory now gets room: a request that is not low class unloads every idle model, warm ones included, waits up to 40 seconds for the engine to report ready, and sends the request again. Warm models load again after the usual 15-minute hold. A guest that stepped aside for any other reason, such as a game, frees nothing.
 
 - Resident engines reserve memory while down, configuration checks report resident and warm capacity, and warm status explains why an engine waits.
 - Passthrough services try configured peer backups after local load or connection failures and report which peer served the request.

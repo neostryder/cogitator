@@ -47,6 +47,7 @@ fn fake(id: &str, port: u16, memory_mb: u64, health: &str, idle_ttl_secs: u64) -
         upstream_model: None,
         passthrough: false,
         elastic: false,
+        stays_up: false,
         status_path: None,
         stuck_busy_secs: None,
         body_defaults: Default::default(),

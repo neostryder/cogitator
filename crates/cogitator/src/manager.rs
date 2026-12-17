@@ -154,9 +154,10 @@ impl Drop for LoadHold {
 }
 
 /// An elastic engine is a guest on the GPU, so it gives the whole card back to a game or a pause. One that runs on the
-/// CPU has nothing to give back.
+/// CPU has nothing to give back, and one marked `stays_up` is not stopped: its own load gate steps aside and hands the
+/// request to other servers, so its port keeps answering.
 fn cedes_gpu(cfg: &EngineConfig) -> bool {
-    cfg.elastic && !cfg.cpu_only()
+    cfg.elastic && !cfg.cpu_only() && !cfg.stays_up
 }
 
 /// An elastic engine is always on too.

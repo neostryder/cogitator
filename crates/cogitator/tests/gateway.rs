@@ -50,6 +50,7 @@ fn engine_on_port(id: &str, mb: u64, priority: u8, idle: u64, port: u16) -> Engi
         upstream_model: None,
         passthrough: false,
         elastic: false,
+        stays_up: false,
         status_path: None,
         stuck_busy_secs: None,
         body_defaults: Default::default(),
@@ -2521,11 +2522,16 @@ async fn an_elastic_engine_leaves_the_gpu_for_a_game_and_returns_after_it() {
     cpu.elastic = true;
     cpu.args.extend(["--device".into(), "cpu".into()]);
     let spare = engine("spare", 500, 1, 600);
-    let h = start_node_gated("elastic-game", "test", vec![guest, cpu, spare], vec![role("pool", &["guest", "spare"])], Default::default(), Vec::new(), Some(gate)).await;
+    let mut sticky = engine("sticky", 0, 1, 600);
+    sticky.elastic = true;
+    sticky.stays_up = true;
+    let h = start_node_gated("elastic-game", "test", vec![guest, cpu, spare, sticky], vec![role("pool", &["guest", "spare"])], Default::default(), Vec::new(), Some(gate)).await;
     assert!(wait_for_state(&h, "guest", "ready", 12).await, "an elastic engine is always on");
     assert!(wait_for_state(&h, "cpu-guest", "ready", 12).await);
+    assert!(wait_for_state(&h, "sticky", "ready", 12).await);
     dial.lock().unwrap().games = vec!["a Steam game (AppId 1)".into()];
     assert!(wait_for_state(&h, "guest", "installed", 10).await, "a game stops the elastic engine");
+    assert_eq!(Harness::state_of(&h.ledger().await, "sticky"), "ready", "an engine marked stays_up keeps answering through the game");
     assert_eq!(Harness::state_of(&h.ledger().await, "cpu-guest"), "ready", "a CPU engine has no GPU claim to give back");
     let r = h.chat("pool", json!({})).await;
     assert_eq!(r.status(), 200);
@@ -2534,6 +2540,23 @@ async fn an_elastic_engine_leaves_the_gpu_for_a_game_and_returns_after_it() {
     assert_eq!(Harness::state_of(&h.ledger().await, "guest"), "installed", "the watchdog does not restart it during the game");
     dial.lock().unwrap().games.clear();
     assert!(wait_for_state(&h, "guest", "ready", 15).await, "it rejoins once the game has exited");
+    assert_eq!(Harness::state_of(&h.ledger().await, "sticky"), "ready");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_stays_up_engine_starts_while_a_game_is_running() {
+    let dial = std::sync::Arc::new(std::sync::Mutex::new(cogitator::gate::Sample { idle_secs: 900, games: vec!["a Steam game (AppId 1)".into()], ..Default::default() }));
+    let gate_cfg = cogitator_core::config::GateConfig { games: Vec::new(), game_holdoff_secs: 0, notify: false, yield_urls: Vec::new(), pressure_shed: false, ..Default::default() };
+    let gate = std::sync::Arc::new(cogitator::gate::Gate::with_sensors(gate_cfg, Box::new(Dial(dial))));
+    let mut sticky = engine("sticky", 0, 1, 600);
+    sticky.elastic = true;
+    sticky.stays_up = true;
+    let mut ordinary = engine("ordinary", 0, 1, 600);
+    ordinary.elastic = true;
+    let h = start_node_gated("elastic-stays-up", "test", vec![sticky, ordinary], Vec::new(), Default::default(), Vec::new(), Some(gate)).await;
+    assert!(wait_for_state(&h, "sticky", "ready", 12).await, "the engine starts although a game is running");
+    assert_ne!(Harness::state_of(&h.ledger().await, "ordinary"), "ready", "an ordinary elastic engine waits for the game to end");
     h.finish().await;
 }
 

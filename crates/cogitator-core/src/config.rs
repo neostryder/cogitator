@@ -328,6 +328,7 @@ impl MediaConfig {
             upstream_model: None,
             passthrough: false,
             elastic: false,
+            stays_up: false,
             status_path: None,
             stuck_busy_secs: None,
             body_defaults: Default::default(),
@@ -467,6 +468,7 @@ impl SdModel {
             upstream_model: None,
             passthrough: false,
             elastic: false,
+            stays_up: false,
             status_path: None,
             stuck_busy_secs: None,
             body_defaults: Default::default(),
@@ -782,6 +784,11 @@ pub struct EngineConfig {
     /// gives the device back on its own when something else needs it (Laya's load gate on a GPU). Implies `resident`.
     #[serde(default)]
     pub elastic: bool,
+    /// For an elastic engine: keep it running through a game or a pause instead of stopping it. Its own load gate then
+    /// steps aside and hands requests to other servers, so the engine's port keeps answering. Use it for an engine whose
+    /// port other tools depend on and which can forward requests when it is busy (Laya).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stays_up: bool,
     /// For an elastic engine: a GET path whose JSON answer says whether it has stepped aside (`busy` true or `ready` false).
     #[serde(default)]
     pub status_path: Option<String>,

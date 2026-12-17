@@ -63,6 +63,7 @@ pub fn engine_for(
         upstream_model: None,
         passthrough: false,
         elastic: false,
+        stays_up: false,
         status_path: None,
         stuck_busy_secs: None,
         body_defaults: Default::default(),

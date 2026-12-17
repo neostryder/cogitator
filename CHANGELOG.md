@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- An elastic engine can set `stays_up = true` to keep running through a game or a pause. Its own load gate steps aside and forwards requests to other servers, so its port keeps answering.
 - Cogitator is released under the Apache License 2.0.
 - Bazzite setup defaults to the `cogitator` account and requires the local IPv4 subnet in `LAN`.
 - Test servers bind to `127.0.0.1`, and integration fixtures suppress desktop notices and notification commands.

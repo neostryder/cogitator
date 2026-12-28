@@ -504,6 +504,7 @@ async fn auth(State(state): State<AppState>, mut req: Request, next: Next, neede
     let Some(key) = req.extensions_mut().remove::<BearerKey>() else {
         return error(StatusCode::UNAUTHORIZED, "invalid_key", "invalid key");
     };
+    req.extensions_mut().insert(key.scope);
     let share_device = key.share.as_ref().map(|grant| grant.device_id.clone());
     let class = if let Some(grant) = key.share {
         let Some(route) = req.extensions_mut().remove::<share::Route>().filter(|_| needed == Scope::Infer) else {
@@ -643,7 +644,10 @@ fn no_such_job() -> Response {
     error(StatusCode::NOT_FOUND, "job_not_found", "no such job")
 }
 
-async fn media_submit(State(state): State<AppState>, Extension(class): Extension<Class>, Extension(Caller(caller)): Extension<Caller>, grant: Option<Extension<share::Grant>>, model: Option<Extension<share::ValidatedModel>>, Json(mut body): Json<serde_json::Value>) -> Response {
+async fn media_submit(State(state): State<AppState>, Extension(class): Extension<Class>, Extension(Caller(caller)): Extension<Caller>, scope: Option<Extension<Scope>>, grant: Option<Extension<share::Grant>>, model: Option<Extension<share::ValidatedModel>>, Json(mut body): Json<serde_json::Value>) -> Response {
+    if body["task"] == "video_to_video" && !scope.is_some_and(|Extension(scope)| scope.allows(Scope::Manage)) {
+        return insufficient_scope();
+    }
     let owner = grant.as_ref().map_or(caller.as_str(), |grant| grant.owner.as_str());
     if let Some(Extension(model)) = &model {
         let Some(model) = share::media_model(&state, &model.0) else {

@@ -139,6 +139,7 @@ pub fn build_config(opts: &InitOptions) -> Result<Config, String> {
         media: None,
         sd: None,
         access: None,
+        lease: Default::default(),
         sharing: Default::default(),
     };
     cfg.validate().map_err(|e| e.to_string())?;

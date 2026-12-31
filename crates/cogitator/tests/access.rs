@@ -164,6 +164,7 @@ async fn gateway(access: Option<AccessConfig>) -> Gateway {
         media: None,
         sd: None,
         access: access.clone(),
+        lease: Default::default(),
         sharing: Default::default(),
     };
     cfg.validate().unwrap();

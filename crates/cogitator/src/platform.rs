@@ -71,6 +71,24 @@ fn system_ram_mb() -> u64 {
     }
 }
 
+/// Memory the system can still commit, in MB. Only Windows enforces a commit limit that stops allocations; other
+/// systems report nothing.
+#[cfg(windows)]
+pub fn available_commit_mb() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: the struct is zeroed, its length field is set as the API requires, and the call only fills it in.
+    unsafe {
+        let mut s: MEMORYSTATUSEX = std::mem::zeroed();
+        s.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut s) != 0).then_some(s.ullAvailPageFile / (1 << 20))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn available_commit_mb() -> Option<u64> {
+    None
+}
+
 /// RAM that can be handed to a program now, in MB (Windows' "available": free plus the cache it will give back).
 #[cfg(windows)]
 pub fn available_ram_mb() -> Option<u64> {

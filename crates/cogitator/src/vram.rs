@@ -243,7 +243,7 @@ mod counters {
                 if open(std::ptr::null(), 0, &mut query) != 0 {
                     return None;
                 }
-                let path: Vec<u16> = "\\GPU Process Memory(*)\\Dedicated Usage".encode_utf16().chain(Some(0)).collect();
+                let path: Vec<u16> = "\\GPU Process Memory(*)\\Local Usage".encode_utf16().chain(Some(0)).collect();
                 let mut counter: *mut c_void = std::ptr::null_mut();
                 if add(query, path.as_ptr(), 0, &mut counter) != 0 {
                     return None;
@@ -255,7 +255,7 @@ mod counters {
         .as_ref()
     }
 
-    /// Dedicated video memory in MB by process id, summed over every adapter a process uses.
+    /// Video memory in MB by process id (the "Local Usage" counter; "Dedicated Usage" can report impossible figures), summed over every adapter a process uses.
     pub fn usage() -> Option<HashMap<u32, u64>> {
         let p = pdh()?.lock().ok()?;
         // SAFETY: the query and counter handles came from PDH and are only used under this lock; the buffer is sized by PDH's own answer.

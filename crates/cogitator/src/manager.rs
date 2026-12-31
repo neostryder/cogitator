@@ -4,8 +4,10 @@
 //! are never interleaved with another load. Ledger changes happen synchronously under a
 //! std mutex and never across an await.
 
+mod memory_lease;
+
 use crate::gate::Gate;
-use cogitator_core::config::{Config, EngineConfig, RegisterTemplate};
+use cogitator_core::config::{Config, EngineConfig, LeaseConfig, MEDIA_ENGINE_ID, RegisterTemplate};
 use cogitator_core::keys::Class;
 use cogitator_core::ledger::{Admission, Entry, Ledger};
 use serde::Serialize;
@@ -15,6 +17,8 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+pub use memory_lease::{LeaseError, LeaseRequest, LeaseStatus, LeaseView, MemoryLease, Renewal, spawn_lease_keeper};
 use tokio::process::{Child, Command};
 
 #[derive(Debug, thiserror::Error)]
@@ -121,6 +125,13 @@ pub struct Manager {
     /// When each model last served a request, kept across restarts.
     usage: crate::usage::UsageLog,
     jobs: Mutex<JobLogState>,
+    /// The memory other programs have leased, and what to load again once they let go.
+    leases: Mutex<memory_lease::LeaseState>,
+    lease_cfg: LeaseConfig,
+    /// Lets one lease request at a time unload engines.
+    lease_turn: tokio::sync::Mutex<()>,
+    /// Lease requests still waiting for memory; nothing is restored while there is one.
+    lease_waiting: std::sync::atomic::AtomicUsize,
 }
 
 /// How long a manual unload or yield keeps the warm keeper from loading a warm engine again.
@@ -310,6 +321,10 @@ impl Manager {
             last_yield_ask: Mutex::new(HashMap::new()),
             pressure_shedding: Mutex::new(HashSet::new()),
             preempt_drain_secs: cfg.ledger.preempt_drain_secs,
+            leases: Mutex::new(memory_lease::LeaseState::load(&cfg.data_dir)),
+            lease_cfg: cfg.lease.clone(),
+            lease_turn: tokio::sync::Mutex::new(()),
+            lease_waiting: std::sync::atomic::AtomicUsize::new(0),
         });
         manager.validate_memory();
         manager
@@ -560,6 +575,8 @@ impl Manager {
 
     async fn shed_pressure(self: &Arc<Self>) {
         let Some(gate) = self.gate.as_ref() else { return };
+        // Read before the admission lock, so a slow answer does not hold up loads.
+        let spare_media = gate.sample().games.is_empty() && self.has_outside_work(MEDIA_ENGINE_ID).await;
         let _admit = self.admit.lock().await;
         let Some(status) = self.pressure_status().filter(|s| s.active) else { return };
         let forced = gate.forces_unload();
@@ -571,7 +588,7 @@ impl Manager {
             // Draining engines already promise this memory back; another tick must not select extra victims for it.
             let mut projected = ledger.entries().iter().filter(|e| !e.draining).map(|e| e.mb).sum::<u64>();
             let mut candidates: Vec<_> = ledger.entries().iter().filter(|e| {
-                e.mb > 0 && !e.draining && self.engine(&e.id).is_some_and(|engine| {
+                e.mb > 0 && !e.draining && !(spare_media && e.id == MEDIA_ENGINE_ID) && self.engine(&e.id).is_some_and(|engine| {
                     !engine.cfg.pinned && !engine.cfg.cpu_only() && engine.child.lock().unwrap().as_ref().and_then(|c| c.id()).and_then(|pid| gate.process_vram_mb(pid)) != Some(0)
                 })
             }).cloned().collect();
@@ -627,6 +644,13 @@ impl Manager {
 
     /// Pressure admission applies to every GPU engine; presence and game gating also apply to gated on-demand engines.
     fn gate_refusal(&self, cfg: &EngineConfig, class: Class, loaded: bool) -> Option<String> {
+        self.refresh_lease();
+        if let Some(why) = self.lease_refusal(cfg, loaded) {
+            return Some(why);
+        }
+        if !loaded && let Some(why) = self.commit_refusal() {
+            return Some(why);
+        }
         let gate = self.gate.as_ref()?;
         // An elastic guest is always on and weighs nothing, so nothing else holds it off; a game or a pause still does.
         if cedes_gpu(cfg)
@@ -713,7 +737,12 @@ impl Manager {
     /// Unloads every gated engine that has nothing in flight. Returns the ids.
     pub async fn unload_gated_idle(self: &Arc<Self>) -> Vec<String> {
         let mut freed = Vec::new();
+        // Only a game takes the card from a job that was sent to the media engine directly.
+        let spare_media = self.gate.as_ref().is_some_and(|gate| gate.sample().games.is_empty()) && self.has_outside_work(MEDIA_ENGINE_ID).await;
         for (id, _, in_flight, _) in self.gated_loaded() {
+            if spare_media && id == MEDIA_ENGINE_ID {
+                continue;
+            }
             if self.gate.as_ref().is_some_and(|gate| gate.config().pressure_shed)
                 && self.engine(&id).is_some_and(|engine| engine.cfg.pinned || engine.cfg.cpu_only() || engine.cfg.ledger_mb() == 0)
             {
@@ -1295,11 +1324,22 @@ impl Manager {
         if let Some(job) = &job {
             job.log.progress(&job.local_id, "The model is starting.");
         }
+        let outside_work = id != MEDIA_ENGINE_ID && self.has_outside_work(MEDIA_ENGINE_ID).await;
         let victims = {
             let mut ledger = self.ledger.lock().unwrap();
             let planning_class = if class == Class::Low { Class::Normal } else { class };
             let reclaim = self.measured_shortfall(&engine.cfg);
-            let victims = match ledger.plan_reclaiming(id, engine.cfg.ledger_mb(), engine.cfg.priority, planning_class, reclaim) {
+            // A media engine working through jobs sent to it directly counts as serving a person while room is planned.
+            let held = outside_work && ledger.get_mut(MEDIA_ENGINE_ID).map(|e| {
+                e.in_flight += 1;
+                e.interactive_in_flight += 1;
+            }).is_some();
+            let plan = ledger.plan_reclaiming(id, engine.cfg.ledger_mb(), engine.cfg.priority, planning_class, reclaim);
+            if held && let Some(e) = ledger.get_mut(MEDIA_ENGINE_ID) {
+                e.in_flight -= 1;
+                e.interactive_in_flight -= 1;
+            }
+            let victims = match plan {
                 Admission::Fits => Vec::new(),
                 Admission::Evict(_) if class == Class::Low => {
                     if let Some(job) = &mut job {
@@ -1361,6 +1401,7 @@ impl Manager {
                     crate::jobs::warn_unavailable(&error);
                 }
                 self.usage.touch(id);
+                self.lease_forget(id);
                 Ok(Lease { manager: self.clone(), id: id.to_string(), port: engine.cfg.port, class, run })
             }
             Err(e) => {
@@ -1478,8 +1519,22 @@ impl Manager {
         crate::stale::forget(&self.data_dir, id);
     }
 
+    /// Restarts the idle clock of a media engine that is due to unload but is working through jobs sent to it directly.
+    async fn keep_outside_work_fresh(&self) {
+        let now = self.now_ms();
+        let ttl = self.engine(MEDIA_ENGINE_ID).map_or(0, |e| e.cfg.idle_ttl_secs) * 1000;
+        let due = self.ledger.lock().unwrap().entries().iter().any(|e| e.id == MEDIA_ENGINE_ID && e.in_flight == 0 && now.saturating_sub(e.last_used) >= ttl);
+        if due
+            && self.has_outside_work(MEDIA_ENGINE_ID).await
+            && let Some(entry) = self.ledger.lock().unwrap().get_mut(MEDIA_ENGINE_ID)
+        {
+            entry.last_used = now;
+        }
+    }
+
     /// Unloads models that have been idle longer than their time-to-live.
     pub async fn sweep_idle(self: &Arc<Self>) {
+        self.keep_outside_work_fresh().await;
         let _admit = self.admit.lock().await;
         let now = self.now_ms();
         let expired: Vec<String> = {
@@ -1520,6 +1575,10 @@ impl Manager {
             return Unload::Resident;
         }
         let _admit = self.admit.lock().await;
+        // Unloading by hand also says it should not be brought back after a lease, loaded or not.
+        if hold {
+            self.lease_forget(id);
+        }
         {
             let mut ledger = self.ledger.lock().unwrap();
             match ledger.entries().iter().find(|e| e.id == id) {
@@ -1555,6 +1614,7 @@ impl Manager {
             }
             ids
         };
+        self.lease_forget_all();
         for id in &ids {
             self.hold_warm(id);
             self.kill(id).await;
@@ -1614,7 +1674,7 @@ pub fn spawn_warm_keeper(manager: Arc<Manager>) {
                     manager.warm_waiting.lock().unwrap().remove(&id);
                     continue;
                 }
-                if manager.warm_held(&id) || next_try.get(&id).is_some_and(|t| Instant::now() < *t) {
+                if manager.warm_held(&id) || manager.lease_holds_back(&id) || next_try.get(&id).is_some_and(|t| Instant::now() < *t) {
                     continue;
                 }
                 match manager.ensure_loaded(&id, Class::Low).await {
@@ -1669,7 +1729,7 @@ pub fn spawn_resident_watchdog(manager: Arc<Manager>) {
                     manager.watch_elastic(&id).await;
                     continue;
                 }
-                if next_try.get(&id).is_some_and(|t| Instant::now() < *t) {
+                if manager.lease_holds_back(&id) || next_try.get(&id).is_some_and(|t| Instant::now() < *t) {
                     continue;
                 }
                 match manager.ensure_loaded(&id, Class::Normal).await {

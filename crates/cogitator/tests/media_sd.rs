@@ -121,6 +121,7 @@ async fn start(tag: &str, with_comfy: bool, models: &[(&str, SdKind)]) -> Harnes
         media,
         sd: (!models.is_empty()).then_some(sd),
         access: None,
+        lease: Default::default(),
         sharing: Default::default(),
     };
     cfg.validate().unwrap();

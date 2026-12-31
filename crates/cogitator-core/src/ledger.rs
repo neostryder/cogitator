@@ -27,15 +27,28 @@ pub struct Ledger {
     budget_mb: u64,
     entries: Vec<Entry>,
     residents: Vec<(String, u64)>,
+    /// Memory set aside for programs outside the ledger.
+    leased_mb: u64,
+    /// Engines that use none of that memory.
+    lease_exempt: Vec<String>,
 }
 
 impl Ledger {
     pub fn new(budget_mb: u64) -> Self {
-        Self { budget_mb, entries: Vec::new(), residents: Vec::new() }
+        Self { budget_mb, entries: Vec::new(), residents: Vec::new(), leased_mb: 0, lease_exempt: Vec::new() }
     }
 
     pub fn budget_mb(&self) -> u64 {
         self.budget_mb
+    }
+
+    pub fn set_leased(&mut self, mb: u64, exempt: Vec<String>) {
+        self.leased_mb = mb;
+        self.lease_exempt = exempt;
+    }
+
+    pub fn leased_mb(&self) -> u64 {
+        self.leased_mb
     }
 
     pub fn set_residents(&mut self, residents: Vec<(String, u64)>) {
@@ -51,6 +64,11 @@ impl Ledger {
     }
 
     fn reserved_except(&self, id: &str) -> u64 {
+        // While memory is set aside, an engine that is not loaded holds no room open: it may be one that was unloaded
+        // to make that room.
+        if self.leased_mb > 0 {
+            return 0;
+        }
         self.residents.iter().filter(|(resident, _)| resident != id && !self.entries.iter().any(|e| &e.id == resident)).map(|(_, mb)| mb).sum()
     }
 
@@ -88,7 +106,8 @@ impl Ledger {
         if self.entries.iter().any(|e| e.id == id) {
             return Admission::Fits;
         }
-        let reserved = self.reserved_except(id);
+        let leased = if self.lease_exempt.iter().any(|e| e == id) { 0 } else { self.leased_mb };
+        let reserved = self.reserved_except(id).saturating_add(leased);
         if mb > self.budget_mb.saturating_sub(reserved) || reserved > self.budget_mb {
             return Admission::NoCapacity;
         }
@@ -139,6 +158,20 @@ mod tests {
 
     fn e(id: &str, mb: u64, priority: u8, last_used: u64) -> Entry {
         Entry { id: id.into(), mb, priority, last_used, in_flight: 0, interactive_in_flight: 0, resident: false, warm: false, draining: false }
+    }
+
+    #[test]
+    fn leased_memory_is_set_aside_and_what_still_fits_loads() {
+        let mut l = Ledger::new(7000);
+        l.set_leased(5000, vec!["cpu".into()]);
+        assert_eq!(l.leased_mb(), 5000);
+        assert_eq!(l.plan("small", 2000, 1), Admission::Fits);
+        assert_eq!(l.plan("big", 3000, 0), Admission::NoCapacity);
+        assert_eq!(l.plan("cpu", 6000, 1), Admission::Fits);
+        l.add(e("small", 2000, 1, 0));
+        assert_eq!(l.plan("other", 1000, 1), Admission::Evict(vec!["small".into()]));
+        l.set_leased(0, Vec::new());
+        assert_eq!(l.plan("big", 3000, 0), Admission::Fits);
     }
 
     #[test]

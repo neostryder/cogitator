@@ -6,7 +6,7 @@ use crate::fleet::{self, Fleet};
 use crate::installer;
 use crate::installs::{InstallQueue, RequestError};
 use crate::resolver::{self, HostBudget, PinRequest, ResolveError};
-use crate::manager::{Lease, LoadError, Manager, Probe};
+use crate::manager::{Lease, LeaseError, LeaseRequest, LoadError, Manager, Probe, Renewal};
 use crate::media::{MediaQueue, SubmitError};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
@@ -224,6 +224,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/gate/resume", post(gate_resume))
         .route("/api/v1/yield", post(yield_now))
         .route("/api/v1/unload", post(unload))
+        .route("/api/v1/lease", get(lease_status).post(lease_request))
+        .route("/api/v1/lease/{id}/renew", post(lease_renew))
+        .route("/api/v1/lease/{id}/release", post(lease_release))
         .route("/api/v1/resolve", post(resolve_page))
         .route("/api/v1/pin", post(pin_page))
         .route("/api/v1/browse/search", get(browse_search))
@@ -1360,6 +1363,47 @@ async fn stream(State(state): State<AppState>) -> Response {
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache, no-transform"));
     h.insert("x-accel-buffering", HeaderValue::from_static("no"));
     resp
+}
+
+/// Asks for video memory on behalf of another program. Answers once the memory is free, or says what holds it.
+async fn lease_request(State(state): State<AppState>, body: Result<Json<LeaseRequest>, axum::extract::rejection::JsonRejection>) -> Response {
+    let Ok(Json(request)) = body else { return error(StatusCode::BAD_REQUEST, "bad_request", "send a JSON body with a holder and vram_mb or ram_mb") };
+    match state.manager.request_lease(request).await {
+        Ok(lease) => Json(lease).into_response(),
+        Err(e) => lease_error(e),
+    }
+}
+
+async fn lease_status(State(state): State<AppState>) -> Response {
+    Json(state.manager.lease_status()).into_response()
+}
+
+async fn lease_renew(State(state): State<AppState>, Path(id): Path<String>, body: Option<Json<Renewal>>) -> Response {
+    match state.manager.renew_lease(&id, &body.map(|Json(renewal)| renewal).unwrap_or_default()) {
+        Ok(lease) => Json(lease).into_response(),
+        Err(e) => lease_error(e),
+    }
+}
+
+async fn lease_release(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.manager.release_lease(&id) {
+        Ok(lease) => Json(lease).into_response(),
+        Err(e) => lease_error(e),
+    }
+}
+
+fn lease_error(e: LeaseError) -> Response {
+    match e {
+        LeaseError::Invalid(why) => error(StatusCode::BAD_REQUEST, "bad_request", &why),
+        LeaseError::NotFound => error(StatusCode::NOT_FOUND, "lease_not_found", "no such lease"),
+        LeaseError::Refused { reason, holders } => {
+            let body = json!({"error": {"message": reason, "type": "cogitator_error", "code": "lease_refused", "holders": holders}});
+            let mut resp = (StatusCode::CONFLICT, Json(body)).into_response();
+            resp.headers_mut().insert("x-cogitator-error", HeaderValue::from_static("lease_refused"));
+            resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+            resp
+        }
+    }
 }
 
 async fn unload(State(state): State<AppState>, Json(body): Json<serde_json::Value>) -> Response {

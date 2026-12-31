@@ -78,6 +78,7 @@ async fn start(tag: &str) -> Harness {
         media: None,
         sd: None,
         access: None,
+        lease: Default::default(),
         sharing: Default::default(),
     };
     cfg.validate().unwrap();

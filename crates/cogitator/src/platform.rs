@@ -89,6 +89,38 @@ pub fn available_commit_mb() -> Option<u64> {
     None
 }
 
+/// System memory one process holds for itself, in MB: what comes back when it exits.
+#[cfg(windows)]
+pub fn process_private_mb(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: the handle is checked and closed, and the struct is zeroed with its size passed as the API requires.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let read = K32GetProcessMemoryInfo(process, (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(), size) != 0;
+        CloseHandle(process);
+        read.then_some(counters.PrivateUsage as u64 / (1 << 20))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_private_mb(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let kb = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)).and_then(|r| r.trim().trim_end_matches("kB").trim().parse::<u64>().ok());
+    Some((kb("RssAnon:")? + kb("VmSwap:").unwrap_or(0)) / 1024)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn process_private_mb(_pid: u32) -> Option<u64> {
+    None
+}
+
 /// RAM that can be handed to a program now, in MB (Windows' "available": free plus the cache it will give back).
 #[cfg(windows)]
 pub fn available_ram_mb() -> Option<u64> {

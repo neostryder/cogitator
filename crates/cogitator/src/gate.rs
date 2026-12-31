@@ -318,6 +318,7 @@ impl Gate {
 
     /// Drops the cached reading so the next `sample` asks the sensors again.
     pub fn forget_sample(&self) {
+        crate::vram::forget();
         *self.last.lock().unwrap() = None;
     }
 

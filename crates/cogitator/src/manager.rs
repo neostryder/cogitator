@@ -130,6 +130,8 @@ pub struct Manager {
     lease_cfg: LeaseConfig,
     /// Lets one lease request at a time unload engines.
     lease_turn: tokio::sync::Mutex<()>,
+    /// Keeps one refresh of the leased memory from overwriting a newer one.
+    lease_refresh: std::sync::Mutex<()>,
     /// Lease requests still waiting for memory; nothing is restored while there is one.
     lease_waiting: std::sync::atomic::AtomicUsize,
 }
@@ -324,6 +326,7 @@ impl Manager {
             leases: Mutex::new(memory_lease::LeaseState::load(&cfg.data_dir)),
             lease_cfg: cfg.lease.clone(),
             lease_turn: tokio::sync::Mutex::new(()),
+            lease_refresh: std::sync::Mutex::new(()),
             lease_waiting: std::sync::atomic::AtomicUsize::new(0),
         });
         manager.validate_memory();
@@ -575,9 +578,9 @@ impl Manager {
 
     async fn shed_pressure(self: &Arc<Self>) {
         let Some(gate) = self.gate.as_ref() else { return };
-        // Read before the admission lock, so a slow answer does not hold up loads.
-        let spare_media = gate.sample().games.is_empty() && self.has_outside_work(MEDIA_ENGINE_ID).await;
         let _admit = self.admit.lock().await;
+        // Read under the lock: a memory lease can hold it long enough for an earlier answer to go stale.
+        let spare_media = gate.sample().games.is_empty() && self.has_outside_work(MEDIA_ENGINE_ID).await;
         let Some(status) = self.pressure_status().filter(|s| s.active) else { return };
         let forced = gate.forces_unload();
         let sample = gate.sample();
@@ -784,7 +787,7 @@ impl Manager {
         };
         let mut freed = Vec::new();
         for victim in victims {
-            if self.unload_with(&victim, true).await == Unload::Done {
+            if !self.has_outside_work(&victim).await && self.unload_with(&victim, true).await == Unload::Done {
                 freed.push(victim);
             }
         }
@@ -1304,10 +1307,11 @@ impl Manager {
         let id = id.to_string();
         // Admission must finish even when the waiting client disconnects during a drain.
         let context = crate::jobs::current();
-        tokio::spawn(crate::jobs::CONTEXT.scope(context, async move { manager.load(&id, class).await })).await.map_err(|e| LoadError::StartFailed(e.to_string()))?
+        tokio::spawn(crate::jobs::CONTEXT.scope(context, async move { manager.load(&id, class, true).await })).await.map_err(|e| LoadError::StartFailed(e.to_string()))?
     }
 
-    async fn load(self: &Arc<Self>, id: &str, class: Class) -> Result<Lease, LoadError> {
+    /// `may_evict` is false for a restore after a lease, which takes free memory only.
+    async fn load(self: &Arc<Self>, id: &str, class: Class, may_evict: bool) -> Result<Lease, LoadError> {
         let engine = self.engine(id).ok_or(LoadError::NotFound)?;
         let _own = engine.load_lock.lock().await;
         if let Some(lease) = self.try_lease(id, class)? {
@@ -1317,7 +1321,12 @@ impl Manager {
         if let Some(lease) = self.try_lease(id, class)? {
             return Ok(lease);
         }
-        if let Some(why) = self.gate_refusal_yielding(&engine.cfg, class, false).await {
+        // A lease asked for while a restore waited its turn goes first.
+        if !may_evict && self.lease_waiting.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Err(LoadError::Deferred);
+        }
+        let refusal = if may_evict { self.gate_refusal_yielding(&engine.cfg, class, false).await } else { self.gate_refusal(&engine.cfg, class, false) };
+        if let Some(why) = refusal {
             return Err(LoadError::GateClosed(why));
         }
         let mut job = self.start_job(crate::jobs::Kind::ModelLoad, None, Some(id), "load model");
@@ -1341,7 +1350,7 @@ impl Manager {
             }
             let victims = match plan {
                 Admission::Fits => Vec::new(),
-                Admission::Evict(_) if class == Class::Low => {
+                Admission::Evict(_) if class == Class::Low || !may_evict => {
                     if let Some(job) = &mut job {
                         let _ = job.finish(crate::jobs::State::Failed, "deferred");
                     }
@@ -1534,8 +1543,8 @@ impl Manager {
 
     /// Unloads models that have been idle longer than their time-to-live.
     pub async fn sweep_idle(self: &Arc<Self>) {
-        self.keep_outside_work_fresh().await;
         let _admit = self.admit.lock().await;
+        self.keep_outside_work_fresh().await;
         let now = self.now_ms();
         let expired: Vec<String> = {
             let mut ledger = self.ledger.lock().unwrap();
@@ -1576,13 +1585,17 @@ impl Manager {
         }
         let _admit = self.admit.lock().await;
         // Unloading by hand also says it should not be brought back after a lease, loaded or not.
-        if hold {
-            self.lease_forget(id);
-        }
+        let was_queued = hold && self.lease_forget(id);
         {
             let mut ledger = self.ledger.lock().unwrap();
             match ledger.entries().iter().find(|e| e.id == id) {
-                None => return Unload::NotLoaded,
+                None => {
+                    // A warm engine a lease had unloaded stays down as long as one unloaded while running.
+                    if was_queued {
+                        self.hold_warm(id);
+                    }
+                    return Unload::NotLoaded;
+                }
                 Some(e) if e.in_flight > 0 => return Unload::Busy,
                 Some(_) => {}
             }
@@ -1614,7 +1627,9 @@ impl Manager {
             }
             ids
         };
-        self.lease_forget_all();
+        for id in self.lease_forget_all() {
+            self.hold_warm(&id);
+        }
         for id in &ids {
             self.hold_warm(id);
             self.kill(id).await;

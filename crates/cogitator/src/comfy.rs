@@ -39,6 +39,9 @@ pub struct ComfyClient {
     http: reqwest::Client,
 }
 
+/// Names Cogitator's own jobs in ComfyUI's queue, so work other programs sent directly can be told apart.
+const CLIENT_ID: &str = "cogitator";
+
 impl ComfyClient {
     pub fn new(base: &str) -> Self {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().expect("http client");
@@ -52,7 +55,7 @@ impl ComfyClient {
 
     /// Queues an API-format graph and returns ComfyUI's id for it.
     pub async fn submit(&self, graph: &Value) -> Result<String, ComfyError> {
-        let resp = self.http.post(format!("{}/prompt", self.base)).json(&json!({"prompt": graph})).send().await?;
+        let resp = self.http.post(format!("{}/prompt", self.base)).json(&json!({"prompt": graph, "client_id": CLIENT_ID})).send().await?;
         let status = resp.status();
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         if !status.is_success() {
@@ -103,11 +106,16 @@ impl ComfyClient {
         Ok(Some(Ok(outputs_of(&entry["outputs"]))))
     }
 
-    /// How many jobs are running or waiting, whoever sent them. None when ComfyUI does not answer.
-    pub async fn queue_len(&self) -> Option<usize> {
+    /// Jobs running or waiting that Cogitator did not send, or `None` when ComfyUI does not give its queue.
+    pub async fn outside_jobs(&self) -> Option<usize> {
         let resp = self.http.get(format!("{}/queue", self.base)).timeout(Duration::from_secs(2)).send().await.ok()?;
         let queue = resp.json::<Value>().await.ok()?;
-        Some(["queue_running", "queue_pending"].iter().filter_map(|k| queue[k].as_array()).map(Vec::len).sum())
+        let lists: Vec<&Vec<Value>> = ["queue_running", "queue_pending"].iter().filter_map(|k| queue[k].as_array()).collect();
+        if lists.is_empty() {
+            return None;
+        }
+        // A queue entry carries what was submitted beside the graph in its fourth field.
+        Some(lists.into_iter().flatten().filter(|job| job.get(3).and_then(|extra| extra["client_id"].as_str()) != Some(CLIENT_ID)).count())
     }
 
     /// Whether the job is still in ComfyUI's queue (running or pending).

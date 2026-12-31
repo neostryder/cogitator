@@ -110,7 +110,7 @@ fn with_commas(n: u64) -> String {
 }
 
 /// Every pid in the process trees rooted at `roots`.
-fn tree(roots: &[u32], table: &[(u32, u32, String)]) -> HashSet<u32> {
+pub(crate) fn tree(roots: &[u32], table: &[(u32, u32, String)]) -> HashSet<u32> {
     let mut seen: HashSet<u32> = roots.iter().copied().collect();
     loop {
         let before = seen.len();
@@ -304,13 +304,17 @@ mod counters {
     }
 }
 
+static LAST: std::sync::Mutex<Option<(std::time::Instant, Reading)>> = std::sync::Mutex::new(None);
+
+/// Drops the shared reading, for a caller that has just freed memory and needs to see it.
+pub fn forget() {
+    *LAST.lock().unwrap() = None;
+}
+
 /// Reads the machine now; shared by every caller for two seconds so a busy stream does not hammer the counters.
 pub fn read() -> Reading {
-    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    static LAST: OnceLock<Mutex<Option<(Instant, Reading)>>> = OnceLock::new();
-    let cell = LAST.get_or_init(Default::default);
-    let mut last = cell.lock().unwrap();
+    let mut last = LAST.lock().unwrap();
     if let Some((at, r)) = last.as_ref()
         && at.elapsed() < Duration::from_secs(2)
     {

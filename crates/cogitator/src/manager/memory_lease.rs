@@ -12,6 +12,7 @@ use cogitator_core::config::{EngineConfig, MEDIA_ENGINE_ID};
 use cogitator_core::keys::Class;
 use cogitator_core::ledger::Admission;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +23,11 @@ const STATE_FILE: &str = "leases.json";
 const SETTLE: Duration = Duration::from_secs(10);
 /// The pause between two restore attempts, so engines come back one at a time.
 const RESTORE_SPACING: Duration = Duration::from_secs(5);
+/// How long one engine's memory gets to show up before the next one is chosen.
+const EVICT_SETTLE: Duration = Duration::from_secs(3);
+/// Failed starts before a restore is given up and the engine is left to load on demand.
+const RESTORE_TRIES: u32 = 3;
+const RESTORE_RETRY: Duration = Duration::from_secs(30);
 const HOLDER_MAX: usize = 80;
 const REASON_MAX: usize = 200;
 
@@ -123,6 +129,9 @@ pub(super) struct LeaseState {
     released_at: Option<u64>,
     #[serde(skip)]
     last_restore: Option<Instant>,
+    /// Engines whose restore failed: how often, and when to try again.
+    #[serde(skip)]
+    failed: HashMap<String, (u32, Instant)>,
 }
 
 impl LeaseState {
@@ -170,10 +179,18 @@ impl LeaseState {
         self.leases.iter().map(|l| l.vram_mb).fold(0, u64::saturating_add)
     }
 
+    /// Each lease's holder process and figure, leaving out the lease `own`.
+    fn claims(&self, own: Option<&str>) -> Vec<(Option<u32>, u64)> {
+        self.leases.iter().filter(|l| Some(l.id.as_str()) != own).map(|l| (l.pid, l.vram_mb)).collect()
+    }
+
     fn end(&mut self, index: usize) -> MemoryLease {
         let lease = self.leases.remove(index);
         self.queue_restore(&lease.evicted);
-        self.released_at = Some(unix_now());
+        // A request that was refused without unloading anything must not push restores back.
+        if lease.granted || !lease.evicted.is_empty() {
+            self.released_at = Some(unix_now());
+        }
         if self.leases.is_empty() {
             self.baseline_mb = None;
         }
@@ -189,12 +206,15 @@ struct Measured {
     /// Video memory held by other programs: what is used and is not Cogitator's.
     external: u64,
     headroom: u64,
+    /// What Cogitator's engines use beyond the figure the ledger holds for them, such as an elastic guest's memory.
+    unledgered: u64,
 }
 
 struct Victim {
     id: String,
-    mb: u64,
-    order: (bool, u8, std::cmp::Reverse<u8>, u64),
+    /// Video memory unloading it gives back; 0 for an engine that only holds system memory.
+    vram: u64,
+    order: (bool, bool, u8, std::cmp::Reverse<u8>, u64),
 }
 
 fn unix_now() -> u64 {
@@ -213,6 +233,23 @@ fn process_alive(pid: u32) -> bool {
     table.is_empty() || table.iter().any(|(p, _, _)| *p == pid)
 }
 
+/// True when `pid` is this process or one of its ancestors, whose memory includes Cogitator's own engines.
+fn holds_cogitator(pid: u32) -> bool {
+    let table = crate::gate::process_table();
+    let mut at = std::process::id();
+    for _ in 0..=table.len() {
+        if at == pid {
+            return true;
+        }
+        let Some(parent) = table.iter().find(|(p, _, _)| *p == at).map(|(_, parent, _)| *parent) else { return false };
+        if parent == at {
+            return false;
+        }
+        at = parent;
+    }
+    false
+}
+
 fn refused(reason: impl Into<String>) -> LeaseError {
     LeaseError::Refused { reason: reason.into(), holders: Vec::new() }
 }
@@ -228,16 +265,42 @@ impl Manager {
         let gate = self.gate.as_ref()?;
         let s = gate.sample();
         let (total, free) = (s.vram_total_mb?, s.vram_free_mb?);
+        let running: Vec<(String, u32)> =
+            self.engines.read().unwrap().values().filter_map(|e| Some((e.cfg.id.clone(), e.child.lock().unwrap().as_ref()?.id()?))).collect();
+        let entries = self.loaded_entries();
+        let unledgered = running
+            .iter()
+            .map(|(id, pid)| gate.process_vram_mb(*pid).unwrap_or(0).saturating_sub(entries.iter().find(|e| &e.id == id).map_or(0, |e| e.mb)))
+            .sum();
         let ours = s.vram_cogitator_mb.unwrap_or_else(|| self.ledger.lock().unwrap().used_mb());
-        Some(Measured { total, free, external: total.saturating_sub(free).saturating_sub(ours), headroom: gate.config().headroom_mb(s.vram_total_mb) })
+        Some(Measured { total, free, external: total.saturating_sub(free).saturating_sub(ours), headroom: gate.config().headroom_mb(s.vram_total_mb), unledgered })
+    }
+
+    /// How much of what the leases ask for their holders have not taken yet, and how much the holders that name a
+    /// process were measured to hold. A lease with no readable process is assumed to have taken whatever other
+    /// programs' memory grew by since the first lease.
+    fn outstanding(&self, claims: &[(Option<u32>, u64)], baseline: Option<u64>, external: u64) -> (u64, u64) {
+        let (mut exact, mut used, mut pooled) = (0u64, 0u64, 0u64);
+        for (pid, asked) in claims {
+            match pid.filter(|pid| !holds_cogitator(*pid)).and_then(|pid| self.gate.as_ref()?.process_vram_mb(pid)) {
+                Some(taken) => {
+                    exact = exact.saturating_add(asked.saturating_sub(taken));
+                    used = used.saturating_add(taken.min(*asked));
+                }
+                None => pooled = pooled.saturating_add(*asked),
+            }
+        }
+        let growth = baseline.map_or(0, |b| external.saturating_sub(b.saturating_add(used)));
+        (exact.saturating_add(pooled.saturating_sub(growth)), used)
     }
 
     /// Recomputes what the ledger holds back for the leases. Call it before any admission decision, never while holding
     /// the ledger.
     pub(super) fn refresh_lease(&self) {
-        let (leased, baseline) = {
+        let _one = self.lease_refresh.lock().unwrap();
+        let (claims, leased, baseline) = {
             let state = self.leases.lock().unwrap();
-            (state.leased_mb(), state.baseline_mb)
+            (state.claims(None), state.leased_mb(), state.baseline_mb)
         };
         let measured = if leased == 0 { None } else { self.measured() };
         let exempt: Vec<String> = if leased == 0 {
@@ -245,15 +308,17 @@ impl Manager {
         } else {
             self.engines.read().unwrap().values().filter(|e| e.cfg.cpu_only()).map(|e| e.cfg.id.clone()).collect()
         };
+        let held = measured.map(|m| {
+            let (outstanding, used) = self.outstanding(&claims, baseline, m.external);
+            let taken = m.external.max(baseline.unwrap_or(m.external).saturating_add(used)).saturating_add(outstanding).saturating_add(m.unledgered);
+            m.total.saturating_sub(taken).saturating_sub(m.headroom)
+        });
         let mut ledger = self.ledger.lock().unwrap();
         let budget = ledger.budget_mb();
-        let set_aside = match measured {
+        let set_aside = match held {
             _ if leased == 0 => 0,
             None => leased.min(budget),
-            Some(m) => {
-                let taken = m.external.max(baseline.unwrap_or(m.external).saturating_add(leased));
-                budget.saturating_sub(m.total.saturating_sub(taken).saturating_sub(m.headroom))
-            }
+            Some(left) => budget.saturating_sub(left),
         };
         ledger.set_leased(set_aside, exempt);
     }
@@ -285,17 +350,22 @@ impl Manager {
         (floor > 0 && free < floor).then(|| format!("system memory is short: {free} MB is left to commit and {floor} MB must stay free"))
     }
 
-    /// True while a restore is queued for this engine and the pause after the last lease has not passed.
+    /// True while the keepers must leave this engine alone: a held lease unloaded it, or it waits to be restored and a
+    /// lease is being asked for or the last one has only just ended. A request for the engine still loads it if it fits.
     pub(super) fn lease_holds_back(&self, id: &str) -> bool {
+        let waiting = self.lease_waiting.load(Ordering::SeqCst) > 0;
         let state = self.leases.lock().unwrap();
-        state.restore.iter().any(|r| r == id) && state.released_at.is_some_and(|at| unix_now() < at.saturating_add(self.lease_cfg.restore_delay_secs))
+        state.leases.iter().any(|l| l.evicted.iter().any(|e| e == id))
+            || (state.restore.iter().any(|r| r == id) && (waiting || state.released_at.is_some_and(|at| unix_now() < at.saturating_add(self.lease_cfg.restore_delay_secs))))
     }
 
-    /// The owner unloaded this engine, or it is running again: it is no longer waiting to be restored.
-    pub(super) fn lease_forget(&self, id: &str) {
+    /// The owner unloaded this engine, or it is running again: it is no longer waiting to be restored. Says whether
+    /// it was.
+    pub(super) fn lease_forget(&self, id: &str) -> bool {
         let mut state = self.leases.lock().unwrap();
         let before = state.restore.len();
         state.restore.retain(|r| r != id);
+        state.failed.remove(id);
         let mut changed = before != state.restore.len();
         for lease in &mut state.leases {
             let before = lease.evicted.len();
@@ -305,37 +375,35 @@ impl Manager {
         if changed {
             state.save(&self.data_dir);
         }
+        changed
     }
 
-    /// The owner asked for all the memory: nothing waits to be restored.
-    pub(super) fn lease_forget_all(&self) {
+    /// The owner asked for all the memory: nothing waits to be restored. Returns the engines that were waiting.
+    pub(super) fn lease_forget_all(&self) -> Vec<String> {
         let mut state = self.leases.lock().unwrap();
-        if state.restore.is_empty() && state.leases.iter().all(|l| l.evicted.is_empty()) {
-            return;
-        }
-        state.restore.clear();
+        let mut forgotten = std::mem::take(&mut state.restore);
         for lease in &mut state.leases {
-            lease.evicted.clear();
+            forgotten.append(&mut lease.evicted);
         }
-        state.save(&self.data_dir);
+        state.failed.clear();
+        if !forgotten.is_empty() {
+            state.save(&self.data_dir);
+        }
+        forgotten
     }
 
     fn is_generation_engine(&self, id: &str) -> bool {
         id == MEDIA_ENGINE_ID || self.sd.as_ref().is_some_and(|sd| sd.engines().iter().any(|e| e.id == id))
     }
 
-    /// True while the media engine has work that other programs sent it directly, which the ledger never sees.
+    /// True while the media engine has work that other programs sent it directly, which the ledger never sees. An
+    /// engine that does not give its queue is taken to have such work, since unloading it could cut a job short.
     pub(crate) async fn has_outside_work(&self, id: &str) -> bool {
         if id != MEDIA_ENGINE_ID || !self.is_loaded(id) {
             return false;
         }
         let Some(engine) = self.engine(id) else { return false };
-        // The engine's queue also holds the jobs Cogitator sent it, which the ledger already counts. Both sides of the
-        // question are read, so a job of its own that ends meanwhile is not taken for someone else's.
-        let ours = || self.ledger.lock().unwrap().entries().iter().find(|e| e.id == id).map_or(0, |e| e.in_flight as usize);
-        let before = ours();
-        let Some(queued) = ComfyClient::local(engine.cfg.port).queue_len().await else { return false };
-        queued > before.max(ours())
+        ComfyClient::local(engine.cfg.port).outside_jobs().await.is_none_or(|jobs| jobs > 0)
     }
 
     pub fn lease_status(&self) -> LeaseStatus {
@@ -387,14 +455,16 @@ impl Manager {
 
     /// Video memory a new lease could have right now without unloading anything, leaving out the lease `own`.
     fn lease_room(&self, own: Option<&str>) -> (u64, Option<Measured>) {
-        let (others, baseline) = {
+        let (claims, others, baseline) = {
             let state = self.leases.lock().unwrap();
-            (state.leases.iter().filter(|l| Some(l.id.as_str()) != own).map(|l| l.vram_mb).sum::<u64>(), state.baseline_mb)
+            let claims = state.claims(own);
+            let others = claims.iter().map(|(_, mb)| *mb).fold(0, u64::saturating_add);
+            (claims, others, state.baseline_mb)
         };
         match self.measured() {
             Some(m) => {
                 // What earlier holders have not taken yet is still theirs.
-                let outstanding = baseline.map_or(others, |b| b.saturating_add(others).saturating_sub(m.external).min(others));
+                let (outstanding, _) = self.outstanding(&claims, baseline, m.external);
                 (m.free.saturating_sub(m.headroom).saturating_sub(outstanding), Some(m))
             }
             None => {
@@ -404,43 +474,66 @@ impl Manager {
         }
     }
 
+    /// The most video memory any lease could be granted on this machine.
+    fn lease_ceiling(&self) -> u64 {
+        match self.measured() {
+            Some(m) => m.total.saturating_sub(m.headroom),
+            None => self.ledger.lock().unwrap().budget_mb(),
+        }
+    }
+
     /// Loaded engines a lease may unload, in the order it takes them: idle before busy, then ordinary, warm, always-on,
-    /// and pinned engines, the least important and longest unused first.
+    /// and pinned engines, the least important and longest unused first. Engines holding no video memory come after
+    /// those that do, and are taken only for system memory.
     fn lease_victims(&self, keep: &[String]) -> Vec<Victim> {
-        let entries = self.loaded_entries();
-        let mut victims: Vec<Victim> = entries
+        let measuring = self.measured().is_some();
+        let mut victims: Vec<Victim> = self
+            .loaded_entries()
             .into_iter()
             .filter(|e| !e.draining && e.interactive_in_flight == 0 && !keep.contains(&e.id))
             .filter(|e| !(e.in_flight > 0 && self.is_generation_engine(&e.id)))
             .filter_map(|e| {
                 let engine = self.engine(&e.id)?;
                 let cfg = &engine.cfg;
-                if cfg.cpu_only() || (cfg.elastic && cfg.stays_up) {
+                if cfg.elastic && cfg.stays_up {
                     return None;
                 }
                 let pid = engine.child.lock().unwrap().as_ref().and_then(|c| c.id());
-                let measured = pid.and_then(|pid| self.gate.as_ref()?.process_vram_mb(pid));
-                if measured == Some(0) {
-                    return None;
-                }
+                let vram = if cfg.cpu_only() {
+                    0
+                } else if measuring {
+                    pid.and_then(|pid| self.gate.as_ref()?.process_vram_mb(pid)).unwrap_or(cfg.memory_mb)
+                } else {
+                    cfg.ledger_mb()
+                };
                 let tier = if cfg.pinned { 3 } else if cfg.resident || cfg.elastic { 2 } else if cfg.warm { 1 } else { 0 };
-                Some(Victim { mb: measured.unwrap_or(cfg.memory_mb), order: (e.in_flight > 0, tier, std::cmp::Reverse(e.priority), e.last_used), id: e.id })
+                Some(Victim { vram, order: (e.in_flight > 0, vram == 0, tier, std::cmp::Reverse(e.priority), e.last_used), id: e.id })
             })
             .collect();
         victims.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
         victims
     }
 
-    /// Stops one engine for a lease. An automated request in flight gets the drain time first.
+    /// System memory unloading the engine gives back, going by its processes and, failing that, by its size.
+    fn engine_system_mb(&self, id: &str) -> u64 {
+        let Some(engine) = self.engine(id) else { return 0 };
+        let pid = engine.child.lock().unwrap().as_ref().and_then(|c| c.id());
+        let measured: Vec<u64> = pid
+            .map(|pid| crate::vram::tree(&[pid], &crate::gate::process_table()).into_iter().filter_map(crate::platform::process_private_mb).collect())
+            .unwrap_or_default();
+        if measured.is_empty() { engine.cfg.memory_mb } else { measured.into_iter().sum() }
+    }
+
+    /// Stops one engine for a lease. An automated request in flight gets the drain time first. The caller holds the
+    /// admission lock, so nothing loads meanwhile.
     async fn evict_for_lease(self: &Arc<Self>, id: &str) -> bool {
         let Some(engine) = self.engine(id) else { return false };
-        if self.has_outside_work(id).await {
-            return false;
-        }
+        let generation = self.is_generation_engine(id);
         {
             let mut ledger = self.ledger.lock().unwrap();
             let Some(entry) = ledger.get_mut(id) else { return false };
-            if entry.draining || entry.interactive_in_flight > 0 {
+            // A generation job that started since the engine was chosen runs to its end.
+            if entry.draining || entry.interactive_in_flight > 0 || (generation && entry.in_flight > 0) {
                 return false;
             }
             entry.draining = true;
@@ -449,8 +542,13 @@ impl Manager {
         while self.is_busy(id) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let _own = engine.load_lock.lock().await;
-        let _admit = self.admit.lock().await;
+        // Read last, right before the unload: a job sent straight to the engine is not stopped by draining.
+        if self.has_outside_work(id).await {
+            if let Some(entry) = self.ledger.lock().unwrap().get_mut(id) {
+                entry.draining = false;
+            }
+            return false;
+        }
         {
             let mut ledger = self.ledger.lock().unwrap();
             if !ledger.entries().iter().any(|e| e.id == id && e.draining) {
@@ -469,10 +567,11 @@ impl Manager {
     /// True once the sensors (or, without them, the ledger) show the lease's memory as free.
     fn lease_met(&self, lease: &MemoryLease) -> bool {
         let video = lease.vram_mb == 0 || self.lease_room(Some(&lease.id)).0 >= lease.vram_mb;
-        video && self.system_memory_shortfall(lease.ram_mb).is_none()
+        video && self.system_memory_shortfall(lease.ram_mb, 0).is_none()
     }
 
-    fn system_memory_shortfall(&self, ram_mb: u64) -> Option<String> {
+    /// Why `ram_mb` of system memory is not there, counting `reclaim` MB that unloading engines would give back.
+    fn system_memory_shortfall(&self, ram_mb: u64, reclaim: u64) -> Option<String> {
         if ram_mb == 0 {
             return None;
         }
@@ -484,48 +583,65 @@ impl Manager {
             }
             None => (crate::platform::available_ram_mb(), crate::platform::available_commit_mb(), 0),
         };
-        if let Some(free) = ram.filter(|free| *free < ram_mb) {
-            return Some(format!("{ram_mb} MB of system memory was asked for and {free} MB is available"));
+        if let Some(free) = ram.map(|free| free.saturating_add(reclaim)).filter(|free| *free < ram_mb) {
+            return Some(format!("{ram_mb} MB of system memory was asked for and {free} MB can be made available"));
         }
         commit
+            .map(|free| free.saturating_add(reclaim))
             .filter(|free| *free < ram_mb.saturating_add(floor))
-            .map(|free| format!("{ram_mb} MB of system memory was asked for and {free} MB is left to commit, of which {floor} MB must stay free"))
+            .map(|free| format!("{ram_mb} MB of system memory was asked for and {free} MB can be left to commit, of which {floor} MB must stay free"))
     }
 
     fn memory_holders(&self) -> Vec<Holder> {
         self.gate.as_ref().map(|g| g.vram_holders().into_iter().take(8).collect()).unwrap_or_default()
     }
 
+    fn lease_refused(&self, reason: String) -> LeaseError {
+        LeaseError::Refused { reason, holders: self.memory_holders() }
+    }
+
+    fn media_hold(&self) -> Option<String> {
+        self.gate.as_ref().and_then(|g| g.media_hold())
+    }
+
     async fn try_grant(self: &Arc<Self>, request: &LeaseRequest) -> Result<MemoryLease, LeaseError> {
         let _turn = self.lease_turn.lock().await;
-        if let Some(why) = self.gate.as_ref().and_then(|g| g.media_hold()) {
+        // A load in progress has not taken its memory yet, so nothing is read until it has finished.
+        let _admit = self.admit.lock().await;
+        if let Some(why) = self.media_hold() {
             return Err(refused(why));
         }
+        self.forget_sample();
+
         // Feasibility comes first, so a request that cannot be met unloads nothing.
-        let (mut room, measured) = self.lease_room(None);
-        if request.vram_mb > room {
+        let ceiling = self.lease_ceiling();
+        if request.vram_mb > ceiling {
+            return Err(self.lease_refused(format!("{} MB of video memory was asked for and at most {ceiling} MB can be freed", request.vram_mb)));
+        }
+        let mut victims = Vec::new();
+        for victim in self.lease_victims(&request.keep) {
+            if !self.has_outside_work(&victim.id).await {
+                victims.push(victim);
+            }
+        }
+        let reclaim: u64 = victims.iter().map(|v| v.vram).fold(0, u64::saturating_add);
+        let mut room = self.lease_room(None).0;
+        if request.vram_mb > room.saturating_add(reclaim) {
             if self.ask_outsiders_to_yield().await {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 self.forget_sample();
                 room = self.lease_room(None).0;
             }
-            let mut reachable = room;
-            for victim in self.lease_victims(&request.keep) {
-                if !self.has_outside_work(&victim.id).await {
-                    reachable = reachable.saturating_add(victim.mb);
-                }
-            }
+            let reachable = room.saturating_add(reclaim);
             if request.vram_mb > reachable {
-                return Err(LeaseError::Refused {
-                    reason: format!("{} MB of video memory was asked for and at most {reachable} MB can be freed", request.vram_mb),
-                    holders: self.memory_holders(),
-                });
+                return Err(self.lease_refused(format!("{} MB of video memory was asked for and at most {reachable} MB can be freed", request.vram_mb)));
             }
         }
-        if let Some(why) = self.system_memory_shortfall(request.ram_mb)
-            && self.loaded_entries().is_empty()
-        {
-            return Err(refused(why));
+        if self.system_memory_shortfall(request.ram_mb, 0).is_some() {
+            let reclaim = victims.iter().map(|v| self.engine_system_mb(&v.id)).fold(0, u64::saturating_add);
+            if let Some(why) = self.system_memory_shortfall(request.ram_mb, reclaim) {
+                return Err(refused(why));
+            }
         }
 
         let now = unix_now();
@@ -544,34 +660,48 @@ impl Manager {
             granted: false,
             wanted_back: None,
         };
+        // Read again here, so memory an outside server has just given up is not counted against the lease.
+        let external = self.measured().map(|m| m.external);
         {
             let mut state = self.leases.lock().unwrap();
             if state.leases.is_empty() {
-                state.baseline_mb = measured.map(|m| m.external);
+                state.baseline_mb = external;
             }
             state.leases.push(lease.clone());
         }
         self.refresh_lease();
 
         // Engines already on the list to come back stay there; the ones taken now are added as they go.
-        let mut victims = self.lease_victims(&request.keep).into_iter();
-        while !self.lease_met(&lease) {
+        let mut victims = victims.into_iter();
+        while !self.lease_met(&lease) && self.media_hold().is_none() {
             let Some(victim) = victims.next() else { break };
-            // With the video memory already met, only system memory is short, and any engine gives some back.
+            if victim.vram == 0 && self.system_memory_shortfall(lease.ram_mb, 0).is_none() {
+                continue;
+            }
+            let target = self.lease_room(Some(&lease.id)).0.saturating_add(victim.vram / 2);
             if self.evict_for_lease(&victim.id).await {
                 lease.evicted.push(victim.id);
                 self.record_evicted(&lease);
-                self.forget_sample();
+                // Freed memory shows up late, and reading too early would take an engine that is not needed.
+                let until = Instant::now() + EVICT_SETTLE;
+                loop {
+                    self.forget_sample();
+                    if self.lease_met(&lease) || self.lease_room(Some(&lease.id)).0 >= target || Instant::now() >= until {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
             }
         }
         let settle = Instant::now() + SETTLE;
-        while !self.lease_met(&lease) && !lease.evicted.is_empty() && Instant::now() < settle {
+        while !self.lease_met(&lease) && !lease.evicted.is_empty() && self.media_hold().is_none() && Instant::now() < settle {
             tokio::time::sleep(Duration::from_millis(250)).await;
             self.forget_sample();
         }
 
-        if !self.lease_met(&lease) {
-            let reason = self.system_memory_shortfall(lease.ram_mb).unwrap_or_else(|| {
+        let held = self.media_hold();
+        if held.is_some() || !self.lease_met(&lease) {
+            let reason = held.or_else(|| self.system_memory_shortfall(lease.ram_mb, 0)).unwrap_or_else(|| {
                 format!("{} MB of video memory was asked for and only {} MB came free", lease.vram_mb, self.lease_room(Some(&lease.id)).0)
             });
             {
@@ -582,7 +712,7 @@ impl Manager {
                 }
             }
             self.refresh_lease();
-            return Err(LeaseError::Refused { reason, holders: self.memory_holders() });
+            return Err(self.lease_refused(reason));
         }
 
         lease.granted = true;
@@ -698,16 +828,17 @@ impl Manager {
 
     /// Loads the next engine a lease unloaded, if the memory allows. One per call, and it never evicts anything.
     async fn restore_one(self: &Arc<Self>) {
-        if self.lease_waiting.load(Ordering::SeqCst) > 0 || self.gate.as_ref().is_some_and(|g| g.media_hold().is_some()) {
+        if self.lease_waiting.load(Ordering::SeqCst) > 0 || self.media_hold().is_some() {
             return;
         }
-        let queued = {
+        let (queued, resting) = {
             let state = self.leases.lock().unwrap();
             let settling = state.released_at.is_some_and(|at| unix_now() < at.saturating_add(self.lease_cfg.restore_delay_secs));
             if settling || state.last_restore.is_some_and(|at| at.elapsed() < RESTORE_SPACING) {
                 return;
             }
-            state.restore.clone()
+            let resting: Vec<String> = state.failed.iter().filter(|(_, (_, again))| Instant::now() < *again).map(|(id, _)| id.clone()).collect();
+            (state.restore.clone(), resting)
         };
         if queued.is_empty() {
             return;
@@ -715,8 +846,14 @@ impl Manager {
         let mut order: Vec<(u8, bool, bool, usize, String)> = Vec::new();
         for (position, id) in queued.into_iter().enumerate() {
             match self.engine(&id) {
-                Some(e) if !self.is_loaded(&id) => order.push((e.cfg.priority, !e.cfg.resident, !e.cfg.warm, position, id)),
-                _ => self.lease_forget(&id),
+                // One that is loading now leaves the list when it has started.
+                Some(e) if !self.is_loaded(&id) && !resting.contains(&id) && !self.lease_holds_back(&id) => {
+                    order.push((e.cfg.priority, !e.cfg.resident, !e.cfg.warm, position, id));
+                }
+                Some(_) => {}
+                None => {
+                    self.lease_forget(&id);
+                }
             }
         }
         order.sort();
@@ -728,14 +865,25 @@ impl Manager {
                 continue;
             }
             self.leases.lock().unwrap().last_restore = Some(Instant::now());
-            match self.ensure_loaded(&id, Class::Normal).await {
+            match self.load(&id, Class::Normal, false).await {
                 Ok(lease) => {
                     drop(lease);
                     tracing::info!(model = %id, "restored after a memory lease");
                 }
                 Err(LoadError::StartFailed(error)) => {
-                    tracing::warn!(model = %id, %error, "could not restore an engine after a memory lease; it loads again on demand");
-                    self.lease_forget(&id);
+                    let tries = {
+                        let mut state = self.leases.lock().unwrap();
+                        let entry = state.failed.entry(id.clone()).or_insert((0, Instant::now()));
+                        entry.0 += 1;
+                        entry.1 = Instant::now() + RESTORE_RETRY * entry.0;
+                        entry.0
+                    };
+                    if tries >= RESTORE_TRIES {
+                        tracing::warn!(model = %id, %error, "could not restore an engine after a memory lease; it loads again on demand");
+                        self.lease_forget(&id);
+                    } else {
+                        tracing::info!(model = %id, %error, "an engine did not start after a memory lease; it is tried again");
+                    }
                 }
                 Err(error) => tracing::debug!(model = %id, %error, "restore waits"),
             }
@@ -744,14 +892,22 @@ impl Manager {
     }
 }
 
-/// Ends leases on time and brings back what they unloaded.
+/// Ends leases on time and brings back what they unloaded. The two run apart, so a slow start delays neither an expiry
+/// nor the notice that the owner wants the memory back.
 pub fn spawn_lease_keeper(manager: Arc<Manager>) {
+    let restorer = manager.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tick.tick().await;
             manager.tend_leases();
-            manager.restore_one().await;
+        }
+    });
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            restorer.restore_one().await;
         }
     });
 }

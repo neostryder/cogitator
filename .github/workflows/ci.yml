@@ -21,3 +21,16 @@ jobs:
       - run: cargo build --workspace --locked
       # These three assume this machine's GPU and folders, which a hosted runner lacks.
       - run: cargo test --workspace --locked --no-fail-fast -- --skip search_hides_what_this_fleet_cannot_run_and_pages_on --skip the_model_page_ranks_quants_from_the_real_header --skip model_folders_come_from_the_config_and_the_model_paths_file
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo build --workspace --locked
+      - run: |
+          ulimit -n 8192
+          cargo test --workspace --locked --no-fail-fast -- --skip search_hides_what_this_fleet_cannot_run_and_pages_on --skip the_model_page_ranks_quants_from_the_real_header --skip model_folders_come_from_the_config_and_the_model_paths_file

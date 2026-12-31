@@ -77,7 +77,7 @@ impl Ledger {
     }
 
     pub fn free_mb(&self) -> u64 {
-        self.budget_mb.saturating_sub(self.used_mb())
+        self.budget_mb.saturating_sub(self.used_mb()).saturating_sub(self.leased_mb)
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -165,6 +165,7 @@ mod tests {
         let mut l = Ledger::new(7000);
         l.set_leased(5000, vec!["cpu".into()]);
         assert_eq!(l.leased_mb(), 5000);
+        assert_eq!(l.free_mb(), 2000);
         assert_eq!(l.plan("small", 2000, 1), Admission::Fits);
         assert_eq!(l.plan("big", 3000, 0), Admission::NoCapacity);
         assert_eq!(l.plan("cpu", 6000, 1), Admission::Fits);

@@ -14,7 +14,8 @@ function loadedModels(ledger) {
 function segbar(ledger) {
   const budget = Math.max(ledger.budget_mb, 1);
   return h('div', { class: 'segbar', role: 'img', 'aria-label': `${mb(ledger.used_mb)} of ${mb(ledger.budget_mb)} in use` },
-    loadedModels(ledger).filter((m) => m.memory_mb > 0).map((m) => h('i', { style: `width:${(m.memory_mb / budget) * 100}%;background:${m.color}`, title: `${m.id}: ${mb(m.memory_mb)}` })));
+    loadedModels(ledger).filter((m) => m.memory_mb > 0).map((m) => h('i', { style: `width:${(m.memory_mb / budget) * 100}%;background:${m.color}`, title: `${m.id}: ${mb(m.memory_mb)}` })),
+    ledger.leased_mb ? h('i', { style: `width:${(ledger.leased_mb / budget) * 100}%;background:var(--muted)`, title: `Held for memory leases: ${mb(ledger.leased_mb)}` }) : null);
 }
 
 function dial(ledger) {
@@ -47,15 +48,16 @@ function dial(ledger) {
 
 function legend(ledger) {
   const rows = loadedModels(ledger);
-  if (!rows.length) return h('p', { class: 'muted' }, 'Nothing is loaded. The next request loads what it needs.');
+  if (!rows.length && !ledger.leased_mb) return h('p', { class: 'muted' }, 'Nothing is loaded. The next request loads what it needs.');
   return h('div', { class: 'legend' }, rows.map((m) => h('div', { class: 'item' },
     h('span', { class: 'sw', style: `background:${m.color}` }), h('span', null, m.id), m.state === 'busy' ? h('span', { class: 'chip warn' }, 'busy') : null,
-    h('span', { class: 'v' }, m.memory_mb ? mb(m.memory_mb) : 'CPU'))));
+    h('span', { class: 'v' }, m.memory_mb ? mb(m.memory_mb) : 'CPU'))),
+    ledger.leased_mb ? h('div', { class: 'item' }, h('span', { class: 'sw', style: 'background:var(--muted)' }), h('span', null, 'Held for memory leases'), h('span', { class: 'v' }, mb(ledger.leased_mb))) : null);
 }
 
 function figures(ledger) {
   const fig = (label, value) => h('div', { class: 'fig' }, h('span', { class: 'label' }, label), h('b', null, value));
-  return h('div', { class: 'figures' }, fig('In use', mb(ledger.used_mb)), fig('Free', mb(ledger.free_mb)), fig('Budget', mb(ledger.budget_mb)));
+  return h('div', { class: 'figures' }, fig('In use', mb(ledger.used_mb)), fig('Free', mb(ledger.free_mb)), ledger.leased_mb ? fig('Leased', mb(ledger.leased_mb)) : null, fig('Budget', mb(ledger.budget_mb)));
 }
 
 /** What a request for a model would do to the ledger, by the arbiter's own rule: idle models no more important than the newcomer go first, least important then least recently used. */
@@ -165,6 +167,31 @@ function pressurePanel(host) {
     h('h3', null, 'Engine pressure state'), engines.length ? h('div', { class: 'legend' }, engines) : h('p', { class: 'muted' }, 'No engines are loaded, shedding, or draining.')));
 }
 
+function leasePanel() {
+  const status = store.leases;
+  if (!status || (!status.leases.length && !status.restore.length)) return null;
+  const rows = status.leases.map((lease) => {
+    const asked = [lease.vram_mb ? mb(lease.vram_mb) + ' video memory' : null, lease.ram_mb ? mb(lease.ram_mb) + ' system memory' : null].filter(Boolean).join(', ');
+    return h('div', { class: 'item', style: 'flex-wrap:wrap' },
+      h('div', { style: 'min-width:0;flex:1 1 220px;overflow-wrap:anywhere' },
+        h('b', null, lease.holder), lease.reason ? h('span', { class: 'muted' }, ' ' + lease.reason) : null,
+        h('div', { class: 'faint' }, asked),
+        lease.evicted.length ? h('div', { class: 'faint' }, 'Unloaded: ' + lease.evicted.join(', ')) : null),
+      lease.granted ? null : h('span', { class: 'chip quiet' }, 'freeing memory'),
+      lease.wanted_back ? h('span', { class: 'chip warn', title: lease.wanted_back }, 'wanted back') : null,
+      h('span', { class: 'v' }, dur(lease.expires_in_secs) + ' left'),
+      h('button', { type: 'button', title: 'Takes the memory back and loads the unloaded engines again.', onclick: async (e) => {
+        e.target.disabled = true;
+        try { await api('/api/v1/lease/' + encodeURIComponent(lease.id) + '/release', { method: 'POST' }); toast('Lease ended.'); } catch (ex) { toast(ex.message, true); }
+        refresh();
+      } }, 'End lease'));
+  });
+  return h('section', { class: 'plate' },
+    h('div', { class: 'plate-head' }, h('h2', null, 'Memory leases'), status.set_aside_mb ? h('span', { class: 'label' }, mb(status.set_aside_mb) + ' set aside') : null),
+    rows.length ? h('div', { class: 'legend' }, rows) : null,
+    status.restore.length ? h('p', { class: 'muted' }, 'Waiting to load again: ' + status.restore.join(', ')) : null);
+}
+
 function upChip(host) {
   return host.up ? h('span', { class: 'chip ok' }, 'up') : h('span', { class: 'chip bad' }, 'down');
 }
@@ -189,7 +216,7 @@ class View extends HTMLElement {
   tick(force) {
     // Idle clocks tick every poll; only the machine page shows them, so only it redraws for them.
     // The activity record changes with every request, so only the page that shows it redraws for it.
-    const snapshot = () => JSON.stringify([store.hosts, store.installs, store.catalog, store.failing, this.showsPressure ? [store.gate, store.gateFailing, store.gateOffline, store.offline] : null, this.showsActivity ? store.activity : null], (k, v) => (k === 'checked_secs_ago' || k === 'server_now_ms' || (!this.ticking && (k === 'idle_secs' || k === 'unloads_in_secs')) ? undefined : v));
+    const snapshot = () => JSON.stringify([store.hosts, store.installs, store.catalog, store.failing, this.showsPressure ? [store.gate, store.gateFailing, store.gateOffline, store.offline, store.leases] : null, this.showsActivity ? store.activity : null], (k, v) => (k === 'checked_secs_ago' || k === 'server_now_ms' || (!this.ticking && (k === 'idle_secs' || k === 'unloads_in_secs')) ? undefined : v));
     if (!force) {
       // Never redraw under a click in progress, or under a field or control the owner is using.
       const a = document.activeElement;
@@ -246,7 +273,7 @@ class CabHost extends View {
       h('div', { class: 'row' }, h('h1', null, host.name), upChip(host)))];
     if (!host.up) parts.push(h('div', { class: 'note bad' }, host.error || 'No answer.'));
     if (!host.self && host.url) parts.push(h('p', { class: 'muted' }, 'Its own cabinet: ', h('a', { href: host.url.replace(/\/$/, '') + '/', ...EXTERNAL }, host.url.replace(/\/$/, ''))));
-    if (host.self) parts.push(pressurePanel(host));
+    if (host.self) parts.push(pressurePanel(host), leasePanel());
     if (l) {
       const next = nextToUnload(l);
       parts.push(h('section', { class: 'plate' },

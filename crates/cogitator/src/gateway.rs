@@ -1075,7 +1075,7 @@ async fn ledger(State(state): State<AppState>) -> Json<crate::manager::LedgerVie
 /// programs, and where the two disagree.
 fn vram_doc(state: &AppState) -> serde_json::Value {
     let ledger = state.manager.view();
-    let view = crate::vram::analyse(&crate::vram::read(), &state.manager.engine_procs(), ledger.used_mb, ledger.budget_mb, std::process::id());
+    let view = crate::vram::analyse(&crate::vram::read(), &state.manager.engine_procs(), ledger.used_mb, ledger.budget_mb.saturating_sub(ledger.leased_mb), std::process::id());
     serde_json::to_value(view).unwrap_or_else(|_| json!({}))
 }
 

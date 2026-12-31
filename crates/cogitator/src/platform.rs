@@ -55,7 +55,7 @@ fn read() -> Platform {
     Platform { os: os.into(), arch: arch.into(), backend: backend.into(), gpu, ram_mb: system_ram_mb(), unified: apple }
 }
 
-fn command_text(program: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn command_text(program: &str, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new(program).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
 }

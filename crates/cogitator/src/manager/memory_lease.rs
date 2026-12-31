@@ -177,13 +177,13 @@ impl LeaseState {
         }
     }
 
-    fn leased_mb(&self) -> u64 {
-        self.leases.iter().map(|l| l.vram_mb).fold(0, u64::saturating_add)
+    fn leased_mb(&self, unified: bool) -> u64 {
+        self.leases.iter().map(|l| draw_mb(l.vram_mb, l.ram_mb, unified)).fold(0, u64::saturating_add)
     }
 
     /// The holder process and figure of each lease, except the lease `own`.
-    fn claims(&self, own: Option<&str>) -> Vec<(Option<u32>, u64)> {
-        self.leases.iter().filter(|l| Some(l.id.as_str()) != own).map(|l| (l.pid, l.vram_mb)).collect()
+    fn claims(&self, own: Option<&str>, unified: bool) -> Vec<(Option<u32>, u64)> {
+        self.leases.iter().filter(|l| Some(l.id.as_str()) != own).map(|l| (l.pid, draw_mb(l.vram_mb, l.ram_mb, unified))).collect()
     }
 
     fn end(&mut self, index: usize) -> MemoryLease {
@@ -229,6 +229,16 @@ fn new_id() -> String {
     format!("lease-{:x}-{:x}", nanos as u64, NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
+/// Memory in MB that a lease takes from the pool the engines load into: `vram_mb` plus `ram_mb` when memory is
+/// unified, `vram_mb` alone otherwise.
+fn draw_mb(vram_mb: u64, ram_mb: u64, unified: bool) -> u64 {
+    if unified { vram_mb.saturating_add(ram_mb) } else { vram_mb }
+}
+
+fn memory_kind(unified: bool) -> &'static str {
+    if unified { "unified" } else { "video" }
+}
+
 fn process_alive(pid: u32) -> bool {
     let table = crate::gate::process_table();
     // On a platform that cannot list processes, only the time limit ends a lease unless it is released.
@@ -261,6 +271,10 @@ impl Manager {
         if let Some(gate) = &self.gate {
             gate.forget_sample();
         }
+    }
+
+    fn unified(&self) -> bool {
+        self.gate.as_ref().map_or_else(|| crate::platform::detect().unified, |g| g.unified_memory())
     }
 
     fn measured(&self) -> Option<Measured> {
@@ -304,12 +318,13 @@ impl Manager {
     /// holding the ledger.
     pub(super) fn refresh_lease(&self) {
         let _one = self.lease_refresh.lock().unwrap();
+        let unified = self.unified();
         let (claims, leased, baseline) = {
             let state = self.leases.lock().unwrap();
-            (state.claims(None), state.leased_mb(), state.baseline_mb)
+            (state.claims(None, unified), state.leased_mb(unified), state.baseline_mb)
         };
         let measured = if leased == 0 { None } else { self.measured() };
-        let exempt: Vec<String> = if leased == 0 {
+        let exempt: Vec<String> = if leased == 0 || unified {
             Vec::new()
         } else {
             self.engines.read().unwrap().values().filter(|e| e.cfg.cpu_only()).map(|e| e.cfg.id.clone()).collect()
@@ -331,13 +346,15 @@ impl Manager {
 
     /// Why the leases cause a load to be refused, for an engine that is not already running.
     pub(super) fn lease_refusal(&self, cfg: &EngineConfig, loaded: bool) -> Option<String> {
-        if loaded || cfg.cpu_only() {
+        let unified = self.unified();
+        if loaded || (cfg.cpu_only() && !unified) {
             return None;
         }
         let who = {
             let state = self.leases.lock().unwrap();
-            let lease = state.leases.iter().max_by_key(|l| l.vram_mb).filter(|l| l.vram_mb > 0)?;
-            format!("video memory is leased to {} ({} MB)", lease.holder, state.leased_mb())
+            let draw = |l: &&MemoryLease| draw_mb(l.vram_mb, l.ram_mb, unified);
+            let lease = state.leases.iter().max_by_key(draw).filter(|l| draw(l) > 0)?;
+            format!("{} memory is leased to {} ({} MB)", memory_kind(unified), lease.holder, state.leased_mb(unified))
         };
         let (cap, used) = {
             let ledger = self.ledger.lock().unwrap();
@@ -468,9 +485,10 @@ impl Manager {
 
     /// Video memory a new lease could have right now without unloading anything, leaving out the lease `own`.
     fn lease_room(&self, own: Option<&str>) -> (u64, Option<Measured>) {
+        let unified = self.unified();
         let (claims, others, baseline) = {
             let state = self.leases.lock().unwrap();
-            let claims = state.claims(own);
+            let claims = state.claims(own, unified);
             let others = claims.iter().map(|(_, mb)| *mb).fold(0, u64::saturating_add);
             (claims, others, state.baseline_mb)
         };
@@ -513,7 +531,7 @@ impl Manager {
                     return None;
                 }
                 let pid = engine.child.lock().unwrap().as_ref().and_then(|c| c.id());
-                let vram = if cfg.cpu_only() {
+                let vram = if cfg.cpu_only() && !self.unified() {
                     0
                 } else if measuring {
                     pid.and_then(|pid| self.gate.as_ref()?.process_vram_mb(pid)).unwrap_or(cfg.memory_mb)
@@ -582,7 +600,8 @@ impl Manager {
 
     /// True once the sensors (or the ledger, without sensors) show the lease's memory as free.
     fn lease_met(&self, lease: &MemoryLease) -> bool {
-        let video = lease.vram_mb == 0 || self.lease_room(Some(&lease.id)).0 >= lease.vram_mb;
+        let need = draw_mb(lease.vram_mb, lease.ram_mb, self.unified());
+        let video = need == 0 || self.lease_room(Some(&lease.id)).0 >= need;
         video && self.system_memory_shortfall(lease.ram_mb, 0).is_none()
     }
 
@@ -632,8 +651,10 @@ impl Manager {
         // Check the request against `lease_ceiling` before evicting, so a lease that is too large to grant unloads no
         // engines.
         let ceiling = self.lease_ceiling();
-        if request.vram_mb > ceiling {
-            return Err(self.lease_refused(format!("the request needs {} MB of video memory, but at most {ceiling} MB can be freed", request.vram_mb)));
+        let unified = self.unified();
+        let (need, kind) = (draw_mb(request.vram_mb, request.ram_mb, unified), memory_kind(unified));
+        if need > ceiling {
+            return Err(self.lease_refused(format!("the request needs {need} MB of {kind} memory, but at most {ceiling} MB can be freed")));
         }
         let mut victims = Vec::new();
         for victim in self.lease_victims(&request.keep) {
@@ -643,15 +664,15 @@ impl Manager {
         }
         let reclaim: u64 = victims.iter().map(|v| v.vram).fold(0, u64::saturating_add);
         let mut room = self.lease_room(None).0;
-        if request.vram_mb > room.saturating_add(reclaim) {
+        if need > room.saturating_add(reclaim) {
             if self.ask_outsiders_to_yield().await {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 self.forget_sample();
                 room = self.lease_room(None).0;
             }
             let reachable = room.saturating_add(reclaim);
-            if request.vram_mb > reachable {
-                return Err(self.lease_refused(format!("{} MB of video memory was asked for and at most {reachable} MB can be freed", request.vram_mb)));
+            if need > reachable {
+                return Err(self.lease_refused(format!("{need} MB of {kind} memory was asked for and at most {reachable} MB can be freed")));
             }
         }
         if self.system_memory_shortfall(request.ram_mb, 0).is_some() {
@@ -722,7 +743,7 @@ impl Manager {
         let held = self.media_hold();
         if held.is_some() || !self.lease_met(&lease) {
             let reason = held.or_else(|| self.system_memory_shortfall(lease.ram_mb, 0)).unwrap_or_else(|| {
-                format!("the request needs {} MB of video memory, but only {} MB came free", lease.vram_mb, self.lease_room(Some(&lease.id)).0)
+                format!("the request needs {need} MB of {kind} memory, but only {} MB came free", self.lease_room(Some(&lease.id)).0)
             });
             {
                 let mut state = self.leases.lock().unwrap();

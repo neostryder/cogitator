@@ -1,9 +1,11 @@
-//! Video memory as the GPU reports it, set beside what the ledger believes.
-//!
-//! The ledger is a plan: each engine counts for the figure in its config. The device is the truth. This module reads the
-//! device total from NVML and each process's own dedicated video memory from Windows' performance counters (WDDM hides
-//! per-process numbers from NVML), then names what every engine really holds, what other programs hold, and where the two
-//! disagree. Figures are rounded to 16 MB so a few megabytes of jitter do not look like change.
+//! Compares the ledger's plan, which is the sum of the memory figures in each engine's config, with the memory the GPU
+//! reports in use. On NVIDIA cards, NVML gives the device total and free memory; on a Mac, `vm_stat` gives free
+//! memory. Per-process video memory comes from performance counters on Windows, where WDDM hides it from NVML, and
+//! from NVML's process lists on Linux with an NVIDIA card. From these readings the module lists what each engine
+//! holds, what other programs hold, and where an engine differs from its config figure. Other GPUs, Macs, and Linux
+//! containers give no per-process figures, so an engine there counts at its config figure, and a lease holder's use is
+//! judged by how much other programs' memory grew. Figures are rounded to 16 MB so that small jitter does not read as
+//! change.
 
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -16,7 +18,7 @@ const LISTED_MIN_MB: u64 = 64;
 const OUTSIDE_WARN_MB: u64 = 1024;
 const LISTED_MAX: usize = 8;
 /// What the desktop itself keeps on the GPU; listed, but not "another program" for the warning.
-const DESKTOP: [&str; 5] = ["dwm.exe", "explorer.exe", "csrss.exe", "winlogon.exe", "textinputhost.exe"];
+const DESKTOP: [&str; 13] = ["dwm.exe", "explorer.exe", "csrss.exe", "winlogon.exe", "textinputhost.exe", "gnome-shell", "kwin_wayland", "kwin_x11", "plasmashell", "gamescope", "gamescope-wl", "Xorg", "Xwayland"];
 
 /// One raw look at the machine.
 #[derive(Debug, Clone, Default)]
@@ -296,7 +298,12 @@ mod counters {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod counters {
+    pub(super) use crate::gate::gpu_process_memory as usage;
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod counters {
     use std::collections::HashMap;
 

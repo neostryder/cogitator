@@ -75,7 +75,7 @@ Errors use these codes:
 | 404 | `lease_not_found` | The lease to renew or release is not held. |
 | 409 | `lease_refused` | The lease cannot be granted. The message says why, and `Retry-After` is 30. |
 
-A `lease_refused` answer also carries `error.holders`, a list of the programs holding the most video memory as `{name, mb}`. The list is filled on Windows.
+A `lease_refused` answer also carries `error.holders`, a list of the programs holding the most video memory as `{name, mb}`. The list is filled on Windows, on Linux with an NVIDIA card, and on macOS, where it goes by each program's resident memory. It is empty on Linux with any other GPU and when Cogitator runs inside a Linux container.
 
 A request is refused while a game is running or an owner pause holds. A request that plainly cannot be met unloads nothing. The exception is a job that starts on an engine while memory is being freed: the job runs to its end, and the request may be refused after other engines were already unloaded. Those engines load again.
 
@@ -131,7 +131,7 @@ When unloading engines is not enough, the programs listed in `yield_urls` under 
 
 ## While a lease is held
 
-The memory ledger sets the leased video memory aside and shows it as leased. An engine that fits beside the lease loads as usual. One that does not fit is refused as on any full machine, with a message naming the holder, and a role chain moves on to its next member. CPU-only engines are not affected.
+The memory ledger sets the leased video memory aside and shows it as leased. An engine that fits beside the lease loads as usual. One that does not fit is refused as on any full machine, with a message naming the holder, and a role chain moves on to its next member. On Windows and Linux, a lease's video memory does not affect CPU-only engines. On a Mac, they share one memory pool with the GPU, so a lease can unload them, and one that does not fit beside the lease is refused.
 
 The unloaded engines stay down until the lease ends, unless a request asks for one that fits beside the lease. An unloaded resident engine has no room reserved for it during that time.
 
@@ -159,6 +159,23 @@ Use a lease when a program needs memory to stay free while it works. The other c
 | `POST /api/v1/gate/pause` with `{"minutes": n}` | Closes the gate to every caller and unloads idle gated engines. | The gate stays closed for `n` minutes (default 60, 1 to 1440) or until `POST /api/v1/gate/resume` lifts the pause. |
 
 A pause needs a `[gate]` table in the config file.
+
+## Windows, Linux, and macOS
+
+Requesting, holding, renewing, shrinking, and releasing a lease work the same on all three systems, and so does ending a lease when its `pid` exits. The systems differ in how memory is counted and in which programs Cogitator can name.
+
+| System | Programs named in `holders` | Memory each engine and lease holder takes |
+| --- | --- | --- |
+| Windows | By video memory, from performance counters | Measured per process |
+| Linux with an NVIDIA card | By video memory, from NVML | Measured per process |
+| Linux with any other GPU | None | Estimated |
+| macOS | By resident memory, from `ps` | Estimated |
+
+Where the table says "Estimated", Cogitator counts each engine at the size in its config and judges a holder's use by how much other programs' memory grew. Linux with an NVIDIA card falls back to the same estimate, with an empty `holders` list, when Cogitator runs inside a container, because the driver names processes by ids the container cannot see.
+
+On a Mac, video memory and system memory are one pool. A lease sets aside `vram_mb` and `ram_mb` added together, and refusal messages say "unified memory". CPU-only engines draw on the same pool, so a lease can unload them, and one that does not fit beside a lease is refused.
+
+The commit memory floor (`[gate] commit_floor_mb`) applies on Windows only, because Linux and macOS do not report a commit limit that stops allocations.
 
 ## Configuration
 

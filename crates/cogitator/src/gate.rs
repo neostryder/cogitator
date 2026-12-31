@@ -56,15 +56,20 @@ pub enum MediaPlan {
 pub trait Sensors: Send + Sync {
     fn sample(&self, games: &[String]) -> Sample;
 
-    /// Dedicated video memory each process holds as (pid, MB). Empty where the system does not say, which today is
-    /// everywhere but Windows: NVML reports per-process memory as unavailable there (WDDM), so the performance counters
-    /// are read instead.
+    /// Video memory each process holds, as (pid, MB). Empty where the system does not report it.
     fn vram_holders(&self) -> Vec<(u32, u64)> {
         Vec::new()
     }
 
     fn process_vram_mb(&self, _pid: u32) -> Option<u64> {
         None
+    }
+
+    /// Whether the GPU and the processor share one memory, as they do on macOS, where the sensors return true; the
+    /// default is false. When this is true, a memory lease adds its video memory and system memory figures together
+    /// and sets the sum aside from the pool that engines load into.
+    fn unified_memory(&self) -> bool {
+        false
     }
 }
 
@@ -247,6 +252,10 @@ impl Gate {
 
     pub fn process_vram_mb(&self, pid: u32) -> Option<u64> {
         self.sensors.process_vram_mb(pid)
+    }
+
+    pub fn unified_memory(&self) -> bool {
+        self.sensors.unified_memory()
     }
 
     pub fn pressure_status(&self, loaded_mb: u64) -> PressureStatus {
@@ -470,6 +479,9 @@ pub fn process_table() -> Vec<(u32, u32, String)> {
     system::process_table()
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) use system::gpu_process_memory;
+
 /// NVIDIA's management library, loaded at run time so a machine without the driver simply reads no GPU.
 #[cfg(any(windows, target_os = "linux"))]
 mod nvml {
@@ -533,6 +545,54 @@ mod nvml {
         let len = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
         let name = String::from_utf8_lossy(&buf[..len]).trim().to_string();
         (!name.is_empty()).then_some(name)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct NvmlProcess {
+        pid: u32,
+        used: u64,
+        gpu_instance: u32,
+        compute_instance: u32,
+    }
+
+    /// Video memory in MB by pid, from NVML's compute and graphics process lists. Linux only. None when neither list
+    /// can be read.
+    #[cfg(target_os = "linux")]
+    pub fn processes() -> Option<std::collections::HashMap<u32, u64>> {
+        type List = unsafe extern "C" fn(*mut c_void, *mut u32, *mut NvmlProcess) -> i32;
+        const NEEDS_ROOM: i32 = 7;
+        const NOT_AVAILABLE: u64 = u64::MAX;
+        let n = nvml()?;
+        let mut used = std::collections::HashMap::new();
+        let mut answered = false;
+        for name in [&b"nvmlDeviceGetComputeRunningProcesses_v3\0"[..], &b"nvmlDeviceGetGraphicsRunningProcesses_v3\0"[..]] {
+            // SAFETY: the export has the signature of `List`, and the library stays loaded with `n`.
+            let Ok(list) = (unsafe { n._lib.get::<List>(name) }) else { continue };
+            let mut room = 128u32;
+            for _ in 0..3 {
+                let mut rows = vec![NvmlProcess::default(); room as usize];
+                let mut count = room;
+                // SAFETY: `device` came from NVML and `rows` holds `count` entries.
+                let rc = unsafe { list(n.device as *mut c_void, &mut count, rows.as_mut_ptr()) };
+                if rc == NEEDS_ROOM {
+                    room = count.saturating_add(32);
+                    continue;
+                }
+                if rc == 0 {
+                    answered = true;
+                    for row in rows.iter().take(count as usize).filter(|r| r.used != NOT_AVAILABLE) {
+                        // A process that does both compute and graphics work is in both lists with the same total, so
+                        // keep the larger figure. Adding them would count its memory twice.
+                        let mb = used.entry(row.pid).or_insert(0);
+                        *mb = (row.used >> 20).max(*mb);
+                    }
+                }
+                break;
+            }
+        }
+        answered.then_some(used)
     }
 
     pub fn vram() -> Option<(u64, u64)> {
@@ -752,8 +812,32 @@ fn split_cmdline(raw: &[u8]) -> Vec<String> {
     raw.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect()
 }
 
+/// Parses the output of `ps -axo pid=,ppid=,comm=` into (pid, parent pid, command file name). Lines that do not
+/// describe a process are skipped.
+#[cfg(any(not(any(windows, target_os = "linux")), test))]
+fn parse_ps(text: &str) -> Vec<(u32, u32, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
+            let (parent, command) = rest.trim_start().split_once(char::is_whitespace)?;
+            Some((pid.parse().ok()?, parent.parse().ok()?, base_name(command.trim()).to_string()))
+        })
+        .collect()
+}
+
+/// Parses the output of `ps -axo pid=,rss=` into (pid, MB). `ps` reports resident size in KB.
+#[cfg(any(not(any(windows, target_os = "linux")), test))]
+fn parse_rss(text: &str) -> Vec<(u32, u64)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            Some((words.next()?.parse().ok()?, words.next()?.parse::<u64>().ok()? / 1024))
+        })
+        .collect()
+}
+
 /// The file name of a path written with either kind of separator, since a Windows game under Wine shows its own.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(not(windows), test))]
 fn base_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
@@ -791,6 +875,17 @@ mod system {
     /// is what a handheld or a Bazzite desktop usually has), picking the card with the most memory.
     pub fn vram() -> Option<(u64, u64)> {
         super::nvml::vram().or_else(|| super::amdgpu_vram(std::path::Path::new("/sys/class/drm")))
+    }
+
+    /// Video memory by pid on Linux. None when the figures are unavailable, including inside a container, where the
+    /// NVIDIA driver reports process ids that are not visible here.
+    pub fn gpu_process_memory() -> Option<std::collections::HashMap<u32, u64>> {
+        let used = super::nvml::processes()?;
+        used.keys().any(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists()).then_some(used)
+    }
+
+    pub fn vram_holders() -> Vec<(u32, u64)> {
+        gpu_process_memory().map(|used| used.into_iter().collect()).unwrap_or_default()
     }
 
     fn pids() -> Vec<(u32, std::path::PathBuf)> {
@@ -836,6 +931,14 @@ mod system {
             let (free, total) = vram().map_or((None, None), |(f, t)| (Some(f), Some(t)));
             Sample { idle_secs: u64::MAX, games: running(games), vram_free_mb: free, vram_total_mb: total, vram_cogitator_mb: crate::vram::read().process_mb(std::process::id()), ram_free_mb: crate::platform::available_ram_mb(), commit_free_mb: crate::platform::available_commit_mb() }
         }
+
+        fn vram_holders(&self) -> Vec<(u32, u64)> {
+            vram_holders()
+        }
+
+        fn process_vram_mb(&self, pid: u32) -> Option<u64> {
+            crate::vram::read().process_mb(pid)
+        }
     }
 }
 
@@ -848,7 +951,7 @@ mod system {
     }
 
     pub fn process_table() -> Vec<(u32, u32, String)> {
-        Vec::new()
+        crate::platform::command_text("ps", &["-axo", "pid=,ppid=,comm="]).map(|text| super::parse_ps(&text)).unwrap_or_default()
     }
 
     pub fn vram() -> Option<(u64, u64)> {
@@ -860,11 +963,23 @@ mod system {
     /// "video" memory a model's weights can use.
     pub struct Sensors;
 
+    pub fn vram_holders() -> Vec<(u32, u64)> {
+        crate::platform::command_text("ps", &["-axo", "pid=,rss="]).map(|text| super::parse_rss(&text)).unwrap_or_default()
+    }
+
     impl super::Sensors for Sensors {
         fn sample(&self, _games: &[String]) -> Sample {
             let free = crate::platform::available_ram_mb();
             let total = Some(crate::platform::detect().ram_mb).filter(|t| *t > 0);
             Sample { idle_secs: u64::MAX, games: Vec::new(), vram_free_mb: free, vram_total_mb: total.filter(|_| free.is_some()), vram_cogitator_mb: None, ram_free_mb: free, commit_free_mb: None }
+        }
+
+        fn vram_holders(&self) -> Vec<(u32, u64)> {
+            vram_holders()
+        }
+
+        fn unified_memory(&self) -> bool {
+            true
         }
     }
 }
@@ -1057,6 +1172,13 @@ mod tests {
     }
 
     #[test]
+    fn ps_output_becomes_a_process_table_and_holders() {
+        let table = "    1     0 /sbin/launchd\n  512     1 /Applications/Big Editor.app/Contents/MacOS/Big Editor\n  777   512 helper\nnot a row\n";
+        assert_eq!(parse_ps(table), vec![(1, 0, "launchd".into()), (512, 1, "Big Editor".into()), (777, 512, "helper".into())]);
+        assert_eq!(parse_rss("    1   2048\n  512 3145728\nPID RSS\n"), vec![(1, 2), (512, 3072)]);
+    }
+
+    #[test]
     fn a_refusal_for_video_memory_names_the_biggest_holders() {
         let me = std::process::id();
         let cell = Arc::new(Mutex::new(Sample { idle_secs: 900, vram_free_mb: Some(3000), vram_total_mb: Some(16000), ..Sample::default() }));
@@ -1069,15 +1191,14 @@ mod tests {
         assert_eq!(g.status().vram_holders, vec![Holder { name: "process 4000000".into(), mb: 2400 }]);
     }
 
-    /// Reads the real counters on a Windows desktop; run by hand with `--ignored --nocapture`.
-    #[cfg(windows)]
+    /// Reads the real counters; run by hand with `--ignored --nocapture`.
     #[test]
     #[ignore]
     fn the_live_gpu_counters_name_holders() {
         let rows = system::vram_holders();
         let ranked = rank_holders(&rows, &process_table(), std::process::id());
         eprintln!("{ranked:#?}");
-        assert!(!rows.is_empty(), "no GPU Process Memory counters were read");
+        assert!(!rows.is_empty(), "no counters were read");
     }
 
     fn gate(sample: Sample) -> (Gate, Arc<Mutex<Sample>>) {

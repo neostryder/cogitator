@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Another program can borrow video and system memory with a memory lease (`POST /api/v1/lease`), then renew, shrink, or release it. The engines unloaded for a lease load again after it ends. See `docs/leases.md`.
+- Refusals and gate status now name the programs holding memory on Linux with an NVIDIA card and on macOS, as they do on Windows. On a Mac, leases and engines, including CPU-only ones, now draw on a single memory pool that is counted once.
 - The web console shows a "Memory leases" panel on the machine's page, with a button to end a lease and a list of engines waiting to load again.
 - On Windows, a machine with a `[gate]` table refuses to load an engine when the system can commit less than `commit_floor_mb` of memory (default 2048; 0 turns the check off).
 - Cogitator reads ComfyUI's queue for jobs that other programs sent directly, and does not unload its media engine for memory pressure, idle timeout, or a lease while such jobs run. A game still takes the card.

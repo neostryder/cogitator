@@ -236,7 +236,6 @@ async fn a_renewal_extends_and_can_only_shrink() {
     assert_eq!(n.leases().await["leases"].as_array().unwrap().len(), 1);
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
 async fn a_lease_ends_when_its_process_exits() {
     let n = node("crash", vec![engine("a", 4000)], None).await;
@@ -444,6 +443,28 @@ async fn a_lease_asked_for_during_a_load_counts_the_loading_engine() {
     };
     let (_, lease) = tokio::join!(n.chat("a"), lease);
     assert_eq!(lease["evicted"], json!(["a"]));
+}
+
+struct OnePool;
+
+impl Sensors for OnePool {
+    fn sample(&self, _games: &[String]) -> Sample {
+        Sample { idle_secs: 900, vram_total_mb: Some(8000), vram_free_mb: Some(7000), ram_free_mb: Some(7000), ..Default::default() }
+    }
+
+    fn unified_memory(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn unified_memory_is_counted_once_for_both_figures() {
+    let n = node("unified", vec![engine("a", 1000)], Some(gate_with(OnePool))).await;
+    let (status, body) = n.post("/api/v1/lease", json!({"holder": "Renderer", "vram_mb": 4000, "ram_mb": 4000})).await;
+    assert_eq!(status, 409, "{body}");
+    n.lease(json!({"holder": "Renderer", "vram_mb": 3000, "ram_mb": 3000})).await;
+    let (status, body) = n.post("/api/v1/lease", json!({"holder": "Other", "ram_mb": 1000})).await;
+    assert_eq!(status, 409, "{body}");
 }
 
 /// Every process holds 6000 MB, so an engine configured for less uses more than the ledger knows.

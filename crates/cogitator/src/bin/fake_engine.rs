@@ -190,6 +190,7 @@ async fn embeddings(State(Fake { name, .. }): State<Fake>, Json(body): Json<Valu
 /// One job in the pretend ComfyUI. A prompt containing "slow" takes three seconds (long enough to cancel), one containing
 /// "boom" fails, and a graph naming any model but the Klein file is refused, like the real thing.
 struct ComfyJob {
+    client: Option<String>,
     started: Instant,
     run_for: Duration,
     fail: bool,
@@ -238,6 +239,7 @@ async fn comfy_prompt(State(c): State<Comfy>, Json(body): Json<Value>) -> Respon
     let text = graph["pos"]["inputs"]["text"].as_str().unwrap_or("");
     let id = format!("p{}", c.next.fetch_add(1, Ordering::SeqCst));
     let job = ComfyJob {
+        client: body["client_id"].as_str().map(str::to_string),
         started: Instant::now(),
         run_for: Duration::from_millis(if text.contains("slow") { 3000 } else { 100 }),
         fail: text.contains("boom"),
@@ -269,7 +271,7 @@ async fn comfy_view(axum::extract::Query(q): axum::extract::Query<HashMap<String
 
 async fn comfy_queue(State(c): State<Comfy>) -> Json<Value> {
     let jobs = c.jobs.lock().unwrap();
-    let running: Vec<Value> = jobs.iter().filter(|(_, j)| !j.deleted && !j.finished()).map(|(id, _)| json!([0, id, {}, {}, []])).collect();
+    let running: Vec<Value> = jobs.iter().filter(|(_, j)| !j.deleted && !j.finished()).map(|(id, job)| json!([0, id, {}, {"client_id": job.client}, []])).collect();
     Json(json!({"queue_running": running, "queue_pending": []}))
 }
 

@@ -222,7 +222,7 @@ async fn a_lease_ends_when_its_time_runs_out() {
 #[tokio::test]
 async fn a_renewal_extends_and_can_only_shrink() {
     let n = node("renew", vec![engine("a", 4000)], None).await;
-    let lease = n.lease(json!({"holder": "Renderer", "vram_mb": 5000, "ttl_secs": 2})).await;
+    let lease = n.lease(json!({"holder": "Renderer", "vram_mb": 5000, "ttl_secs": 5})).await;
     let renew = format!("/api/v1/lease/{}/renew", lease["id"].as_str().unwrap());
     assert_eq!(n.post(&renew, json!({"vram_mb": 6000})).await.0, 400);
     assert_eq!(n.chat("a").await.status(), 503);
@@ -230,7 +230,7 @@ async fn a_renewal_extends_and_can_only_shrink() {
     let (status, renewed) = n.post(&renew, json!({"ttl_secs": 60, "vram_mb": 3000})).await;
     assert_eq!((status, renewed["vram_mb"].as_u64()), (200, Some(3000)));
     assert_eq!(n.chat("a").await.status(), 200);
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    tokio::time::sleep(Duration::from_secs(7)).await;
     assert_eq!(n.leases().await["leases"].as_array().unwrap().len(), 1);
 }
 
@@ -402,4 +402,111 @@ async fn work_sent_straight_to_the_media_engine_keeps_it_loaded() {
     assert!(n.manager.is_loaded("comfyui"));
     let lease = n.lease(json!({"holder": "Renderer", "vram_mb": 5000, "wait_secs": 20})).await;
     assert_eq!(lease["evicted"], json!(["comfyui"]));
+}
+
+#[tokio::test]
+async fn too_much_system_memory_is_refused_before_anything_is_unloaded() {
+    let n = node("ram", vec![engine("a", 2000), engine("b", 2000)], None).await;
+    n.load(&["a", "b"]).await;
+    let (status, body) = n.post("/api/v1/lease", json!({"holder": "Trainer", "ram_mb": 999_999_999u64})).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(n.manager.is_loaded("a") && n.manager.is_loaded("b"));
+}
+
+/// Sensors where an engine's memory counts as used only once it answers, as a real one allocates while it loads.
+struct Allocating(u16);
+
+impl Sensors for Allocating {
+    fn sample(&self, _games: &[String]) -> Sample {
+        let up = std::net::TcpStream::connect(("127.0.0.1", self.0)).is_ok();
+        Sample { idle_secs: 900, vram_total_mb: Some(8000), vram_free_mb: Some(if up { 3000 } else { 7000 }), vram_cogitator_mb: Some(if up { 4000 } else { 0 }), ..Default::default() }
+    }
+}
+
+fn gate_with(sensors: impl Sensors + 'static) -> Arc<Gate> {
+    let cfg = GateConfig { vram_headroom_mb: 500, game_holdoff_secs: 0, notify: false, pressure_shed: false, ..Default::default() };
+    Arc::new(Gate::with_sensors(cfg, Box::new(sensors)))
+}
+
+#[tokio::test]
+async fn a_lease_asked_for_during_a_load_counts_the_loading_engine() {
+    let mut slow = engine("a", 4000);
+    let delay = slow.args.iter().position(|a| a == "--startup-delay-ms").unwrap() + 1;
+    slow.args[delay] = "1500".into();
+    let port = slow.port;
+    let n = node("loading", vec![slow], Some(gate_with(Allocating(port)))).await;
+    let lease = async {
+        until("the load to begin", 10, || n.manager.is_loaded("a")).await;
+        n.lease(json!({"holder": "Renderer", "vram_mb": 6000, "wait_secs": 20})).await
+    };
+    let (_, lease) = tokio::join!(n.chat("a"), lease);
+    assert_eq!(lease["evicted"], json!(["a"]));
+}
+
+/// Every process holds 6000 MB, so an engine configured for less uses more than the ledger knows.
+struct Heavier;
+
+impl Sensors for Heavier {
+    fn sample(&self, _games: &[String]) -> Sample {
+        Sample { idle_secs: 900, vram_total_mb: Some(8000), vram_free_mb: Some(2000), vram_cogitator_mb: Some(6000), ..Default::default() }
+    }
+
+    fn process_vram_mb(&self, _pid: u32) -> Option<u64> {
+        Some(6000)
+    }
+}
+
+#[tokio::test]
+async fn memory_an_engine_uses_beyond_its_figure_is_not_given_away_again() {
+    let n = node("beyond", vec![engine("a", 1000)], Some(gate_with(Heavier))).await;
+    n.load(&["a"]).await;
+    n.lease(json!({"holder": "Renderer", "vram_mb": 1000})).await;
+    // 8000 less the 1000 leased, the 5000 beyond the figure, and 500 of headroom leaves 1500 of the 7000 budget.
+    assert_eq!(n.leases().await["set_aside_mb"], 5500);
+}
+
+#[tokio::test]
+async fn a_warm_engine_unloaded_by_hand_during_a_lease_stays_down() {
+    let mut warm = engine("a", 4000);
+    warm.warm = true;
+    let n = node("warmhand", vec![warm], None).await;
+    until("the warm engine to start", 15, || n.manager.is_loaded("a")).await;
+    let lease = n.lease(json!({"holder": "Renderer", "vram_mb": 5000, "wait_secs": 10})).await;
+    assert_eq!(lease["evicted"], json!(["a"]));
+    n.post("/api/v1/unload", json!({"model": "a"})).await;
+    n.release(&lease).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!n.manager.is_loaded("a"));
+}
+
+/// Another program's memory can grow while the named holder has taken nothing.
+struct Watched {
+    holder: u32,
+    free: Arc<Mutex<u64>>,
+}
+
+impl Sensors for Watched {
+    fn sample(&self, _games: &[String]) -> Sample {
+        Sample { idle_secs: 900, vram_total_mb: Some(8000), vram_free_mb: Some(*self.free.lock().unwrap()), vram_cogitator_mb: Some(0), ..Default::default() }
+    }
+
+    fn process_vram_mb(&self, pid: u32) -> Option<u64> {
+        (pid == self.holder).then_some(0)
+    }
+}
+
+#[tokio::test]
+async fn memory_another_program_takes_is_not_counted_as_the_named_holders() {
+    let mut holder = std::process::Command::new(env!("CARGO_BIN_EXE_fake_engine")).args(["--port", &free_port().to_string()]).spawn().unwrap();
+    let free = Arc::new(Mutex::new(8000));
+    let n = node("holder", vec![engine("a", 1000)], Some(gate_with(Watched { holder: holder.id(), free: free.clone() }))).await;
+    n.lease(json!({"holder": "Renderer", "vram_mb": 4000, "pid": holder.id()})).await;
+    *free.lock().unwrap() = 6000;
+    n.manager.lease_status();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let set_aside = n.leases().await["set_aside_mb"].clone();
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    // 2000 taken by someone else and the holder's 4000 still to come leave 1500 of the 7000 budget.
+    assert_eq!(set_aside, 5500);
 }

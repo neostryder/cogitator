@@ -268,10 +268,14 @@ impl Manager {
         let running: Vec<(String, u32)> =
             self.engines.read().unwrap().values().filter_map(|e| Some((e.cfg.id.clone(), e.child.lock().unwrap().as_ref()?.id()?))).collect();
         let entries = self.loaded_entries();
-        let unledgered = running
-            .iter()
-            .map(|(id, pid)| gate.process_vram_mb(*pid).unwrap_or(0).saturating_sub(entries.iter().find(|e| &e.id == id).map_or(0, |e| e.mb)))
-            .sum();
+        // Without a measured figure for Cogitator's own memory, anything beyond the ledger is already in `external`.
+        let unledgered = match s.vram_cogitator_mb {
+            Some(_) => running
+                .iter()
+                .map(|(id, pid)| gate.process_vram_mb(*pid).unwrap_or(0).saturating_sub(entries.iter().find(|e| &e.id == id).map_or(0, |e| e.mb)))
+                .sum(),
+            None => 0,
+        };
         let ours = s.vram_cogitator_mb.unwrap_or_else(|| self.ledger.lock().unwrap().used_mb());
         Some(Measured { total, free, external: total.saturating_sub(free).saturating_sub(ours), headroom: gate.config().headroom_mb(s.vram_total_mb), unledgered })
     }
@@ -357,6 +361,11 @@ impl Manager {
         let state = self.leases.lock().unwrap();
         state.leases.iter().any(|l| l.evicted.iter().any(|e| e == id))
             || (state.restore.iter().any(|r| r == id) && (waiting || state.released_at.is_some_and(|at| unix_now() < at.saturating_add(self.lease_cfg.restore_delay_secs))))
+    }
+
+    /// True while the engine is still waiting to be loaded again after a lease.
+    pub(super) fn lease_queued(&self, id: &str) -> bool {
+        self.leases.lock().unwrap().restore.iter().any(|r| r == id)
     }
 
     /// The owner unloaded this engine, or it is running again: it is no longer waiting to be restored. Says whether

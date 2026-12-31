@@ -103,6 +103,13 @@ impl ComfyClient {
         Ok(Some(Ok(outputs_of(&entry["outputs"]))))
     }
 
+    /// How many jobs are running or waiting, whoever sent them. None when ComfyUI does not answer.
+    pub async fn queue_len(&self) -> Option<usize> {
+        let resp = self.http.get(format!("{}/queue", self.base)).timeout(Duration::from_secs(2)).send().await.ok()?;
+        let queue = resp.json::<Value>().await.ok()?;
+        Some(["queue_running", "queue_pending"].iter().filter_map(|k| queue[k].as_array()).map(Vec::len).sum())
+    }
+
     /// Whether the job is still in ComfyUI's queue (running or pending).
     async fn queued(&self, id: &str) -> bool {
         let Ok(resp) = self.http.get(format!("{}/queue", self.base)).send().await else { return true };

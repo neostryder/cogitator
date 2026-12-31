@@ -271,6 +271,7 @@ async fn start_node_gated(
         media: None,
         sd: None,
         access: None,
+        lease: Default::default(),
         sharing: Default::default(),
     };
     cfg.validate().unwrap();
@@ -286,6 +287,7 @@ async fn start_node_gated(
     cogitator::manager::spawn_idle_sweeper(manager.clone());
     cogitator::manager::spawn_resident_watchdog(manager.clone());
     cogitator::manager::spawn_warm_keeper(manager.clone());
+    cogitator::manager::spawn_lease_keeper(manager.clone());
     cogitator::manager::spawn_gate_watch(manager.clone());
     let installs = cogitator::installs::InstallQueue::open(dir.clone(), "http://127.0.0.1:9".into());
     let fleet = std::sync::Arc::new(cogitator::fleet::Fleet::from_config(&cfg).unwrap());
@@ -3657,7 +3659,7 @@ async fn backups_suggest_reads_full_and_reduced_peers_and_writes_valid_config() 
         listen: "127.0.0.1:0".into(), name: Some("local".into()), peers, data_dir: dir.path().to_path_buf(),
         ledger: LedgerConfig { total_mb: 8000, floor_mb: 1000, preempt_drain_secs: 1, cap_percent: None, warm: Vec::new() },
         engines: vec![engine("model", 100, 1, 600), engine("different", 110, 1, 600)], roles: Vec::new(),
-        register: Default::default(), register_port_base: free_port(), gate: None, media: None, sd: None, access: None, sharing: Default::default(),
+        register: Default::default(), register_port_base: free_port(), gate: None, media: None, sd: None, access: None, lease: Default::default(), sharing: Default::default(),
     };
     cfg.validate().unwrap();
     let original = toml::to_string(&cfg).unwrap().replace('\n', "\r\n");
@@ -3750,7 +3752,7 @@ async fn backups_suggest_checks_peer_ledger_budgets_and_labels_unknown_capacity(
             peers: vec![PeerConfig { name: "remote".into(), url, urls: Vec::new(), key: None, key_file: None }],
             ledger: LedgerConfig { total_mb: 16000, floor_mb: 1000, preempt_drain_secs: 1, cap_percent: None, warm: Vec::new() },
             engines: vec![engine("model", 12000, 1, 600)], roles: Vec::new(),
-            register: Default::default(), register_port_base: free_port(), gate: None, media: None, sd: None, access: None, sharing: Default::default(),
+            register: Default::default(), register_port_base: free_port(), gate: None, media: None, sd: None, access: None, lease: Default::default(), sharing: Default::default(),
         };
         cfg.validate().unwrap();
         std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();

@@ -35,6 +35,9 @@ pub struct Sample {
     pub vram_cogitator_mb: Option<u64>,
     /// RAM available to a new program in MB; absent where it cannot be read.
     pub ram_free_mb: Option<u64>,
+    /// Memory the system can still commit, where the platform reports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_free_mb: Option<u64>,
 }
 
 /// How a media job may use the machine right now. The gate decides; the queue acts on it.
@@ -311,6 +314,11 @@ impl Gate {
             *until = None;
         }
         left
+    }
+
+    /// Drops the cached reading so the next `sample` asks the sensors again.
+    pub fn forget_sample(&self) {
+        *self.last.lock().unwrap() = None;
     }
 
     pub fn sample(&self) -> Sample {
@@ -646,11 +654,11 @@ mod system {
     const PDH_FMT_LARGE: u32 = 0x400;
     const PDH_MORE_DATA: i32 = 0x800007D2_u32 as i32;
 
-    /// Dedicated video memory per process as (pid, MB), from the "GPU Process Memory" performance counters, which are
-    /// what Task Manager shows. Several adapter instances of one pid are summed. A fresh query each time, so processes
+    /// Video memory per process as (pid, MB), from the "Local Usage" counter of "GPU Process Memory". The "Dedicated
+    /// Usage" counter beside it can report hundreds of gigabytes for one program, so it is not used. Several adapter instances of one pid are summed. A fresh query each time, so processes
     /// that started since the last reading are included.
     pub fn vram_holders() -> Vec<(u32, u64)> {
-        let path: Vec<u16> = "\\GPU Process Memory(*)\\Dedicated Usage".encode_utf16().chain(Some(0)).collect();
+        let path: Vec<u16> = "\\GPU Process Memory(*)\\Local Usage".encode_utf16().chain(Some(0)).collect();
         // SAFETY: every handle is checked before use and the query is closed on every path out; the item buffer is sized by
         // PDH itself (the first call reports the size, the second fills a buffer of at least that many bytes, 8-aligned).
         unsafe {
@@ -694,7 +702,7 @@ mod system {
     impl super::Sensors for Sensors {
         fn sample(&self, games: &[String]) -> Sample {
             let (free, total) = vram().map_or((None, None), |(f, t)| (Some(f), Some(t)));
-            Sample { idle_secs: idle_secs(), games: running(games), vram_free_mb: free, vram_total_mb: total, vram_cogitator_mb: crate::vram::read().process_mb(std::process::id()), ram_free_mb: crate::platform::available_ram_mb() }
+            Sample { idle_secs: idle_secs(), games: running(games), vram_free_mb: free, vram_total_mb: total, vram_cogitator_mb: crate::vram::read().process_mb(std::process::id()), ram_free_mb: crate::platform::available_ram_mb(), commit_free_mb: crate::platform::available_commit_mb() }
         }
 
         fn vram_holders(&self) -> Vec<(u32, u64)> {
@@ -824,7 +832,7 @@ mod system {
     impl super::Sensors for Sensors {
         fn sample(&self, games: &[String]) -> Sample {
             let (free, total) = vram().map_or((None, None), |(f, t)| (Some(f), Some(t)));
-            Sample { idle_secs: u64::MAX, games: running(games), vram_free_mb: free, vram_total_mb: total, vram_cogitator_mb: crate::vram::read().process_mb(std::process::id()), ram_free_mb: crate::platform::available_ram_mb() }
+            Sample { idle_secs: u64::MAX, games: running(games), vram_free_mb: free, vram_total_mb: total, vram_cogitator_mb: crate::vram::read().process_mb(std::process::id()), ram_free_mb: crate::platform::available_ram_mb(), commit_free_mb: crate::platform::available_commit_mb() }
         }
     }
 }
@@ -854,7 +862,7 @@ mod system {
         fn sample(&self, _games: &[String]) -> Sample {
             let free = crate::platform::available_ram_mb();
             let total = Some(crate::platform::detect().ram_mb).filter(|t| *t > 0);
-            Sample { idle_secs: u64::MAX, games: Vec::new(), vram_free_mb: free, vram_total_mb: total.filter(|_| free.is_some()), vram_cogitator_mb: None, ram_free_mb: free }
+            Sample { idle_secs: u64::MAX, games: Vec::new(), vram_free_mb: free, vram_total_mb: total.filter(|_| free.is_some()), vram_cogitator_mb: None, ram_free_mb: free, commit_free_mb: None }
         }
     }
 }
@@ -1077,7 +1085,7 @@ mod tests {
     }
 
     fn quiet() -> Sample {
-        Sample { idle_secs: 900, games: Vec::new(), vram_free_mb: Some(13000), vram_total_mb: Some(16303), vram_cogitator_mb: None, ram_free_mb: Some(40000) }
+        Sample { idle_secs: 900, games: Vec::new(), vram_free_mb: Some(13000), vram_total_mb: Some(16303), vram_cogitator_mb: None, ram_free_mb: Some(40000), ..Sample::default() }
     }
 
     fn words(line: &str) -> Vec<String> {

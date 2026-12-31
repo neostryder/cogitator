@@ -138,7 +138,7 @@ mod tests {
     }
 
     fn quiet() -> Sample {
-        Sample { idle_secs: 900, games: Vec::new(), vram_free_mb: Some(13000), vram_total_mb: Some(16303), vram_cogitator_mb: None, ram_free_mb: Some(40000) }
+        Sample { idle_secs: 900, games: Vec::new(), vram_free_mb: Some(13000), vram_total_mb: Some(16303), vram_cogitator_mb: None, ram_free_mb: Some(40000), ..Sample::default() }
     }
 
     #[test]

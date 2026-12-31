@@ -790,6 +790,9 @@ impl Inner {
     async fn settle_mode(&self, wanted: MediaMode) {
         let current = if self.manager.is_loaded(MEDIA_ENGINE_ID) { *self.mode.lock().unwrap() } else { None };
         if current == Some(MediaMode::Full) && wanted == MediaMode::Gentle {
+            if self.manager.has_outside_work(MEDIA_ENGINE_ID).await {
+                return;
+            }
             tracing::info!("restarting the media engine in Gentle mode because a person is at the machine");
             if self.manager.unload(MEDIA_ENGINE_ID).await != Unload::Done {
                 return;

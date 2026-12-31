@@ -180,7 +180,7 @@ function leasePanel() {
       lease.granted ? null : h('span', { class: 'chip quiet' }, 'freeing memory'),
       lease.wanted_back ? h('span', { class: 'chip warn', title: lease.wanted_back }, 'wanted back') : null,
       h('span', { class: 'v' }, dur(lease.expires_in_secs) + ' left'),
-      h('button', { type: 'button', title: 'Takes the memory back and loads the unloaded engines again.', onclick: async (e) => {
+      h('button', { type: 'button', title: 'Takes the memory back and reloads the unloaded engines.', onclick: async (e) => {
         e.target.disabled = true;
         try { await api('/api/v1/lease/' + encodeURIComponent(lease.id) + '/release', { method: 'POST' }); toast('Lease ended.'); } catch (ex) { toast(ex.message, true); }
         refresh();
@@ -189,7 +189,7 @@ function leasePanel() {
   return h('section', { class: 'plate' },
     h('div', { class: 'plate-head' }, h('h2', null, 'Memory leases'), status.set_aside_mb ? h('span', { class: 'label' }, mb(status.set_aside_mb) + ' set aside') : null),
     rows.length ? h('div', { class: 'legend' }, rows) : null,
-    status.restore.length ? h('p', { class: 'muted' }, 'Waiting to load again: ' + status.restore.join(', ')) : null);
+    status.restore.length ? h('p', { class: 'muted' }, 'Waiting to reload: ' + status.restore.join(', ')) : null);
 }
 
 function upChip(host) {

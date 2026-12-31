@@ -35,7 +35,7 @@ pub struct Sample {
     pub vram_cogitator_mb: Option<u64>,
     /// RAM available to a new program in MB; absent where it cannot be read.
     pub ram_free_mb: Option<u64>,
-    /// Memory the system can still commit, where the platform reports it.
+    /// Commit memory the system has left, in MB. The field is omitted from the JSON on platforms that do not report it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit_free_mb: Option<u64>,
 }
@@ -316,7 +316,7 @@ impl Gate {
         left
     }
 
-    /// Drops the cached reading so the next `sample` asks the sensors again.
+    /// Drops the cached reading so the next `sample` reads the sensors again.
     pub fn forget_sample(&self) {
         crate::vram::forget();
         *self.last.lock().unwrap() = None;
@@ -656,8 +656,9 @@ mod system {
     const PDH_MORE_DATA: i32 = 0x800007D2_u32 as i32;
 
     /// Video memory per process as (pid, MB), from the "Local Usage" counter of "GPU Process Memory". The "Dedicated
-    /// Usage" counter beside it can report hundreds of gigabytes for one program, so it is not used. Several adapter instances of one pid are summed. A fresh query each time, so processes
-    /// that started since the last reading are included.
+    /// Usage" counter beside it is not used because it can report hundreds of gigabytes for one program. Several
+    /// adapter instances of one pid are summed. Each call runs a fresh query, so processes that started since the last
+    /// reading are included.
     pub fn vram_holders() -> Vec<(u32, u64)> {
         let path: Vec<u16> = "\\GPU Process Memory(*)\\Local Usage".encode_utf16().chain(Some(0)).collect();
         // SAFETY: every handle is checked before use and the query is closed on every path out; the item buffer is sized by

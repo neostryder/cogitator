@@ -38,7 +38,7 @@ pub struct Config {
     /// without a key. Unset, only keys open the gateway.
     #[serde(default)]
     pub access: Option<AccessConfig>,
-    /// Limits for memory leases, the requests other programs make for video memory.
+    /// Limits for memory leases, which other programs request to get video memory.
     #[serde(default)]
     pub lease: LeaseConfig,
     #[serde(flatten)]
@@ -520,13 +520,13 @@ fn default_media_keep() -> u64 {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LeaseConfig {
-    /// How long a lease lasts when the request names no time limit.
+    /// Seconds a memory lease lasts when the requesting program sets no time limit.
     pub default_ttl_secs: u64,
-    /// The longest a lease can be held, renewals included.
+    /// The longest a lease can be held, including renewals.
     pub max_hold_secs: u64,
-    /// The longest a request may ask Cogitator to keep trying to free the memory.
+    /// The longest a request may have Cogitator keep trying to free the memory.
     pub max_wait_secs: u64,
-    /// The pause after a lease ends before the engines it unloaded are loaded again.
+    /// The wait between the end of a lease and reloading the engines it unloaded.
     pub restore_delay_secs: u64,
 }
 
@@ -572,7 +572,7 @@ pub struct GateConfig {
     pub pressure_clear_secs: u64,
     #[serde(default)]
     pub pressure_drain_secs: u64,
-    /// Memory in MB the system must still be able to commit for an engine to load; 0 turns the check off. Only
+    /// Memory in MB the system must still be able to commit for an engine to load. 0 turns the check off. Only
     /// platforms that report commit are checked.
     #[serde(default = "default_commit_floor")]
     pub commit_floor_mb: u64,

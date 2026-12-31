@@ -125,14 +125,14 @@ pub struct Manager {
     /// When each model last served a request, kept across restarts.
     usage: crate::usage::UsageLog,
     jobs: Mutex<JobLogState>,
-    /// The memory other programs have leased, and what to load again once they let go.
+    /// Memory leases held by other programs, plus the engines waiting to load again when those leases end.
     leases: Mutex<memory_lease::LeaseState>,
     lease_cfg: LeaseConfig,
-    /// Lets one lease request at a time unload engines.
+    /// Lets only one lease request at a time unload engines.
     lease_turn: tokio::sync::Mutex<()>,
     /// Keeps one refresh of the leased memory from overwriting a newer one.
     lease_refresh: std::sync::Mutex<()>,
-    /// Lease requests still waiting for memory; nothing is restored while there is one.
+    /// Lease requests still waiting for memory. Nothing is restored while there is one.
     lease_waiting: std::sync::atomic::AtomicUsize,
 }
 
@@ -275,7 +275,7 @@ pub struct LedgerView {
     pub residents_mb: u64,
     pub reserved_mb: u64,
     pub warm_unfit: Vec<String>,
-    /// Held back for memory leases; it is not counted as free.
+    /// MB the ledger holds back for memory leases. The free memory figure does not include it.
     pub leased_mb: u64,
     /// What this machine is, so the model browser can judge formats and offload for it and for its peers.
     pub platform: crate::platform::Platform,
@@ -581,7 +581,7 @@ impl Manager {
     async fn shed_pressure(self: &Arc<Self>) {
         let Some(gate) = self.gate.as_ref() else { return };
         let _admit = self.admit.lock().await;
-        // Read under the lock: a memory lease can hold it long enough for an earlier answer to go stale.
+        // Read under the lock, because a memory lease can hold the lock long enough for an earlier answer to go stale.
         let spare_media = gate.sample().games.is_empty() && self.has_outside_work(MEDIA_ENGINE_ID).await;
         let Some(status) = self.pressure_status().filter(|s| s.active) else { return };
         let forced = gate.forces_unload();
@@ -742,7 +742,7 @@ impl Manager {
     /// Unloads every gated engine that has nothing in flight. Returns the ids.
     pub async fn unload_gated_idle(self: &Arc<Self>) -> Vec<String> {
         let mut freed = Vec::new();
-        // Only a game takes the card from a job that was sent to the media engine directly.
+        // Only a game can take the card from a job that was sent directly to the media engine.
         let spare_media = self.gate.as_ref().is_some_and(|gate| gate.sample().games.is_empty()) && self.has_outside_work(MEDIA_ENGINE_ID).await;
         for (id, _, in_flight, _) in self.gated_loaded() {
             if spare_media && id == MEDIA_ENGINE_ID {
@@ -1312,7 +1312,7 @@ impl Manager {
         tokio::spawn(crate::jobs::CONTEXT.scope(context, async move { manager.load(&id, class, true).await })).await.map_err(|e| LoadError::StartFailed(e.to_string()))?
     }
 
-    /// `may_evict` is false for a restore after a lease, which takes free memory only.
+    /// `may_evict` is false for a restore after a lease, which uses only free memory.
     async fn load(self: &Arc<Self>, id: &str, class: Class, may_evict: bool) -> Result<Lease, LoadError> {
         let engine = self.engine(id).ok_or(LoadError::NotFound)?;
         let _own = engine.load_lock.lock().await;
@@ -1323,7 +1323,8 @@ impl Manager {
         if let Some(lease) = self.try_lease(id, class)? {
             return Ok(lease);
         }
-        // A lease asked for while a restore waited its turn goes first, and an engine unloaded by hand meanwhile stays down.
+        // A lease requested while a restore waited its turn goes first, and an engine unloaded by hand in the meantime
+        // stays down.
         if !may_evict && (self.lease_waiting.load(std::sync::atomic::Ordering::SeqCst) > 0 || !self.lease_queued(id)) {
             return Err(LoadError::Deferred);
         }
@@ -1340,7 +1341,7 @@ impl Manager {
             let mut ledger = self.ledger.lock().unwrap();
             let planning_class = if class == Class::Low { Class::Normal } else { class };
             let reclaim = self.measured_shortfall(&engine.cfg);
-            // A media engine working through jobs sent to it directly counts as serving a person while room is planned.
+            // When planning room, a media engine working through jobs sent to it directly counts as serving a person.
             let held = outside_work && ledger.get_mut(MEDIA_ENGINE_ID).map(|e| {
                 e.in_flight += 1;
                 e.interactive_in_flight += 1;
@@ -1530,7 +1531,8 @@ impl Manager {
         crate::stale::forget(&self.data_dir, id);
     }
 
-    /// Restarts the idle clock of a media engine that is due to unload but is working through jobs sent to it directly.
+    /// Restarts the idle clock of a media engine that is due to unload but is still working through jobs sent to it
+    /// directly.
     async fn keep_outside_work_fresh(&self) {
         let now = self.now_ms();
         let ttl = self.engine(MEDIA_ENGINE_ID).map_or(0, |e| e.cfg.idle_ttl_secs) * 1000;
@@ -1586,13 +1588,13 @@ impl Manager {
             return Unload::Resident;
         }
         let _admit = self.admit.lock().await;
-        // Unloading by hand also says it should not be brought back after a lease, loaded or not.
+        // Unloading by hand also keeps the engine from being brought back after a lease, whether or not it was loaded.
         let was_queued = hold && self.lease_forget(id);
         {
             let mut ledger = self.ledger.lock().unwrap();
             match ledger.entries().iter().find(|e| e.id == id) {
                 None => {
-                    // A warm engine a lease had unloaded stays down as long as one unloaded while running.
+                    // A warm engine that a lease had unloaded stays down as long as one unloaded while running.
                     if was_queued {
                         self.hold_warm(id);
                     }

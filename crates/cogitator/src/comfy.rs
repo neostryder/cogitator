@@ -39,7 +39,7 @@ pub struct ComfyClient {
     http: reqwest::Client,
 }
 
-/// Names Cogitator's own jobs in ComfyUI's queue, so work other programs sent directly can be told apart.
+/// Marks Cogitator's own jobs in ComfyUI's queue, to tell them apart from work other programs sent directly.
 const CLIENT_ID: &str = "cogitator";
 
 impl ComfyClient {
@@ -106,7 +106,7 @@ impl ComfyClient {
         Ok(Some(Ok(outputs_of(&entry["outputs"]))))
     }
 
-    /// Jobs running or waiting that Cogitator did not send, or `None` when ComfyUI does not give its queue.
+    /// Running or waiting jobs that Cogitator did not send, or `None` when ComfyUI does not give its queue.
     pub async fn outside_jobs(&self) -> Option<usize> {
         let resp = self.http.get(format!("{}/queue", self.base)).timeout(Duration::from_secs(2)).send().await.ok()?;
         let queue = resp.json::<Value>().await.ok()?;
@@ -114,7 +114,7 @@ impl ComfyClient {
         if lists.is_empty() {
             return None;
         }
-        // A queue entry carries what was submitted beside the graph in its fourth field.
+        // The fourth field of a queue entry holds what was submitted beside the graph.
         Some(lists.into_iter().flatten().filter(|job| job.get(3).and_then(|extra| extra["client_id"].as_str()) != Some(CLIENT_ID)).count())
     }
 

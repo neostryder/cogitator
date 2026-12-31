@@ -255,7 +255,8 @@ mod counters {
         .as_ref()
     }
 
-    /// Video memory in MB by process id (the "Local Usage" counter; "Dedicated Usage" can report impossible figures), summed over every adapter a process uses.
+    /// Video memory in MB by process id, summed over every adapter a process uses. Read from the "Local Usage" counter
+    /// because "Dedicated Usage" can report impossible figures.
     pub fn usage() -> Option<HashMap<u32, u64>> {
         let p = pdh()?.lock().ok()?;
         // SAFETY: the query and counter handles came from PDH and are only used under this lock; the buffer is sized by PDH's own answer.
@@ -306,7 +307,7 @@ mod counters {
 
 static LAST: std::sync::Mutex<Option<(std::time::Instant, Reading)>> = std::sync::Mutex::new(None);
 
-/// Drops the shared reading, for a caller that has just freed memory and needs to see it.
+/// Drops the shared reading, for a caller that has just freed memory and needs to see the change.
 pub fn forget() {
     *LAST.lock().unwrap() = None;
 }

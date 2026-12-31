@@ -181,7 +181,7 @@ async function refreshGate() {
   }
 }
 
-// Memory other programs have asked this machine for. An older gateway has no such page, and the panel stays away.
+// Memory other programs have requested from this machine. An older gateway has no such page, so the panel stays hidden.
 async function refreshLeases() {
   try {
     store.leases = mediaFixture() ? null : await api('/api/v1/lease');

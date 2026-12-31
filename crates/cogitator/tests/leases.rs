@@ -1,4 +1,5 @@
-//! Memory leases end to end: a program asks for video memory, engines make room, and they come back afterward.
+//! Memory leases end to end: a program asks for video memory, engines are unloaded to make room, and they come back
+//! afterward.
 
 use cogitator::gate::{Gate, Sample, Sensors};
 use cogitator::gateway;
@@ -149,7 +150,8 @@ async fn a_lease_unloads_what_it_needs_and_a_release_brings_it_back() {
     assert!(!n.manager.is_loaded("big") && n.manager.is_loaded("small"));
     assert_eq!(n.leases().await["set_aside_mb"], 4000);
 
-    // What still fits beside the lease is served; what does not is refused like any full machine.
+    // `small` fits beside the lease and answers 200. `big` does not fit, so it gets the same `gate_closed` 503 as on
+    // any full machine.
     assert_eq!(n.chat("small").await.status(), 200);
     let refused = n.chat("big").await;
     assert_eq!(refused.status(), 503);
@@ -323,7 +325,7 @@ fn gate(vram_free_mb: u64) -> (Arc<Gate>, Arc<Mutex<Sample>>) {
     (Arc::new(Gate::with_sensors(cfg, Box::new(Dial(dial.clone())))), dial)
 }
 
-/// Keeps the sensors in step with engine `a`, which holds 4000 MB while it is loaded; other programs hold the rest.
+/// Keeps the sensors in step with engine `a`, which holds 4000 MB while it is loaded. Other programs hold the rest.
 fn mirror(n: &Node, dial: &Arc<Mutex<Sample>>) {
     let (manager, dial) = (n.manager.clone(), dial.clone());
     tokio::spawn(async move {
@@ -413,7 +415,8 @@ async fn too_much_system_memory_is_refused_before_anything_is_unloaded() {
     assert!(n.manager.is_loaded("a") && n.manager.is_loaded("b"));
 }
 
-/// Sensors where an engine's memory counts as used only once it answers, as a real one allocates while it loads.
+/// Sensor readings that leave out an engine's memory until the engine answers, to imitate a model server that is still
+/// allocating while it loads.
 struct Allocating(u16);
 
 impl Sensors for Allocating {

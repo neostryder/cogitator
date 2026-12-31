@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Another program can borrow video and system memory with a memory lease (`POST /api/v1/lease`), then renew, shrink, or release it. The engines unloaded for a lease load again after it ends. See `docs/leases.md`.
+- The web console shows a "Memory leases" panel on the machine's page, with a button to end a lease and a list of engines waiting to load again.
+- On Windows, a machine with a `[gate]` table refuses to load an engine when the system can commit less than `commit_floor_mb` of memory (default 2048; 0 turns the check off).
+- Cogitator reads ComfyUI's queue for jobs that other programs sent directly, and does not unload its media engine for memory pressure, idle timeout, or a lease while such jobs run. A game still takes the card.
+- Per-program video memory figures on Windows come from the "Local Usage" counter. The "Dedicated Usage" counter used before could report impossible figures.
 - An elastic engine can set `stays_up = true` to keep running through a game or a pause. Its own load gate steps aside and forwards requests to other servers, so its port keeps answering.
 - Cogitator is released under the Apache License 2.0.
 - Bazzite setup defaults to the `cogitator` account and requires the local IPv4 subnet in `LAN`.

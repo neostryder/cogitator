@@ -71,7 +71,7 @@ fn system_ram_mb() -> u64 {
     }
 }
 
-/// Memory the system can still commit, in MB. Only Windows enforces a commit limit that stops allocations; other
+/// Memory the system can still commit, in MB. Only Windows enforces a commit limit that stops allocations, so other
 /// systems report nothing.
 #[cfg(windows)]
 pub fn available_commit_mb() -> Option<u64> {
@@ -89,7 +89,7 @@ pub fn available_commit_mb() -> Option<u64> {
     None
 }
 
-/// System memory one process holds for itself, in MB: what comes back when it exits.
+/// Private system memory of process `pid`, in MB. This is the amount the system gets back when the process exits.
 #[cfg(windows)]
 pub fn process_private_mb(pid: u32) -> Option<u64> {
     use windows_sys::Win32::Foundation::CloseHandle;

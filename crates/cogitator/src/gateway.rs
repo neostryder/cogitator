@@ -1365,7 +1365,8 @@ async fn stream(State(state): State<AppState>) -> Response {
     resp
 }
 
-/// Asks for video memory on behalf of another program. Answers once the memory is free, or says what holds it.
+/// Handles another program's request for a memory lease. The response is sent once the video memory is free, or names
+/// what is holding it.
 async fn lease_request(State(state): State<AppState>, body: Result<Json<LeaseRequest>, axum::extract::rejection::JsonRejection>) -> Response {
     let Ok(Json(request)) = body else { return error(StatusCode::BAD_REQUEST, "bad_request", "send a JSON body with a holder and vram_mb or ram_mb") };
     match state.manager.request_lease(request).await {

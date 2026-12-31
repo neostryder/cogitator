@@ -29,7 +29,7 @@ pub struct Ledger {
     residents: Vec<(String, u64)>,
     /// Memory set aside for programs outside the ledger.
     leased_mb: u64,
-    /// Engines that use none of that memory.
+    /// Engines that use none of the memory set aside.
     lease_exempt: Vec<String>,
 }
 
@@ -64,8 +64,8 @@ impl Ledger {
     }
 
     fn reserved_except(&self, id: &str) -> u64 {
-        // While memory is set aside, an engine that is not loaded holds no room open: it may be one that was unloaded
-        // to make that room.
+        // Resident engines normally have room kept for them even when they are not loaded. A lease suspends that,
+        // because the missing engine may be the one that was unloaded to make room for the lease.
         if self.leased_mb > 0 {
             return 0;
         }

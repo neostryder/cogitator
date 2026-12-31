@@ -275,6 +275,8 @@ pub struct LedgerView {
     pub residents_mb: u64,
     pub reserved_mb: u64,
     pub warm_unfit: Vec<String>,
+    /// Held back for memory leases; it is not counted as free.
+    pub leased_mb: u64,
     /// What this machine is, so the model browser can judge formats and offload for it and for its peers.
     pub platform: crate::platform::Platform,
     pub models: Vec<ModelState>,
@@ -1184,7 +1186,7 @@ impl Manager {
             .collect();
         LedgerView {
             budget_mb: ledger.budget_mb(), used_mb: ledger.used_mb(), free_mb: ledger.free_mb(),
-            residents_mb: ledger.residents_mb(), reserved_mb: ledger.reserved_mb(),
+            residents_mb: ledger.residents_mb(), reserved_mb: ledger.reserved_mb(), leased_mb: ledger.leased_mb(),
             warm_unfit: Self::warm_unfit(&engines, ledger.residents_mb(), ledger.budget_mb()),
             platform: crate::platform::detect(), models,
         }

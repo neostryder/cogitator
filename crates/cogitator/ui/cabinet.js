@@ -152,7 +152,7 @@ export function mediaSearch(task, query = '', options = {}) {
 
 // ---- live data ----
 // One long request carries every change as it happens. If it cannot be held, a plain poll keeps the page honest until it can.
-export const store = { hosts: null, installs: [], catalog: [], activity: null, gate: null, gateFailing: false, gateOffline: false, skew: 0, failing: false, offline: false, live: false };
+export const store = { hosts: null, installs: [], catalog: [], activity: null, gate: null, gateFailing: false, gateOffline: false, leases: null, skew: 0, failing: false, offline: false, live: false };
 const bus = new EventTarget();
 export const onData = (fn) => { bus.addEventListener('data', fn); return () => bus.removeEventListener('data', fn); };
 let timer = null;
@@ -181,6 +181,15 @@ async function refreshGate() {
   }
 }
 
+// Memory other programs have asked this machine for. An older gateway has no such page, and the panel stays away.
+async function refreshLeases() {
+  try {
+    store.leases = mediaFixture() ? null : await api('/api/v1/lease');
+  } catch (e) {
+    store.leases = null;
+  }
+}
+
 export async function refresh() {
   if (mediaFixture()) {
     await refreshGate();
@@ -191,7 +200,7 @@ export async function refresh() {
   }
   try {
     const [hosts, installs, catalog, activity] = await Promise.all([
-      api('/api/v1/hosts'), api('/v1/cogitator/installs'), api('/v1/cogitator/catalog'), api('/api/v1/activity'), refreshGate(),
+      api('/api/v1/hosts'), api('/v1/cogitator/installs'), api('/v1/cogitator/catalog'), api('/api/v1/activity'), refreshGate(), refreshLeases(),
     ]);
     apply(hosts, installs, catalog, activity);
     return;
@@ -225,7 +234,7 @@ async function hold(signal) {
       try {
         const doc = JSON.parse(frame.slice(6));
         store.offline = false;
-        await refreshGate();
+        await Promise.all([refreshGate(), refreshLeases()]);
         apply(doc.hosts, doc.installs, doc.catalog, doc.activity);
       } catch (e) { /* a torn frame is dropped; the next snapshot replaces it */ }
     }

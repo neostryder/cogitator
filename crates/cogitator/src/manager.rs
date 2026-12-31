@@ -1323,8 +1323,8 @@ impl Manager {
         if let Some(lease) = self.try_lease(id, class)? {
             return Ok(lease);
         }
-        // A lease asked for while a restore waited its turn goes first.
-        if !may_evict && self.lease_waiting.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        // A lease asked for while a restore waited its turn goes first, and an engine unloaded by hand meanwhile stays down.
+        if !may_evict && (self.lease_waiting.load(std::sync::atomic::Ordering::SeqCst) > 0 || !self.lease_queued(id)) {
             return Err(LoadError::Deferred);
         }
         let refusal = if may_evict { self.gate_refusal_yielding(&engine.cfg, class, false).await } else { self.gate_refusal(&engine.cfg, class, false) };

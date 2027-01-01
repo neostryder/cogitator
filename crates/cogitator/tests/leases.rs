@@ -1,8 +1,9 @@
 //! Memory leases end to end: a program asks for video memory, engines are unloaded to make room, and they come back
 //! afterward.
 
+use cogitator::client::Gateway;
 use cogitator::gate::{Gate, Sample, Sensors};
-use cogitator::gateway;
+use cogitator::{gateway, lease_run, mcp};
 use cogitator::manager::{LeaseError, LeaseRequest, Manager};
 use cogitator_core::config::{Config, EngineConfig, GateConfig, LeaseConfig, LedgerConfig};
 use cogitator_core::keys::{Class, KeyStore, Scope};
@@ -240,12 +241,12 @@ async fn a_renewal_extends_and_can_only_shrink() {
 async fn a_lease_ends_when_its_process_exits() {
     let n = node("crash", vec![engine("a", 4000)], None).await;
     n.load(&["a"]).await;
-    let mut gone = std::process::Command::new(std::env::current_exe().unwrap()).arg("--list").stdout(std::process::Stdio::null()).spawn().unwrap();
-    let pid = gone.id();
-    gone.wait().unwrap();
-    drop(gone);
+    let mut doomed = std::process::Command::new(env!("CARGO_BIN_EXE_fake_engine")).args(["--port", &free_port().to_string(), "--name", "doomed"]).stdout(std::process::Stdio::null()).spawn().unwrap();
     n.lease(json!({"holder": "Living", "vram_mb": 1000, "pid": std::process::id()})).await;
-    n.lease(json!({"holder": "Crashed", "vram_mb": 4000, "pid": pid})).await;
+    n.lease(json!({"holder": "Crashed", "vram_mb": 4000, "pid": doomed.id()})).await;
+    doomed.kill().unwrap();
+    doomed.wait().unwrap();
+    drop(doomed);
 
     until("the dead process's lease to end", 15, || n.manager.lease_status().leases.len() == 1).await;
     assert_eq!(n.manager.lease_status().leases[0].lease.holder, "Living");
@@ -533,4 +534,82 @@ async fn memory_another_program_takes_is_not_counted_as_the_named_holders() {
     holder.wait().unwrap();
     // 2000 taken by someone else and the holder's 4000 still to come leave 1500 of the 7000 budget.
     assert_eq!(set_aside, 5500);
+}
+
+impl Node {
+    fn gateway(&self) -> Gateway {
+        Gateway::new(&self.base, &self.manage).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn an_agent_takes_renews_and_releases_a_lease_over_mcp() {
+    let n = node("mcp", vec![engine("big", 4000), engine("small", 2000)], None).await;
+    n.load(&["big", "small"]).await;
+    let gw = n.gateway();
+
+    let lease = mcp::call(&gw, "cogitator_lease_request", &json!({"holder": "Agent", "vram_mb": 4000})).await.unwrap();
+    assert_eq!(lease["evicted"], json!(["big"]));
+    let listed = mcp::call(&gw, "cogitator_lease_list", &json!({})).await.unwrap();
+    assert_eq!(listed["leases"][0]["id"], lease["id"]);
+    let ledger = gw.get("/api/v1/ledger").await.unwrap();
+    // Engines wait to load again only once the lease has ended.
+    assert_eq!((&ledger["leases"][0]["holder"], &ledger["restoring"]), (&json!("Agent"), &json!([])));
+
+    let smaller = mcp::call(&gw, "cogitator_lease_renew", &json!({"id": lease["id"], "vram_mb": 1000})).await.unwrap();
+    assert_eq!(smaller["vram_mb"], 1000);
+    mcp::call(&gw, "cogitator_lease_release", &json!({"id": lease["id"]})).await.unwrap();
+    assert!(gw.take_held().is_empty());
+    assert!(mcp::call(&gw, "cogitator_lease_release", &json!({"id": "../yield"})).await.is_err());
+    until("the engine to come back", 15, || n.manager.is_loaded("big")).await;
+}
+
+#[tokio::test]
+async fn the_end_of_an_mcp_session_releases_only_the_leases_that_belong_to_it() {
+    let n = node("session", vec![engine("small", 2000)], None).await;
+    let gw = n.gateway();
+    for args in [
+        json!({"holder": "Mine", "vram_mb": 1000}),
+        json!({"holder": "Detached", "vram_mb": 1000, "outlive_session": true}),
+        json!({"holder": "Tied", "vram_mb": 1000, "pid": std::process::id()}),
+    ] {
+        mcp::call(&gw, "cogitator_lease_request", &args).await.unwrap();
+    }
+    mcp::release_held(&gw).await;
+    let held: Vec<String> = n.leases().await["leases"].as_array().unwrap().iter().map(|l| l["holder"].as_str().unwrap().to_string()).collect();
+    assert_eq!(held, ["Detached", "Tied"]);
+}
+
+#[tokio::test]
+async fn a_refusal_over_mcp_says_who_holds_the_memory() {
+    let n = node("mcp-refusal", vec![engine("small", 2000)], None).await;
+    let reply = mcp::handle(&n.gateway(), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "cogitator_lease_request", "arguments": {"holder": "Agent", "vram_mb": 8000}}}))
+        .await
+        .unwrap();
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(reply["result"]["content"][0]["text"].as_str().unwrap().starts_with("409 Conflict lease_refused: "), "{reply}");
+    assert!(reply["result"]["content"][1]["text"].as_str().unwrap().contains("\"holders\""), "{reply}");
+}
+
+#[tokio::test]
+async fn a_process_id_that_is_not_running_is_rejected() {
+    let n = node("no-pid", vec![engine("small", 2000)], None).await;
+    let (status, body) = n.post("/api/v1/lease", json!({"holder": "Renderer", "vram_mb": 1000, "pid": u32::MAX - 1})).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (400, Some("bad_request")), "{body}");
+    assert_eq!(n.leases().await["leases"], json!([]));
+}
+
+#[tokio::test]
+async fn the_lease_command_returns_the_exit_code_and_gives_the_memory_back() {
+    let n = node("command", vec![engine("big", 4000), engine("small", 2000)], None).await;
+    n.load(&["big", "small"]).await;
+    let gw = n.gateway();
+    let plan = |command: &[&str]| lease_run::Plan { vram_mb: 4000, command: command.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+    let program = env!("CARGO_BIN_EXE_cogitator");
+
+    assert_eq!(lease_run::run(&gw, plan(&[program, "--version"])).await.unwrap(), 0);
+    assert_eq!(lease_run::run(&gw, plan(&[program, "no-such-subcommand"])).await.unwrap(), 2);
+    assert!(lease_run::run(&gw, plan(&["no-such-program-to-run"])).await.is_err());
+    assert_eq!(n.leases().await["leases"], json!([]));
+    until("the engine to come back", 15, || n.manager.is_loaded("big")).await;
 }

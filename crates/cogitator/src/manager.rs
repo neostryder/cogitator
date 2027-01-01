@@ -277,6 +277,14 @@ pub struct LedgerView {
     pub warm_unfit: Vec<String>,
     /// MB the ledger holds back for memory leases. The free memory figure does not include it.
     pub leased_mb: u64,
+    /// Leases currently held.
+    pub leases: Vec<LeaseView>,
+    /// Engines unloaded for leases and still waiting to load again.
+    pub restoring: Vec<String>,
+    /// Video memory, in MB, that a new lease could be given right now, counting engines that could be unloaded for
+    /// it. It is 0 during a game or an owner pause. This is an estimate, because a job sent straight to an engine can
+    /// lower it. On a Mac, video and system memory are one pool, and this figure covers that pool.
+    pub lendable_mb: u64,
     /// What this machine is, so the model browser can judge formats and offload for it and for its peers.
     pub platform: crate::platform::Platform,
     pub models: Vec<ModelState>,
@@ -1128,6 +1136,8 @@ impl Manager {
 
     pub fn view(&self) -> LedgerView {
         let now = self.now_ms();
+        // This locks the ledger while it is worked out, so read it before taking the ledger lock.
+        let memory_lease::Lending { leases, restoring, lendable_mb } = self.lending();
         let ledger = self.ledger.lock().unwrap();
         let engines = self.engines.read().unwrap();
         let elastic_status = self.elastic_status.lock().unwrap();
@@ -1187,6 +1197,7 @@ impl Manager {
         LedgerView {
             budget_mb: ledger.budget_mb(), used_mb: ledger.used_mb(), free_mb: ledger.free_mb(),
             residents_mb: ledger.residents_mb(), reserved_mb: ledger.reserved_mb(), leased_mb: ledger.leased_mb(),
+            leases, restoring, lendable_mb,
             warm_unfit: Self::warm_unfit(&engines, ledger.residents_mb(), ledger.budget_mb()),
             platform: crate::platform::detect(), models,
         }

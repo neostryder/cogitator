@@ -253,6 +253,11 @@ mod win {
                 }
             }
             add(&MenuItem::with_id("free", "Free the GPU now", true, None))?;
+            for (id, holder) in &shown.loans {
+                // Menus read a single ampersand as an underline for the next letter, so it has to be doubled to show.
+                let holder = holder.replace('&', "&&");
+                add(&MenuItem::with_id(format!("end:{id}"), format!("End lease for {holder}"), true, None))?;
+            }
         }
         add(&PredefinedMenuItem::separator())?;
         add(&MenuItem::with_id("quit", "Quit", true, None))?;
@@ -260,15 +265,17 @@ mod win {
     }
 
     /// The parts of the picture that change which menu items exist.
-    #[derive(PartialEq, Clone, Copy)]
+    #[derive(PartialEq, Clone)]
     struct Shown {
         offline: bool,
         has_gate: bool,
         paused: bool,
+        /// Id and holder of each lease that has a menu item.
+        loans: Vec<(String, String)>,
     }
 
     fn shown(i: &cogitator::tray::Inputs) -> Shown {
-        Shown { offline: i.offline.is_some(), has_gate: i.has_gate, paused: i.paused_secs.is_some() }
+        Shown { offline: i.offline.is_some(), has_gate: i.has_gate, paused: i.paused_secs.is_some(), loans: i.loans.iter().map(|l| (l.id.clone(), l.holder.clone())).collect() }
     }
 
     fn log_file() -> Option<std::fs::File> {
@@ -322,7 +329,7 @@ mod win {
             let now = snapshot();
             let Some(base) = now.url.or_else(|| link.config().urls.first().cloned()) else { return };
             rt.spawn(async move {
-                if let Err(why) = link.act(&base, action).await {
+                if let Err(why) = link.act(&base, action.clone()).await {
                     tracing::warn!(?action, %why, "the request failed");
                 }
             });
@@ -346,6 +353,7 @@ mod win {
                     "pause4" => act(Action::PauseGate(240)),
                     "resume" => act(Action::ResumeGate),
                     "free" => act(Action::FreeGpu),
+                    end if end.starts_with("end:") => act(Action::EndLease(end["end:".len()..].to_string())),
                     // SAFETY: ends this thread's message loop.
                     "quit" => unsafe { PostQuitMessage(0) },
                     _ => {}

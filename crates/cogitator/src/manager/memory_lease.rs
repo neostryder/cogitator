@@ -99,6 +99,13 @@ pub struct LeaseView {
     pub expires_in_secs: u64,
 }
 
+/// The memory lease section of the ledger view.
+pub(super) struct Lending {
+    pub leases: Vec<LeaseView>,
+    pub restoring: Vec<String>,
+    pub lendable_mb: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LeaseStatus {
     pub leases: Vec<LeaseView>,
@@ -260,6 +267,44 @@ fn holds_cogitator(pid: u32) -> bool {
         at = parent;
     }
     false
+}
+
+/// Orders the engines that may be unloaded so that the ones needed to free the missing video memory come first.
+/// `sizes` lists them in the order they would be taken, and an engine whose turn comes early is moved behind the
+/// needed ones when the others free enough without it. The engines the request never reached follow last. The caller
+/// takes anything after the needed ones only if the measured free memory still falls short.
+fn needed_first(sizes: &[u64], shortfall: u64) -> Vec<usize> {
+    let mut total = 0u64;
+    let mut picked = 0;
+    while picked < sizes.len() && total < shortfall {
+        total = total.saturating_add(sizes[picked]);
+        picked += 1;
+    }
+    let mut spared = vec![false; picked];
+    for i in (0..picked).rev() {
+        if total.saturating_sub(sizes[i]) >= shortfall {
+            total -= sizes[i];
+            spared[i] = true;
+        }
+    }
+    let (later, mut order): (Vec<usize>, Vec<usize>) = (0..picked).partition(|i| spared[*i]);
+    order.extend(later);
+    order.extend(picked..sizes.len());
+    order
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::needed_first;
+
+    #[test]
+    fn an_engine_the_request_does_not_need_goes_to_the_back() {
+        assert_eq!(needed_first(&[2000, 4000], 3000), [1, 0]);
+        assert_eq!(needed_first(&[2000, 4000], 5000), [0, 1]);
+        assert_eq!(needed_first(&[3000, 1000, 4000, 500], 6000), [0, 2, 1, 3]);
+        assert_eq!(needed_first(&[2000, 4000], 0), [0, 1]);
+        assert_eq!(needed_first(&[2000], 9000), [0]);
+    }
 }
 
 fn refused(reason: impl Into<String>) -> LeaseError {
@@ -448,6 +493,24 @@ impl Manager {
         }
     }
 
+    /// Collects the leases, the engines waiting to load again, and how much could be lent now. It locks the lease
+    /// list and the ledger, so the caller must hold neither.
+    pub(super) fn lending(&self) -> Lending {
+        let now = unix_now();
+        let (leases, restoring) = {
+            let state = self.leases.lock().unwrap();
+            let leases = state.leases.iter().filter(|l| l.granted).map(|l| LeaseView { lease: l.clone(), expires_in_secs: l.expires.saturating_sub(now) }).collect();
+            (leases, state.restore.clone())
+        };
+        let lendable_mb = if self.media_hold().is_some() {
+            0
+        } else {
+            let reclaim = self.lease_victims(&[]).iter().map(|v| v.vram).fold(0, u64::saturating_add);
+            self.lease_room(None).0.saturating_add(reclaim).min(self.lease_ceiling())
+        };
+        Lending { leases, restoring, lendable_mb }
+    }
+
     /// Grants a lease once the memory is free, or says why it cannot.
     pub async fn request_lease(self: &Arc<Self>, request: LeaseRequest) -> Result<MemoryLease, LeaseError> {
         let holder = request.holder.trim();
@@ -462,6 +525,9 @@ impl Manager {
         }
         if request.ttl_secs == Some(0) {
             return Err(LeaseError::Invalid("ttl_secs must be above 0".into()));
+        }
+        if let Some(pid) = request.pid.filter(|pid| !process_alive(*pid)) {
+            return Err(LeaseError::Invalid(format!("No process with id {pid} is running on the gateway's machine. Use the id of a process running there, or leave pid out.")));
         }
         let (manager, (answer, waiting)) = (self.clone(), tokio::sync::oneshot::channel());
         // The work runs on its own task so that a requester hanging up does not leave the memory half freed.
@@ -711,6 +777,12 @@ impl Manager {
 
         // Engines already waiting to be restored stay on the list, and the ones taken now are added as they are
         // unloaded.
+        if request.ram_mb == 0 || unified {
+            let held: Vec<u64> = victims.iter().map(|v| v.vram).collect();
+            let order = needed_first(&held, need.saturating_sub(room));
+            let mut taken: Vec<Option<Victim>> = victims.into_iter().map(Some).collect();
+            victims = order.into_iter().filter_map(|i| taken[i].take()).collect();
+        }
         let mut victims = victims.into_iter();
         while !self.lease_met(&lease) && self.media_hold().is_none() {
             let Some(victim) = victims.next() else { break };

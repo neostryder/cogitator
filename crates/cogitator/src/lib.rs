@@ -26,6 +26,7 @@ pub mod updater;
 pub mod installs;
 pub mod jobobject;
 pub mod jobs;
+pub mod lease_run;
 pub mod manager;
 pub mod media;
 pub mod media_sizes;

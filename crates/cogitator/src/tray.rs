@@ -10,6 +10,7 @@
 //! plain data in and out and run everywhere.
 
 use serde_json::Value;
+use std::time::{Duration, Instant};
 
 use crate::icon::{Dot, Look};
 
@@ -30,8 +31,64 @@ pub struct Inputs {
     pub paused_secs: Option<u64>,
     /// Whether this machine has a load gate, which decides whether the pause items are offered.
     pub has_gate: bool,
+    /// Memory leases held on the machine the tray is connected to.
+    pub loans: Vec<Loan>,
+    /// Models that were unloaded for leases and are not loaded again yet.
+    pub restoring: Vec<String>,
+    /// Models loaded again after a lease. [`Restored`] fills this in.
+    pub restored: Vec<String>,
     /// Set when the tray cannot read the gateway: the one line that says why. Everything else is then unknown and is not shown.
     pub offline: Option<String>,
+}
+
+/// A memory lease in the form the menu displays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Loan {
+    pub id: String,
+    pub holder: String,
+    pub mb: u64,
+    pub expires_in_secs: u64,
+    /// True when a game or a pause started during the lease.
+    pub wanted_back: bool,
+}
+
+/// How long after a lease the menu keeps listing the models that loaded again.
+const RESTORED_FOR: Duration = Duration::from_secs(600);
+
+/// Tracks models across frames of the stream to notice when they load again after a lease, because no single frame
+/// shows it.
+#[derive(Debug, Default)]
+pub struct Restored {
+    waiting: Vec<String>,
+    back: Vec<String>,
+    since: Option<Instant>,
+}
+
+impl Restored {
+    /// Takes the waiting and loaded models from one frame and returns those to report as loaded again.
+    pub fn note(&mut self, restoring: &[String], loaded: &[String], now: Instant) -> Vec<String> {
+        if self.since.is_some_and(|at| now.duration_since(at) >= RESTORED_FOR) {
+            self.back.clear();
+            self.since = None;
+        }
+        for model in restoring {
+            self.back.retain(|name| name != model);
+            if !self.waiting.contains(model) {
+                self.waiting.push(model.clone());
+            }
+        }
+        let returned: Vec<String> = self.waiting.iter().filter(|model| loaded.contains(model) && !restoring.contains(model)).cloned().collect();
+        if !returned.is_empty() {
+            self.waiting.retain(|model| !returned.contains(model));
+            for model in returned {
+                if !self.back.contains(&model) {
+                    self.back.push(model);
+                }
+            }
+            self.since = Some(now);
+        }
+        self.back.clone()
+    }
 }
 
 impl Inputs {
@@ -76,6 +133,24 @@ impl Inputs {
             down_peers,
             pending_installs,
             paused_secs: gate.and_then(|g| g["paused_secs"].as_u64()),
+            loans: ledger["leases"]
+                .as_array()
+                .map(|all| {
+                    all.iter()
+                        .filter_map(|l| {
+                            Some(Loan {
+                                id: l["id"].as_str()?.to_string(),
+                                holder: l["holder"].as_str()?.to_string(),
+                                mb: l["vram_mb"].as_u64().filter(|mb| *mb > 0).or_else(|| l["ram_mb"].as_u64()).unwrap_or(0),
+                                expires_in_secs: l["expires_in_secs"].as_u64().unwrap_or(0),
+                                wanted_back: l["wanted_back"].is_string(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            restoring: ledger["restoring"].as_array().map(|all| all.iter().filter_map(|m| m.as_str().map(String::from)).collect()).unwrap_or_default(),
+            restored: Vec::new(),
             has_gate: gate.is_some(),
             offline: None,
         }
@@ -127,6 +202,22 @@ pub fn summarize(i: &Inputs) -> Summary {
     if i.budget_mb > 0 {
         lines.push(format!("Memory {} of {} in use", gb(i.used_mb), gb(i.budget_mb)));
     }
+    for loan in &i.loans {
+        let (holder, mb, left) = (&loan.holder, loan.mb, loan.expires_in_secs.div_ceil(60));
+        lines.push(if loan.wanted_back {
+            format!("{holder} was asked to give back {mb} MB")
+        } else {
+            format!("{holder} is borrowing {mb} MB, {left} min left")
+        });
+    }
+    if !i.restoring.is_empty() {
+        let names = i.restoring.join(", ");
+        lines.push(format!("Waiting to load again: {names}"));
+    }
+    if !i.restored.is_empty() {
+        let names = i.restored.join(", ");
+        lines.push(format!("Loaded again: {names}"));
+    }
     if i.pending_installs > 0 {
         lines.push(format!("{} for your approval", plural(i.pending_installs, "install waits", "installs wait")));
     }
@@ -142,7 +233,7 @@ pub fn summarize(i: &Inputs) -> Summary {
 
     let dot = if !i.down_peers.is_empty() || !i.down_services.is_empty() {
         Dot::Red
-    } else if i.pending_installs > 0 {
+    } else if i.pending_installs > 0 || i.loans.iter().any(|loan| loan.wanted_back) {
         Dot::Amber
     } else {
         Dot::None
@@ -274,5 +365,32 @@ mod tests {
     fn many_models_are_summarized_by_count() {
         let loaded: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
         assert_eq!(names(&loaded), "a, b and 2 more");
+    }
+
+    #[test]
+    fn a_lease_is_named_with_its_time_left() {
+        use serde_json::json;
+
+        let ledger = json!({"budget_mb": 11000, "used_mb": 0, "models": [], "restoring": ["gemma-12b"],
+            "leases": [{"id": "a1", "holder": "Renderer", "vram_mb": 4000, "ram_mb": 0, "expires_in_secs": 61},
+                       {"id": "b2", "holder": "Trainer", "vram_mb": 0, "ram_mb": 2000, "expires_in_secs": 600, "wanted_back": "a game is running"}]});
+        let inputs = Inputs::from_doc(&json!({"hosts": {"self": {"ledger": ledger}}}), None);
+        let s = summarize(&inputs);
+        assert_eq!(inputs.loans.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["a1", "b2"]);
+        assert!(s.lines.contains(&"Renderer is borrowing 4000 MB, 2 min left".to_string()), "{:?}", s.lines);
+        assert!(s.lines.contains(&"Trainer was asked to give back 2000 MB".to_string()), "{:?}", s.lines);
+        assert!(s.lines.contains(&"Waiting to load again: gemma-12b".to_string()), "{:?}", s.lines);
+        assert!(s.look.dot == Dot::Amber && s.tooltip.chars().count() <= 127);
+    }
+
+    #[test]
+    fn a_model_that_loads_again_after_a_lease_is_reported_for_a_while() {
+        let mut restored = Restored::default();
+        let start = Instant::now();
+        let big = ["big".to_string()];
+        assert!(restored.note(&big, &[], start).is_empty());
+        assert_eq!(restored.note(&[], &big, start), big);
+        assert_eq!(restored.note(&[], &big, start + Duration::from_secs(60)), big);
+        assert!(restored.note(&[], &big, start + RESTORED_FOR).is_empty());
     }
 }

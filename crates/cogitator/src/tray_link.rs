@@ -3,7 +3,7 @@
 //! address such as cogitator.example.com it also sends an Access service token. Several addresses can be saved; the first one that
 //! answers is used, so a machine at home reaches the gateway directly and one away reaches it through the public name.
 
-use crate::tray::Inputs;
+use crate::tray::{Inputs, Restored};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::net::IpAddr;
@@ -146,11 +146,13 @@ pub fn classify(status: u16, json_body: bool) -> Option<Fault> {
 }
 
 /// What the tray can ask the gateway to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     PauseGate(u64),
     ResumeGate,
     FreeGpu,
+    /// Release the memory lease that has this id.
+    EndLease(String),
 }
 
 /// The tray's view of the connection, shared between the task that reads the gateway and the window thread that draws it.
@@ -257,11 +259,12 @@ impl Link {
     /// Asks the gateway to do something at the address in use.
     pub async fn act(&self, base: &str, action: Action) -> Result<(), String> {
         let (path, body) = match action {
-            Action::PauseGate(minutes) => ("/api/v1/gate/pause", Some(json!({"minutes": minutes}))),
-            Action::ResumeGate => ("/api/v1/gate/resume", None),
-            Action::FreeGpu => ("/api/v1/yield", None),
+            Action::PauseGate(minutes) => ("/api/v1/gate/pause".to_string(), Some(json!({"minutes": minutes}))),
+            Action::ResumeGate => ("/api/v1/gate/resume".to_string(), None),
+            Action::FreeGpu => ("/api/v1/yield".to_string(), None),
+            Action::EndLease(id) => (format!("/api/v1/lease/{id}/release"), None),
         };
-        let mut req = self.request(&self.api, base, reqwest::Method::POST, path);
+        let mut req = self.request(&self.api, base, reqwest::Method::POST, &path);
         if let Some(body) = body {
             req = req.json(&body);
         }
@@ -307,6 +310,7 @@ impl Link {
     /// Keeps `shared` current until the task is dropped: reads the live stream, polls the gate beside it, and reconnects when the
     /// connection ends.
     pub async fn watch(self: Arc<Self>, shared: Arc<Mutex<Shared>>) {
+        let mut restored = Restored::default();
         loop {
             match self.connect().await {
                 Err(fault) => {
@@ -336,7 +340,9 @@ impl Link {
                             last_gate = Some(tokio::time::Instant::now());
                         }
                         if let Some(doc) = frames.last() {
-                            *shared.lock().unwrap() = Shared { inputs: Inputs::from_doc(doc, gate.as_ref()), url: Some(base.clone()) };
+                            let mut inputs = Inputs::from_doc(doc, gate.as_ref());
+                            inputs.restored = restored.note(&inputs.restoring, &inputs.loaded, std::time::Instant::now());
+                            *shared.lock().unwrap() = Shared { inputs, url: Some(base.clone()) };
                         }
                     }
                     *shared.lock().unwrap() = Shared { inputs: Inputs::offline("the connection dropped, reconnecting"), url: None };

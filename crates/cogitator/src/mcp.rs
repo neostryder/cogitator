@@ -1,7 +1,7 @@
 //! The MCP surface: a stdio server whose tools are thin calls to the gateway, so an agent can do exactly what any other client can.
 //! A model install is requested here but approved only by the owner (through the CLI or the management API).
 
-use crate::client::Gateway;
+use crate::client::{Gateway, Refusal};
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -54,12 +54,51 @@ pub fn tools() -> Value {
         {"name": "cogitator_ledger", "description": "Show the memory budget and what is loaded (needs a manage key).",
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "cogitator_yield", "description": "Unload every idle model to free the GPU (needs a manage key).",
-         "inputSchema": {"type": "object", "properties": {}}}
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "cogitator_lease_request", "description": "Borrow video memory, system memory, or both for GPU work such as image or video generation, training, or rendering. Call it before the work starts, and call cogitator_lease_release when the work is done. Cogitator unloads as many local models as needed, answers once the memory is measured free, and loads them again after the lease ends. Returns the lease with its id and the engines that were unloaded. A refusal lists the programs holding the most video memory and may name another machine with room. Needs a manage key.",
+         "inputSchema": {"type": "object", "properties": {
+            "holder": {"type": "string", "description": "Who is asking, as a person would recognize it. One line, 1 to 80 characters."},
+            "vram_mb": {"type": "integer", "description": "Video memory needed, in MB, on top of what your program already holds. At least one of vram_mb and ram_mb must be above 0."},
+            "ram_mb": {"type": "integer", "description": "System memory that must be available, in MB. At least one of vram_mb and ram_mb must be above 0."},
+            "reason": {"type": "string", "description": "What the memory is for, up to 200 characters."},
+            "ttl_secs": {"type": "integer", "description": "Time limit in seconds, after which the lease ends. Default 600. The host caps it, at 4 hours unless configured otherwise."},
+            "wait_secs": {"type": "integer", "description": "Seconds to keep trying before the request is refused. Default 0, maximum 600. Stay near 60 unless your client allows longer tool calls."},
+            "pid": {"type": "integer", "description": "Id of a process on the gateway's machine. The lease ends when that process exits, instead of when this MCP session ends."},
+            "keep": {"type": "array", "items": {"type": "string"}, "description": "Ids of engines to leave loaded."},
+            "outlive_session": {"type": "boolean", "description": "Set to true to keep the lease after this MCP session ends. The time limit still applies. Default false."}
+         }, "required": ["holder"]}},
+        {"name": "cogitator_lease_list", "description": "List the memory leases held now and the engines waiting to load again. Check it between steps of a long job: if your lease is marked wanted_back, a game started or the owner paused Cogitator, so finish the current step and release the lease. Needs a manage key.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "cogitator_lease_renew", "description": "Extend a memory lease before it expires, shrink it, or both. A lease cannot grow. Needs a manage key.",
+         "inputSchema": {"type": "object", "properties": {
+            "id": {"type": "string"},
+            "ttl_secs": {"type": "integer", "description": "New time limit in seconds, counted from now. Default 600."},
+            "vram_mb": {"type": "integer", "description": "New, smaller video memory figure in MB. The difference is given back."}
+         }, "required": ["id"]}},
+        {"name": "cogitator_lease_release", "description": "End a memory lease so the engines unloaded for it load again. Free the memory in your own program first, then call this. Needs a manage key.",
+         "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}}
     ])
 }
 
 fn arg<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
     args.get(name).and_then(Value::as_str).ok_or_else(|| anyhow!("missing argument {name}"))
+}
+
+/// Accept only the characters a lease id can contain, because the id becomes part of a URL path.
+fn lease_id(args: &Value) -> Result<&str> {
+    let id = arg(args, "id")?;
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(anyhow!("that is not a lease id"));
+    }
+    Ok(id)
+}
+
+/// Releases every lease that belongs to this session.
+pub async fn release_held(gw: &Gateway) {
+    for id in gw.take_held() {
+        // "Not found" means the lease has already ended, so there is nothing left to release.
+        let _ = gw.post(&format!("/api/v1/lease/{id}/release"), &json!({})).await;
+    }
 }
 
 pub async fn call(gw: &Gateway, name: &str, args: &Value) -> Result<Value> {
@@ -132,6 +171,40 @@ pub async fn call(gw: &Gateway, name: &str, args: &Value) -> Result<Value> {
         "cogitator_installs" => gw.get("/v1/cogitator/installs").await,
         "cogitator_ledger" => gw.get("/api/v1/ledger").await,
         "cogitator_yield" => gw.post("/api/v1/yield", &json!({})).await,
+        "cogitator_lease_request" => {
+            let mut body = json!({"holder": arg(args, "holder")?});
+            for key in ["vram_mb", "ram_mb", "reason", "ttl_secs", "wait_secs", "pid", "keep"] {
+                if let Some(v) = args.get(key) {
+                    body[key] = v.clone();
+                }
+            }
+            let lease = gw.post("/api/v1/lease", &body).await?;
+            // A lease with a process id lasts as long as that process. Any other lease belongs to this session unless
+            // the request asked for it to stay.
+            let tied = args.get("pid").and_then(Value::as_u64).is_some();
+            if !tied && !args.get("outlive_session").and_then(Value::as_bool).unwrap_or(false)
+                && let Some(id) = lease["id"].as_str()
+            {
+                gw.hold(id);
+            }
+            Ok(lease)
+        }
+        "cogitator_lease_list" => gw.get("/api/v1/lease").await,
+        "cogitator_lease_renew" => {
+            let mut body = json!({});
+            for key in ["ttl_secs", "vram_mb"] {
+                if let Some(v) = args.get(key) {
+                    body[key] = v.clone();
+                }
+            }
+            gw.post(&format!("/api/v1/lease/{}/renew", lease_id(args)?), &body).await
+        }
+        "cogitator_lease_release" => {
+            let id = lease_id(args)?;
+            let lease = gw.post(&format!("/api/v1/lease/{id}/release"), &json!({})).await?;
+            gw.forget(id);
+            Ok(lease)
+        }
         other => Err(anyhow!("unknown tool {other}")),
     }
 }
@@ -180,6 +253,18 @@ fn content_of(mut value: Value) -> Value {
     json!({"content": content})
 }
 
+/// A failed tool call. When a gateway refusal carries more than the cause, such as who holds the memory or which
+/// machine has room, the whole refusal is sent so the agent can act on it.
+fn failure(e: &anyhow::Error) -> Value {
+    let mut content = vec![json!({"type": "text", "text": e.to_string()})];
+    if let Some(refusal) = e.downcast_ref::<Refusal>()
+        && (refusal.error.get("holders").is_some() || refusal.error.get("elsewhere").is_some())
+    {
+        content.push(json!({"type": "text", "text": serde_json::to_string_pretty(&refusal.error).unwrap_or_default()}));
+    }
+    json!({"isError": true, "content": content})
+}
+
 /// Handles one JSON-RPC message; returns the response to write, if the message wants one.
 pub async fn handle(gw: &Gateway, msg: &Value) -> Option<Value> {
     let id = msg.get("id").cloned();
@@ -190,7 +275,7 @@ pub async fn handle(gw: &Gateway, msg: &Value) -> Option<Value> {
             "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "cogitator", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "Cogitator serves local models. Prefer roles (describe, embed) over model ids. Installs need the owner's approval.",
+            "instructions": "Cogitator serves local models. Prefer roles (describe, embed) over model ids. Installs need the owner's approval. Before running other work that needs the GPU on the Cogitator machine, take a lease with cogitator_lease_request, and release it with cogitator_lease_release when the work is done.",
         })),
         "ping" => reply(json!({})),
         "tools/list" => reply(json!({"tools": tools()})),
@@ -199,7 +284,7 @@ pub async fn handle(gw: &Gateway, msg: &Value) -> Option<Value> {
             let args = msg["params"].get("arguments").cloned().unwrap_or_else(|| json!({}));
             let result = match call(gw, name, &args).await {
                 Ok(v) => content_of(v),
-                Err(e) => json!({"isError": true, "content": [{"type": "text", "text": e.to_string()}]}),
+                Err(e) => failure(&e),
             };
             reply(result)
         }
@@ -210,6 +295,28 @@ pub async fn handle(gw: &Gateway, msg: &Value) -> Option<Value> {
 
 /// Serves MCP over stdin and stdout, one JSON message per line.
 pub async fn serve(gw: Gateway) -> Result<()> {
+    // The session ends when the client closes this server's input or sends it a signal.
+    let served = tokio::select! {
+        served = converse(&gw) => served,
+        () = stopped() => Ok(()),
+    };
+    release_held(&gw).await;
+    served
+}
+
+async fn stopped() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn converse(gw: &Gateway) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();
     while let Some(line) = lines.next_line().await? {
@@ -219,7 +326,7 @@ pub async fn serve(gw: Gateway) -> Result<()> {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if let Some(resp) = handle(&gw, &msg).await {
+        if let Some(resp) = handle(gw, &msg).await {
             out.write_all(serde_json::to_string(&resp)?.as_bytes()).await?;
             out.write_all(b"\n").await?;
             out.flush().await?;

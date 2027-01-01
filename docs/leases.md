@@ -9,12 +9,15 @@ A memory lease lets another program borrow video memory, system memory, or both 
 - [Renewing or shrinking a lease](#renewing-or-shrinking-a-lease).
 - [Releasing a lease](#releasing-a-lease).
 - [Listing leases](#listing-leases).
+- [Using a lease from an AI agent](#using-a-lease-from-an-ai-agent).
+- [Running a program under a lease](#running-a-program-under-a-lease).
 - [What gets unloaded](#what-gets-unloaded).
 - [While a lease is held](#while-a-lease-is-held).
 - [How engines are restored](#how-engines-are-restored).
 - [Lease, yield, unload, or pause](#lease-yield-unload-or-pause).
 - [Configuration](#configuration).
 - [The web console](#the-web-console).
+- [The Windows tray icon](#the-windows-tray-icon).
 
 ## Requesting a lease
 
@@ -42,7 +45,7 @@ The body is JSON, and unknown fields are rejected. At least one of `vram_mb` and
 
 The HTTP request stays open while it waits, so set the client's timeout longer than `wait_secs`. If the client hangs up before the answer arrives, its lease is released.
 
-Set `pid` when the program might crash or be closed before it can release the lease. Without it, the lease of a program that has gone away lasts until its time limit.
+Set `pid` when the program might crash or be closed before it can release the lease. Without it, the lease of a program that has gone away lasts until its time limit. A `pid` that is not running on the gateway's machine is rejected with `bad_request`.
 
 ```mermaid
 stateDiagram-v2
@@ -79,6 +82,10 @@ A `lease_refused` answer also carries `error.holders`, a list of the programs ho
 
 A request is refused while a game is running or an owner pause holds. A request that plainly cannot be met unloads nothing. The exception is a job that starts on an engine while memory is being freed: the job runs to its end, and the request may be refused after other engines were already unloaded. Those engines load again.
 
+When other machines in the fleet could lend the requested video memory right now, a refusal names them in `error.elsewhere`. Each entry has the machine's name, its url, and `lendable_mb`, with the most room first. To run the job on one of them, point `COGITATOR_URL` at its url and use a key that machine accepts. A machine is named only if the fleet config holds that peer's manage key and the peer runs a version that reports `lendable_mb`.
+
+`lendable_mb` is the video memory a new lease could be given at that moment, counting engines that could be unloaded for it. It is 0 during a game or an owner pause. On a Mac, it describes the single pool shared by video and system memory. The figure is an estimate, and a job sent straight to an engine can lower it before your request arrives.
+
 ## Renewing or shrinking a lease
 
 Send `POST /api/v1/lease/{id}/renew` before the lease expires to extend it, shrink it, or both.
@@ -104,6 +111,48 @@ curl -X POST "http://127.0.0.1:8470/api/v1/lease/$LEASE_ID/release" \
 ## Listing leases
 
 `GET /api/v1/lease` shows the held leases and the engines waiting to be loaded again.
+
+## Using a lease from an AI agent
+
+An AI agent connected to `cogitator mcp` can borrow memory before it runs GPU work such as image generation, training, or rendering. It calls `cogitator_lease_request` before the work and `cogitator_lease_release` after it, once its own program has freed the memory. The unloaded engines then load again.
+
+```json
+{
+  "holder": "Product video render",
+  "vram_mb": 12000,
+  "reason": "Rendering a short clip",
+  "ttl_secs": 1800,
+  "wait_secs": 60
+}
+```
+
+During a long job, the agent can call `cogitator_lease_list` between steps. If its lease is marked `wanted_back`, a game started or the owner paused Cogitator, and the agent should finish the current step and release the lease. `cogitator_lease_renew` extends a lease before it expires, shrinks it, or both. A lease cannot grow.
+
+The lease tools need a manage key. Set it in `COGITATOR_KEY` or `COGITATOR_KEY_FILE` in the environment of `cogitator mcp`.
+
+A lease taken without `pid` belongs to the MCP session and is released when the session ends. Set `outlive_session` to `true` to keep it longer. The time limit applies either way, so the lease also ends if the MCP server is killed outright.
+
+Keep `wait_secs` near 60 unless the MCP client allows longer calls, because many clients cut off a tool call that runs long.
+
+A refusal lists the programs holding the most video memory in `holders`. It may also list other machines with enough room in `elsewhere`.
+
+## Running a program under a lease
+
+`cogitator lease` takes a lease, runs a program, and releases the lease when the program exits. The program needs no code changes, and the command exits with the program's exit code.
+
+```bash
+cogitator lease --vram-mb 12000 --wait-secs 120 -- python render.py --frames 240
+```
+
+Put the program and its arguments after `--`. On Windows, a `.cmd` or `.bat` script needs its extension in the command.
+
+The command reads a manage key from `COGITATOR_KEY` or `COGITATOR_KEY_FILE`, the same variables `cogitator mcp` uses. Set `COGITATOR_URL` to use a gateway on another machine. No config file is needed on the machine where the command runs.
+
+When the gateway is on the same machine, the lease is tied to the command's process and ends even if the command is killed. Otherwise the command holds a 2-minute lease and renews it while the program runs.
+
+The time limit defaults to the longest the host allows. A lease cannot outlast that maximum, 4 hours by default, even if the program is still running. After the lease ends, local models may load into the same memory.
+
+If the owner wants the memory back, the command prints a warning and leaves the program running. Stop the program when convenient to release the lease.
 
 ## What gets unloaded
 
@@ -194,3 +243,9 @@ restore_delay_secs = 30
 ## The web console
 
 The machine's page has a "Memory leases" panel that lists each lease with its holder, reason, memory asked, engines unloaded, and time left. The "End lease" button ends a lease from there. The panel also lists the engines waiting to load again, and it appears only when there is something to show. The memory ledger shows the leased amount.
+
+## The Windows tray icon
+
+The tray menu lists who holds each lease and how long is left, with an item to end it. For ten minutes after a lease, the menu also says which models have loaded again.
+
+The dot on the icon turns amber when a holder is asked to give memory back. Lease information appears in the menu and the tooltip, and no pop-up notification is sent.

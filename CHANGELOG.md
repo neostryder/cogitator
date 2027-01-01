@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- AI agents can request, list, renew, and release memory leases through the MCP server, so local models make room for GPU work and load again afterward.
+- `cogitator lease -- <program>` runs a program with borrowed memory and releases the lease when the program exits. The program needs no code changes.
+- The Windows tray menu shows who holds a memory lease and how long is left, and can end it. It also lists the models that loaded again after a lease.
+- A refused lease request names other machines in the fleet with enough room. The ledger view now lists leases, engines waiting to load again, and `lendable_mb`, the video memory a new lease could be given.
 - Another program can borrow video and system memory with a memory lease (`POST /api/v1/lease`), then renew, shrink, or release it. The engines unloaded for a lease load again after it ends. See `docs/leases.md`.
 - Refusals and gate status now name the programs holding memory on Linux with an NVIDIA card and on macOS, as they do on Windows. On a Mac, leases and engines, including CPU-only ones, now draw on a single memory pool that is counted once.
 - The web console shows a "Memory leases" panel on the machine's page, with a button to end a lease and a list of engines waiting to load again.

@@ -1369,10 +1369,34 @@ async fn stream(State(state): State<AppState>) -> Response {
 /// what is holding it.
 async fn lease_request(State(state): State<AppState>, body: Result<Json<LeaseRequest>, axum::extract::rejection::JsonRejection>) -> Response {
     let Ok(Json(request)) = body else { return error(StatusCode::BAD_REQUEST, "bad_request", "send a JSON body with a holder and vram_mb or ram_mb") };
+    let (vram_mb, ram_mb) = (request.vram_mb, request.ram_mb);
     match state.manager.request_lease(request).await {
         Ok(lease) => Json(lease).into_response(),
-        Err(e) => lease_error(e),
+        Err(e) => {
+            let elsewhere = if matches!(e, LeaseError::Refused { .. }) { machines_with_room(&state.fleet.peer_view(), vram_mb, ram_mb) } else { Vec::new() };
+            lease_error(e, elsewhere)
+        }
     }
+}
+
+/// The other machines that could lend this much video memory now, most room first. Empty when the request is for
+/// system memory only.
+fn machines_with_room(peers: &[serde_json::Value], vram_mb: u64, ram_mb: u64) -> Vec<serde_json::Value> {
+    if vram_mb == 0 {
+        return Vec::new();
+    }
+    let mut found: Vec<(u64, serde_json::Value)> = peers
+        .iter()
+        .filter(|peer| peer["up"] == true)
+        .filter_map(|peer| {
+            let ledger = &peer["ledger"];
+            let free = ledger["lendable_mb"].as_u64()?;
+            let need = if ledger["platform"]["unified"] == true { vram_mb.saturating_add(ram_mb) } else { vram_mb };
+            (free >= need).then(|| (free, json!({"name": peer["name"], "url": peer["url"], "lendable_mb": free})))
+        })
+        .collect();
+    found.sort_by_key(|(free, _)| std::cmp::Reverse(*free));
+    found.into_iter().map(|(_, peer)| peer).collect()
 }
 
 async fn lease_status(State(state): State<AppState>) -> Response {
@@ -1382,23 +1406,26 @@ async fn lease_status(State(state): State<AppState>) -> Response {
 async fn lease_renew(State(state): State<AppState>, Path(id): Path<String>, body: Option<Json<Renewal>>) -> Response {
     match state.manager.renew_lease(&id, &body.map(|Json(renewal)| renewal).unwrap_or_default()) {
         Ok(lease) => Json(lease).into_response(),
-        Err(e) => lease_error(e),
+        Err(e) => lease_error(e, Vec::new()),
     }
 }
 
 async fn lease_release(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.manager.release_lease(&id) {
         Ok(lease) => Json(lease).into_response(),
-        Err(e) => lease_error(e),
+        Err(e) => lease_error(e, Vec::new()),
     }
 }
 
-fn lease_error(e: LeaseError) -> Response {
+fn lease_error(e: LeaseError, elsewhere: Vec<serde_json::Value>) -> Response {
     match e {
         LeaseError::Invalid(why) => error(StatusCode::BAD_REQUEST, "bad_request", &why),
         LeaseError::NotFound => error(StatusCode::NOT_FOUND, "lease_not_found", "no such lease"),
         LeaseError::Refused { reason, holders } => {
-            let body = json!({"error": {"message": reason, "type": "cogitator_error", "code": "lease_refused", "holders": holders}});
+            let mut body = json!({"error": {"message": reason, "type": "cogitator_error", "code": "lease_refused", "holders": holders}});
+            if !elsewhere.is_empty() {
+                body["error"]["elsewhere"] = json!(elsewhere);
+            }
             let mut resp = (StatusCode::CONFLICT, Json(body)).into_response();
             resp.headers_mut().insert("x-cogitator-error", HeaderValue::from_static("lease_refused"));
             resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
@@ -2072,4 +2099,22 @@ async fn proxy_chain(
         return preempted(secs);
     }
     error(StatusCode::SERVICE_UNAVAILABLE, "chain_exhausted", &format!("no machine in the chain could serve {asked} ({})", note.tried.join("; ")))
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::machines_with_room;
+    use serde_json::json;
+
+    #[test]
+    fn only_machines_with_enough_room_are_named() {
+        let peer = |name: &str, up: bool, lendable: Option<u64>, unified: bool| {
+            json!({"name": name, "url": format!("http://{name}.example:8470"), "up": up, "ledger": {"lendable_mb": lendable, "platform": {"unified": unified}}})
+        };
+        let peers = [peer("small", true, Some(6000), false), peer("large", true, Some(20000), false), peer("down", false, Some(20000), false), peer("older", true, None, false), peer("shared", true, Some(9000), true)];
+        let names = |vram, ram| machines_with_room(&peers, vram, ram).iter().map(|m| m["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(8000, 0), ["large", "shared"]);
+        assert_eq!(names(8000, 4000), ["large"]);
+        assert!(names(0, 4000).is_empty());
+    }
 }

@@ -43,11 +43,38 @@ enum Cmd {
     /// Review and decide install requests from agents (needs a manage key in COGITATOR_KEY or COGITATOR_KEY_FILE).
     #[command(subcommand)]
     Installs(InstallsCmd),
+    /// Run a program with memory borrowed from local models, and give it back when the program exits
+    Lease(LeaseArgs),
     /// Serve the MCP tools over stdio using COGITATOR_KEY or COGITATOR_KEY_FILE.
     Mcp,
     /// Compare models on the same inputs: run a suite on a model, then read the comparison.
     #[command(subcommand)]
     Bench(BenchCmd),
+}
+
+#[derive(clap::Args)]
+struct LeaseArgs {
+    /// Video memory the program needs, in MB
+    #[arg(long, default_value_t = 0)]
+    vram_mb: u64,
+    /// System memory that must be available, in MB
+    #[arg(long, default_value_t = 0)]
+    ram_mb: u64,
+    /// Name shown for the lease [default: the program's file name]
+    #[arg(long)]
+    holder: Option<String>,
+    /// What the memory is for, up to 200 characters
+    #[arg(long)]
+    reason: Option<String>,
+    /// Time limit for the lease, in seconds [default: as long as the host allows]
+    #[arg(long)]
+    ttl_secs: Option<u64>,
+    /// Seconds to keep trying for the memory before giving up
+    #[arg(long, default_value_t = 0)]
+    wait_secs: u64,
+    /// The program to run and its arguments, after --
+    #[arg(last = true, required = true)]
+    command: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -416,13 +443,32 @@ async fn main() -> Result<()> {
     if let Cmd::Service(ServiceCmd::Install { user }) = &cli.command {
         return run_service_install(&cli.config, user.as_deref());
     }
+    // A missing config file is fine here, because a lease needs only the gateway's address.
+    if let Cmd::Lease(args) = &cli.command {
+        let listen = if cli.config.exists() {
+            Config::load(&cli.config).with_context(|| format!("loading {}", cli.config.display()))?.listen
+        } else {
+            "127.0.0.1:8470".to_string()
+        };
+        let gw = cogitator::client::Gateway::from_env(&listen)?;
+        let plan = cogitator::lease_run::Plan {
+            holder: args.holder.clone(),
+            reason: args.reason.clone().unwrap_or_default(),
+            vram_mb: args.vram_mb,
+            ram_mb: args.ram_mb,
+            ttl_secs: args.ttl_secs,
+            wait_secs: args.wait_secs,
+            command: args.command.clone(),
+        };
+        std::process::exit(cogitator::lease_run::run(&gw, plan).await?);
+    }
     let cfg = Config::load(&cli.config).with_context(|| format!("loading {}", cli.config.display()))?;
     init_logging(&cfg, matches!(cli.command, Cmd::Serve));
     let keys_path = cfg.data_dir.join("keys.json");
     let is_role = |name: &str| cfg.roles.iter().any(|role| role.name == name);
 
     match cli.command {
-        Cmd::Init(_) | Cmd::Service(_) => unreachable!("handled before the config loads"),
+        Cmd::Init(_) | Cmd::Service(_) | Cmd::Lease(_) => unreachable!("handled before the config loads"),
         Cmd::Backups(BackupsCmd::Suggest { write, max }) => {
             cogitator::suggest::run(&cli.config, &cfg, write, usize::from(max)).await?;
         }

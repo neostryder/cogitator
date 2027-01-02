@@ -132,7 +132,7 @@ pub fn unzip(archive: &Path, into: &Path) -> Result<usize, FetchError> {
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| FetchError::Archive(e.to_string()))?;
         let Some(rel) = entry.enclosed_name() else {
-            return Err(FetchError::UnsafePath(entry.name().to_string()));
+            return Err(FetchError::UnsafePath(String::from_utf8_lossy(entry.name_raw()).into_owned()));
         };
         let target = into.join(rel);
         if entry.is_dir() {
@@ -182,7 +182,7 @@ pub fn unzip_only(archive: &Path, into: &Path, names: &[String]) -> Result<usize
             continue;
         }
         let Some(rel) = entry.enclosed_name() else {
-            return Err(FetchError::UnsafePath(entry.name().to_string()));
+            return Err(FetchError::UnsafePath(String::from_utf8_lossy(entry.name_raw()).into_owned()));
         };
         let Some(file_name) = rel.file_name().map(|n| n.to_string_lossy().to_string()) else {
             continue;

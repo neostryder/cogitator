@@ -706,6 +706,10 @@ pub struct RoleConfig {
     /// Catalog metadata without a weights hash is comparable only with explicit trust.
     #[serde(default)]
     pub trust_unhashed: bool,
+    /// Request fields filled in when a request names this role and leaves them out. A field the caller sends is kept,
+    /// and these are applied before the engine's own `body_defaults`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub body_defaults: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 fn default_spread_timeout() -> u64 {

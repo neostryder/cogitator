@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Updated the libraries used for icon rendering, zip archives, and the audio8, paradee, and unlimited-ocr-2 engines. PyTorch stays at its current version to keep GPU support on Windows.
 - Roles accept `body_defaults`, request fields filled in when the caller leaves them out. `cogitator init` uses this to turn thinking off for the `describe` role.
 - A role no longer passes on an empty chat answer. The next model in the chain is tried, and if none returns text the request fails with 502 `empty_reply`. Before this, a thinking model could return HTTP 200 with no text.
 - Long embedding arrays split across machines are now handed out in batches of 32, so one slow machine no longer holds back the whole request.

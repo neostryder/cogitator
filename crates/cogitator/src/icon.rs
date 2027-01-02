@@ -131,7 +131,7 @@ pub fn png(look: &Look, size: u32) -> Option<Vec<u8>> {
 }
 
 fn render(look: &Look, size: u32) -> Option<resvg::tiny_skia::Pixmap> {
-    let tree = resvg::usvg::Tree::from_str(&svg(look), &resvg::usvg::Options::default()).ok()?;
+    let tree = resvg::usvg::Tree::from_str(&svg(look), &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default()).ok()?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
     let scale = size as f32 / 64.0;
     resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());

@@ -228,10 +228,35 @@ fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
     (size.0 > 0 && size.1 > 0).then_some(size)
 }
 
+fn comfy_models(params: &CreateParams) -> &'static [recipes::ModelRef] {
+    if params.model.as_deref() == Some(recipes::WAN_VACE) { &recipes::WAN_MODELS } else { &CREATE_MODELS }
+}
+
 fn task_params(request: &Value) -> Result<(&str, CreateParams, Vec<String>), String> {
     let task = request["task"].as_str().unwrap_or("create");
+    if task == "video_to_video" {
+        if request.get("model").is_some_and(|model| !model.is_null() && model.as_str() != Some(recipes::WAN_VACE)) {
+            return Err("video_to_video requires the wan-vace-1.3b model".into());
+        }
+        let encoded = request["video"].as_str().ok_or("video must be a base64 MP4")?;
+        if encoded.len() > MAX_INPUT_BYTES.div_ceil(3) * 4 {
+            return Err("video is too large".into());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|_| "video must be a base64 MP4")?;
+        if bytes.len() > MAX_INPUT_BYTES || bytes.get(4..8) != Some(b"ftyp") {
+            return Err("video must be a base64 MP4".into());
+        }
+        let mut req = request.clone();
+        req["model"] = json!(recipes::WAN_VACE);
+        req["width"] = json!(832);
+        req["height"] = json!(480);
+        req["frames"] = json!(25);
+        req["fps"] = json!(24);
+        req["steps"] = json!(20);
+        return Ok((task, CreateParams::from_request(&req)?, vec![encoded.to_owned()]));
+    }
     if !matches!(task, "create" | "edit") {
-        return Err(format!("unknown task {task:?}; this build offers: create, edit"));
+        return Err(format!("unknown task {task:?}; this build offers: create, edit, video_to_video"));
     }
     let mut images = Vec::new();
     let mut size = (1024, 1024);
@@ -263,6 +288,21 @@ fn task_params(request: &Value) -> Result<(&str, CreateParams, Vec<String>), Str
         }
     }
     Ok((task, params, images))
+}
+
+#[cfg(test)]
+#[test]
+fn wan_request_uses_a_bounded_motion_recipe() {
+    let request = json!({"task":"video_to_video","prompt":"test","video":"AAAAGGZ0eXBpc29t","width":2048,"frames":241});
+    let (task, params, inputs) = task_params(&request).unwrap();
+    assert_eq!(task, "video_to_video");
+    assert_eq!(params.model.as_deref(), Some(recipes::WAN_VACE));
+    assert_eq!((params.width, params.height, params.frames), (832, 480, Some(25)));
+    assert_eq!(inputs, ["AAAAGGZ0eXBpc29t"]);
+    let graph = recipes::wan_graph(&params, "input.mp4", "probe");
+    assert_eq!(graph["vace"]["inputs"]["control_video"], json!(["edges", 0]));
+    assert_eq!(graph["load"]["inputs"]["file"], "input.mp4");
+    assert!(task_params(&json!({"task":"video_to_video","prompt":"test","video":"aGk="})).is_err());
 }
 
 /// Fills what a job left open from the model's own settings: its steps, and for a video model the size, frame count and rate.
@@ -330,7 +370,11 @@ impl MediaQueue {
             inner: Arc::new(Inner {
                 dir: root.join("jobs"),
                 comfy_output: root.join("comfyui").join("output"),
-                model_dirs: media.as_ref().map(MediaConfig::model_search_dirs).unwrap_or_default(),
+                model_dirs: media.as_ref().map(|media| {
+                    let mut dirs = media.model_search_dirs();
+                    dirs.push(media.comfyui_dir.join("models"));
+                    dirs
+                }).unwrap_or_default(),
                 keep: Duration::from_secs(keep_secs),
                 media,
                 sd,
@@ -367,6 +411,18 @@ impl MediaQueue {
 
     fn submit_job(&self, caller: &str, class: Class, request: &Value, on_served: Option<Arc<dyn Fn() + Send + Sync>>) -> Result<JobView, SubmitError> {
         let (task, mut params, images) = task_params(request).map_err(SubmitError::Invalid)?;
+        if task == "video_to_video" {
+            if on_served.is_some() {
+                return Err(SubmitError::Invalid("video is unavailable through a share".into()));
+            }
+            for model in recipes::WAN_MODELS {
+                if find_model(&self.inner.model_dirs, model.file).is_none() {
+                    return Err(SubmitError::Invalid(format!("missing model file {}", model.file)));
+                }
+            }
+        } else if params.model.as_deref() == Some(recipes::WAN_VACE) {
+            return Err(SubmitError::Invalid("this model needs the video_to_video task".into()));
+        }
         let backend = if task == "edit" {
             let model = params.model.as_deref().and_then(|name| self.inner.sd.as_ref()?.model(name))
                 .ok_or_else(|| SubmitError::Invalid("edit jobs need an image-edit model; pick one with \"model\"".into()))?;
@@ -754,7 +810,7 @@ impl Inner {
                     j.error = None;
                 });
                 if !shared {
-                    self.hash_models_in_background(id, self.model_paths(&backend));
+                    self.hash_models_in_background(id, self.model_paths(&backend, &params));
                 }
             }
             Err(ComfyError::Cancelled) => self.update(id, |j| j.state = JobState::Cancelled),
@@ -866,6 +922,10 @@ impl Inner {
         let sd = self.sd.as_ref();
         match model {
             Some(name) => {
+                if name == recipes::WAN_VACE {
+                    return self.media.as_ref().map(|_| Backend::Comfy)
+                        .ok_or_else(|| "this host has no ComfyUI engine".into());
+                }
                 if let Some(found) = sd.and_then(|s| s.model(name)) {
                     return Ok(Backend::Sd(found.clone()));
                 }
@@ -892,9 +952,9 @@ impl Inner {
     }
 
     /// The model files a backend loads, in the order its provenance lists them; `None` where a file was not found.
-    fn model_paths(&self, backend: &Backend) -> Vec<Option<PathBuf>> {
+    fn model_paths(&self, backend: &Backend, params: &CreateParams) -> Vec<Option<PathBuf>> {
         match backend {
-            Backend::Comfy => CREATE_MODELS.iter().map(|m| find_model(&self.model_dirs, m.file)).collect(),
+            Backend::Comfy => comfy_models(params).iter().map(|m| find_model(&self.model_dirs, m.file)).collect(),
             Backend::Sd(model) => sd_model_files(model).into_iter().map(|(_, path)| Some(path)).collect(),
         }
     }
@@ -952,12 +1012,32 @@ impl Inner {
     }
 
     async fn generate_comfy(&self, client: &ComfyClient, id: &str, params: &CreateParams, stop: impl Fn() -> bool, shared: bool) -> Result<(Vec<StoredFile>, Option<Value>), ComfyError> {
-        let mut graph = recipes::create_graph(params, &format!("cogitator/{id}"));
+        let output = format!("cogitator/{id}");
+        let input = if params.model.as_deref() == Some(recipes::WAN_VACE) {
+            let encoded = self.jobs.lock().unwrap().get(id).and_then(|job| job.images.first()).cloned()
+                .ok_or_else(|| ComfyError::Failed("the job is missing its reference video".into()))?;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)
+                .map_err(|_| ComfyError::Failed("the reference video is invalid".into()))?;
+            let filename = format!("{id}.mp4");
+            let path = self.comfy_output.with_file_name("input").join(&filename);
+            std::fs::write(&path, bytes).map_err(|e| ComfyError::Failed(format!("cannot stage the reference video: {e}")))?;
+            Some((path, filename))
+        } else { None };
+        let mut graph = match &input {
+            Some((_, filename)) => recipes::wan_graph(params, filename, &output),
+            None => recipes::create_graph(params, &output),
+        };
         if shared {
             graph["save"] = json!({"class_type": "PreviewImage", "inputs": {"images": ["dec", 0]}});
         }
-        let prompt_id = client.submit(&graph).await?;
-        let outputs = client.wait(&prompt_id, JOB_DEADLINE, stop).await?;
+        let outputs = async {
+            let prompt_id = client.submit(&graph).await?;
+            client.wait(&prompt_id, JOB_DEADLINE, stop).await
+        }.await;
+        if let Some((path, _)) = input {
+            let _ = std::fs::remove_file(path);
+        }
+        let outputs = outputs?;
         if outputs.is_empty() {
             return Err(ComfyError::Failed("the job finished without saving anything".into()));
         }
@@ -1000,7 +1080,7 @@ impl Inner {
     }
 
     fn provenance(&self, params: &CreateParams, engine_version: Option<String>) -> Value {
-        let models: Vec<Value> = CREATE_MODELS
+        let models: Vec<Value> = comfy_models(params)
             .iter()
             .map(|m| {
                 let found = find_model(&self.model_dirs, m.file);
@@ -1010,8 +1090,8 @@ impl Inner {
             })
             .collect();
         json!({
-            "recipe": CREATE_RECIPE,
-            "recipe_version": CREATE_VERSION,
+            "recipe": if params.model.as_deref() == Some(recipes::WAN_VACE) { recipes::WAN_VACE } else { CREATE_RECIPE },
+            "recipe_version": if params.model.as_deref() == Some(recipes::WAN_VACE) { 1 } else { CREATE_VERSION },
             "engine": {"name": "comfyui", "version": engine_version},
             "models": models,
             "loras": [],

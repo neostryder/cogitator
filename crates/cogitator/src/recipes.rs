@@ -9,6 +9,33 @@ pub const CREATE_RECIPE: &str = "flux2-klein-create";
 /// Bumped when the graph changes, so provenance says which version of the recipe made an image.
 pub const CREATE_VERSION: u32 = 1;
 
+pub const WAN_VACE: &str = "wan-vace-1.3b";
+pub const WAN_MODELS: [ModelRef; 3] = [
+    ModelRef { role: "diffusion_models", file: "wan2.1_vace_1.3B_fp16.safetensors" },
+    ModelRef { role: "text_encoders", file: "umt5_xxl_fp8_e4m3fn_scaled.safetensors" },
+    ModelRef { role: "vae", file: "wan_2.1_vae.safetensors" },
+];
+
+pub fn wan_graph(p: &CreateParams, input: &str, output: &str) -> Value {
+    json!({
+        "unet": {"class_type":"UNETLoader","inputs":{"unet_name":WAN_MODELS[0].file,"weight_dtype":"default"}},
+        "clip": {"class_type":"CLIPLoader","inputs":{"clip_name":WAN_MODELS[1].file,"type":"wan","device":"default"}},
+        "vae": {"class_type":"VAELoader","inputs":{"vae_name":WAN_MODELS[2].file}},
+        "load": {"class_type":"LoadVideo","inputs":{"file":input}},
+        "frames": {"class_type":"GetVideoComponents","inputs":{"video":["load",0]}},
+        "edges": {"class_type":"Canny","inputs":{"image":["frames",0],"low_threshold":0.4,"high_threshold":0.8}},
+        "pos": {"class_type":"CLIPTextEncode","inputs":{"clip":["clip",0],"text":p.prompt}},
+        "neg": {"class_type":"CLIPTextEncode","inputs":{"clip":["clip",0],"text":"Flicker, floating subjects, distortion, text, watermarks."}},
+        "vace": {"class_type":"WanVaceToVideo","inputs":{"positive":["pos",0],"negative":["neg",0],"vae":["vae",0],"control_video":["edges",0],"width":p.width,"height":p.height,"length":p.frames.unwrap_or(25),"batch_size":1,"strength":1.0}},
+        "shift": {"class_type":"ModelSamplingSD3","inputs":{"model":["unet",0],"shift":8}},
+        "sample": {"class_type":"KSampler","inputs":{"model":["shift",0],"positive":["vace",0],"negative":["vace",1],"latent_image":["vace",2],"seed":p.seed,"steps":p.steps,"cfg":5.0,"sampler_name":"uni_pc","scheduler":"simple","denoise":1.0}},
+        "trim": {"class_type":"TrimVideoLatent","inputs":{"samples":["sample",0],"trim_amount":["vace",3]}},
+        "decode": {"class_type":"VAEDecode","inputs":{"samples":["trim",0],"vae":["vae",0]}},
+        "video": {"class_type":"CreateVideo","inputs":{"images":["decode",0],"fps":p.fps.unwrap_or(24)}},
+        "save": {"class_type":"SaveVideo","inputs":{"video":["video",0],"filename_prefix":output,"format":"mp4","format.codec":"h264","format.codec.encoding":"auto"}}
+    })
+}
+
 /// A model file a recipe loads, by the folder role ComfyUI keeps it under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelRef {

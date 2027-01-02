@@ -1751,6 +1751,13 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
         note.stream = v["stream"].as_bool().unwrap_or(false);
         note.structured = v.get("response_format").is_some_and(|x| !x.is_null());
     }
+    let bytes = if upload {
+        bytes
+    } else {
+        fleet::with_defaults(parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), &bytes, &state.manager.role_defaults(&model))
+    };
+    // An answer from a role is read in full before it is passed on, so an empty one can go to the next member.
+    let check_empty = !note.stream && parts.uri.path() == "/v1/chat/completions" && state.manager.is_role(&model);
 
     let exact = shared.is_some_and(|model| model.0.kind == GrantKind::Model && state.manager.is_role(&model.0.id));
     let chain = if let Some(shared) = shared {
@@ -1771,7 +1778,7 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
         return embedding_spread::run(state, class, &parts, bytes, &model, chain, note).await;
     }
     if exact || remote || state.fleet.refuses_degrade(&model) || state.manager.is_spread(&model) {
-        return proxy_chain(state, class, &parts, bytes, &model, chain, note).await;
+        return proxy_chain(state, class, &parts, bytes, &model, chain, check_empty, note).await;
     }
 
     let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
@@ -1786,10 +1793,12 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
         return error(StatusCode::SERVICE_UNAVAILABLE, "unsupported_request", &format!("no model in the chain for {model} can serve this request ({})", note.tried.join("; ")));
     }
     let mut cut = None;
+    let mut emptied = false;
     let loaded = state.manager.loaded_ids();
     let (lease, served_by, resp) = loop {
         let (lease, served_by) = match state.manager.ensure_candidates_except(&chain, class, &failed).await {
             Ok(l) => l,
+            Err(_) if emptied => return empty_reply(&model, note),
             Err(LoadError::NotFound) if !failed.is_empty() => {
                 if let Some(secs) = cut {
                     return preempted(secs);
@@ -1817,6 +1826,37 @@ async fn proxy_run(state: &AppState, class: Class, caller: &str, req: Request, n
                 note.detail = Some(said);
                 drop(lease);
                 failed.push(served_by);
+            }
+            Ok(resp) if check_empty && resp.status().is_success() => {
+                let position = chain.iter().position(|m| *m == served_by).map_or(1, |i| i + 1);
+                let served = Served { host: state.fleet.name().to_string(), model: served_by.clone(), position, of: chain.len().max(1), degraded: position > 1 };
+                let head = relay_head(&resp, served);
+                let read = tokio::select! {
+                    biased;
+                    _ = lease.preempted() => None,
+                    bytes = resp.bytes() => bytes.ok(),
+                };
+                match read {
+                    Some(text) if !is_empty_reply(&text) => {
+                        note.woke = !loaded.contains(&served_by);
+                        return head.body(Body::from(text)).unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "engine_error", "bad engine response"));
+                    }
+                    Some(_) => {
+                        emptied = true;
+                        note.tried.push(format!("{}/{served_by}: answered with no text", state.fleet.name()));
+                    }
+                    None => {
+                        if lease.is_preempted() {
+                            cut = Some(lease.retry_after());
+                        }
+                        note.tried.push(format!("{}/{served_by}: the answer was cut off", state.fleet.name()));
+                    }
+                }
+                drop(lease);
+                failed.push(served_by);
+                if failed.len() >= chain.len() {
+                    return if emptied { empty_reply(&model, note) } else { cut.map_or_else(|| error(StatusCode::BAD_GATEWAY, "engine_error", "engine did not answer"), preempted) };
+                }
             }
             Ok(resp) => break (lease, served_by, resp),
             Err(e) => {
@@ -1862,6 +1902,27 @@ async fn send_local(
         _ = lease.preempted() => Err(LoadError::Preempted(lease.retry_after())),
         response = upstream.send() => response.map_err(|e| LoadError::StartFailed(e.to_string())),
     }
+}
+
+/// A successful chat answer with nothing in it: no text, no tool call, no refusal, no audio, and no log probabilities
+/// (a caller that asks for those reads the probabilities rather than the text).
+fn is_empty_reply(body: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else { return false };
+    let Some(choices) = v["choices"].as_array().filter(|c| !c.is_empty()) else { return false };
+    choices.iter().all(|choice| {
+        let message = &choice["message"];
+        message.is_object()
+            && choice["logprobs"].is_null()
+            && (message["content"].is_null() || message["content"].as_str().is_some_and(|s| s.trim().is_empty()))
+            && message["tool_calls"].as_array().is_none_or(Vec::is_empty)
+            && message["function_call"].is_null()
+            && message["refusal"].is_null()
+            && message["audio"].is_null()
+    })
+}
+
+fn empty_reply(asked: &str, note: &Note) -> Response {
+    error(StatusCode::BAD_GATEWAY, "empty_reply", &format!("no model tried for {asked} returned any text ({})", note.tried.join("; ")))
 }
 
 /// Which link of a chain answered, reported back in response headers.
@@ -1946,6 +2007,7 @@ async fn proxy_chain(
     bytes: axum::body::Bytes,
     asked: &str,
     mut chain: Vec<String>,
+    check_empty: bool,
     note: &mut Note,
 ) -> Response {
     let fleet = &state.fleet;
@@ -1963,6 +2025,7 @@ async fn proxy_chain(
         state.manager.order_by_load(&mut chain);
     }
     let mut cut = None;
+    let mut emptied = false;
     let loaded = state.manager.loaded_ids();
 
     for (i, member) in chain.iter().enumerate() {
@@ -2029,6 +2092,30 @@ async fn proxy_chain(
                         out = out.header("x-cogitator-chain-position", format!("{}/{}", s.position, s.of));
                         return out.body(Body::from(text)).unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "engine_error", "bad engine response"));
                     }
+                    Ok(resp) if check_empty && resp.status().is_success() => {
+                        let head = relay_head(&resp, served(fleet.name(), name));
+                        let read = tokio::select! {
+                            biased;
+                            _ = lease.preempted() => None,
+                            bytes = resp.bytes() => bytes.ok(),
+                        };
+                        match read {
+                            Some(text) if !is_empty_reply(&text) => {
+                                note.woke = !loaded.iter().any(|l| l == name);
+                                return head.body(Body::from(text)).unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "engine_error", "bad engine response"));
+                            }
+                            Some(_) => {
+                                emptied = true;
+                                note.tried.push(format!("{}/{name}: answered with no text", fleet.name()));
+                            }
+                            None => {
+                                if lease.is_preempted() {
+                                    cut = Some(lease.retry_after());
+                                }
+                                note.tried.push(format!("{}/{name}: the answer was cut off", fleet.name()));
+                            }
+                        }
+                    }
                     Ok(resp) => {
                         note.woke = !loaded.iter().any(|l| l == name);
                         return relay(resp, (Some(lease), local_hold), served(fleet.name(), name));
@@ -2068,6 +2155,26 @@ async fn proxy_chain(
                 let hold = state.manager.hold(member);
                 let gone = peer.watch_down();
                 match fleet.forward_stamped(peer, parts.method.clone(), path, content_type, body, class, &parts.headers).await {
+                    Ok(resp) if check_empty && resp.status().is_success() => {
+                        let model = resp.headers().get("x-cogitator-model").and_then(|v| v.to_str().ok()).unwrap_or(name).to_string();
+                        let head = relay_head(&resp, served(peer_name, &model));
+                        let mut gone = gone;
+                        let read = tokio::select! {
+                            biased;
+                            _ = gone.changed() => None,
+                            bytes = resp.bytes() => bytes.ok(),
+                        };
+                        match read {
+                            Some(text) if !is_empty_reply(&text) => {
+                                return head.body(Body::from(text)).unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "engine_error", "bad engine response"));
+                            }
+                            Some(_) => {
+                                emptied = true;
+                                note.tried.push(format!("{peer_name}/{name}: answered with no text"));
+                            }
+                            None => note.tried.push(format!("{peer_name}/{name}: the answer was cut off")),
+                        }
+                    }
                     Ok(resp) if !fleet::should_fail_over(resp.status().as_u16()) => {
                         let model = resp.headers().get("x-cogitator-model").and_then(|v| v.to_str().ok()).unwrap_or(name).to_string();
                         return relay_until(resp, hold, served(peer_name, &model), Some(gone));
@@ -2094,6 +2201,9 @@ async fn proxy_chain(
                 }
             }
         }
+    }
+    if emptied {
+        return empty_reply(asked, note);
     }
     if let Some(secs) = cut {
         return preempted(secs);

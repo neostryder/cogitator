@@ -7,12 +7,15 @@ use axum::response::{IntoResponse, Response};
 use cogitator_core::config::split_member;
 use cogitator_core::keys::Class;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const COOLDOWN: Duration = Duration::from_secs(30);
 const BULK_INPUTS: usize = 8;
+/// An array longer than this per member is handed out in batches of this size, each member taking the next one as it
+/// finishes, so a member slower than its estimate holds back one batch rather than a whole share.
+const BATCH_INPUTS: usize = 32;
 
 #[derive(Default)]
 struct Measurement {
@@ -355,6 +358,42 @@ fn vector_len(vector: &Value) -> Result<usize, String> {
     Ok(bytes.len() / 4)
 }
 
+/// What every chunk of one split request shares.
+struct Work<'a> {
+    state: &'a AppState,
+    class: Class,
+    parts: &'a axum::http::request::Parts,
+    request: &'a Value,
+    input: &'a [Value],
+    members: &'a [String],
+    expected: &'a Value,
+    timeout: Duration,
+    routing: &'a Routing<'a>,
+    skipped: &'a Mutex<HashSet<String>>,
+}
+
+type ChunkResult = Result<(usize, usize, String, Value, String, Vec<String>), (Failure, Vec<String>)>;
+
+impl Work<'_> {
+    /// Embeds `size` inputs from `offset` on `first`, retrying once on another member.
+    async fn chunk(&self, offset: usize, size: usize, first: String) -> ChunkResult {
+        let mut body = self.request.clone();
+        body["input"] = json!(&self.input[offset..offset + size]);
+        let chunk = Chunk { parts: self.parts, request: &body, count: size, expected: self.expected, timeout: self.timeout, routing: self.routing };
+        // A sibling chunk can mark a member failed while this chunk waits for an answer.
+        let alternatives = || available(self.state, self.members).into_iter().filter(|m| !self.skipped.lock().unwrap().contains(m)).collect();
+        retry_once(&first, alternatives, |member| {
+            let chunk = &chunk;
+            async move {
+                if !self.state.embeddings.healthy(&member) { return Err(Failure::Skip("embedding member is cooling down".into())) }
+                let result = attempt(self.state, self.class, chunk, &member).await;
+                if result.as_ref().is_err_and(|failure| !failure.fault() && failure.retry()) { self.skipped.lock().unwrap().insert(member); }
+                result
+            }
+        }).await.map(|(member, (value, model), tried)| (offset, size, member, value, model, tried))
+    }
+}
+
 async fn retry_once<T, A, F, Fut>(first: &str, mut alternatives: A, mut send: F) -> Result<(String, T, Vec<String>), (Failure, Vec<String>)>
 where A: FnMut() -> Vec<String>, F: FnMut(String) -> Fut, Fut: std::future::Future<Output = Result<T, Failure>> {
     match send(first.to_string()).await {
@@ -419,7 +458,7 @@ pub(super) async fn run(state: &AppState, class: Class, parts: &axum::http::requ
     if pending || healthy.is_empty() {
         let reason = if pending { "capabilities poll is pending or recently failed" } else { "no eligible healthy member has a comparable fingerprint" };
         state.embeddings.warn(asked, reason);
-        return proxy_chain(state, class, parts, bytes, asked, eligible_chain.to_vec(), note).await;
+        return proxy_chain(state, class, parts, bytes, asked, eligible_chain.to_vec(), false, note).await;
     }
     let input = request["input"].as_array();
     let split = input.is_some_and(|input| input.len() >= BULK_INPUTS && input.iter().all(Value::is_string)) && healthy.len() >= 2;
@@ -446,41 +485,48 @@ pub(super) async fn run(state: &AppState, class: Class, parts: &axum::http::requ
     let input = request.as_object_mut().unwrap().remove("input").unwrap();
     let input = input.as_array().unwrap();
     let count = input.len();
-    let seconds = {
-        let measurements = state.embeddings.measurements.lock().unwrap();
-        healthy.iter().map(|m| Spread::seconds_in(&measurements, m, true)).collect::<Vec<_>>()
-    };
-    let sizes = chunk_sizes(count, &seconds);
     let expected = expected.unwrap();
     let timeout = Duration::from_secs(state.manager.spread_timeout_secs(asked));
-    let mut offset = 0;
-    let work: Vec<_> = sizes.into_iter().enumerate().map(|(i, size)| {
-        let start = offset;
-        offset += size;
-        let mut body = request.clone();
-        body["input"] = json!(&input[start..offset]);
-        (start, size, body, healthy[i].clone())
-    }).collect();
     let skipped = Mutex::new(HashSet::new());
-    let results = futures_util::future::join_all(work.into_iter().map(|(offset, size, body, first)| {
-        let members = &members;
-        let expected = &expected;
-        let routing = &routing;
-        let skipped = &skipped;
-        async move {
-            let chunk = Chunk { parts, request: &body, count: size, expected, timeout, routing };
-            // A sibling chunk can mark a member failed while this chunk waits for an answer.
-            retry_once(&first, || available(state, members).into_iter().filter(|m| !skipped.lock().unwrap().contains(m)).collect(), |member| {
-                let chunk = &chunk;
-                async move {
-                    if !state.embeddings.healthy(&member) { return Err(Failure::Skip("embedding member is cooling down".into())) }
-                    let result = attempt(state, class, chunk, &member).await;
-                    if result.as_ref().is_err_and(|failure| !failure.fault() && failure.retry()) { skipped.lock().unwrap().insert(member); }
-                    result
+    let work = Work { state, class, parts, request: &request, input, members: &members, expected: &expected, timeout, routing: &routing, skipped: &skipped };
+    let results = if count > healthy.len() * BATCH_INPUTS {
+        let queue = Mutex::new((0..count).step_by(BATCH_INPUTS).collect::<VecDeque<_>>());
+        let workers = healthy.iter().map(|member| {
+            let (work, queue) = (&work, &queue);
+            async move {
+                let mut done = Vec::new();
+                while state.embeddings.healthy(member) && !work.skipped.lock().unwrap().contains(member) {
+                    let Some(offset) = queue.lock().unwrap().pop_front() else { break };
+                    let result = work.chunk(offset, BATCH_INPUTS.min(count - offset), member.clone()).await;
+                    let failed = result.is_err();
+                    done.push(result);
+                    if failed {
+                        queue.lock().unwrap().clear();
+                        break;
+                    }
                 }
-            }).await.map(|(member, (value, model), tried)| (offset, size, member, value, model, tried))
+                done
+            }
+        });
+        let mut results: Vec<_> = futures_util::future::join_all(workers).await.into_iter().flatten().collect();
+        // Every member stopped taking work before the batches ran out.
+        if !queue.lock().unwrap().is_empty() && results.iter().all(Result::is_ok) {
+            results.push(Err((Failure::Skip("no eligible embedding member".into()), Vec::new())));
         }
-    })).await;
+        results
+    } else {
+        let seconds = {
+            let measurements = state.embeddings.measurements.lock().unwrap();
+            healthy.iter().map(|m| Spread::seconds_in(&measurements, m, true)).collect::<Vec<_>>()
+        };
+        let mut offset = 0;
+        let shares = chunk_sizes(count, &seconds).into_iter().enumerate().map(|(i, size)| {
+            let start = offset;
+            offset += size;
+            work.chunk(start, size, healthy[i].clone())
+        }).collect::<Vec<_>>();
+        futures_util::future::join_all(shares).await
+    };
     note.woke |= *routing.woke.lock().unwrap();
     let mut chunks = Vec::new();
     let mut hosts = Vec::new();

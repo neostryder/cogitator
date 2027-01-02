@@ -107,6 +107,7 @@ pub struct Manager {
     spread: HashSet<String>,
     spread_timeouts: HashMap<String, u64>,
     trust_unhashed: HashSet<String>,
+    role_defaults: HashMap<String, std::collections::BTreeMap<String, serde_json::Value>>,
     elastic_status: Mutex<HashMap<String, ElasticStatus>>,
     /// Requests this host has in flight per chain member (`model` or `model@peer`), for spreading.
     member_load: Mutex<HashMap<String, u32>>,
@@ -322,6 +323,7 @@ impl Manager {
             spread: cfg.roles.iter().filter(|r| r.spread).map(|r| r.name.clone()).collect(),
             spread_timeouts: cfg.roles.iter().map(|r| (r.name.clone(), r.spread_timeout_secs)).collect(),
             trust_unhashed: cfg.roles.iter().filter(|r| r.trust_unhashed).map(|r| r.name.clone()).collect(),
+            role_defaults: cfg.roles.iter().map(|r| (r.name.clone(), r.body_defaults.clone())).collect(),
             elastic_status: Mutex::new(HashMap::new()),
             member_load: Mutex::new(HashMap::new()),
             gate,
@@ -464,6 +466,11 @@ impl Manager {
 
     pub fn is_role(&self, id: &str) -> bool {
         self.roles.contains_key(id)
+    }
+
+    /// The request fields a role fills in when the caller leaves them out.
+    pub fn role_defaults(&self, name: &str) -> std::collections::BTreeMap<String, serde_json::Value> {
+        self.role_defaults.get(name).cloned().unwrap_or_default()
     }
 
     pub(crate) fn model_candidates(&self, name: &str) -> Vec<String> {

@@ -67,7 +67,7 @@ async fn start(tag: &str, engines: Vec<EngineConfig>) -> Harness {
 }
 
 fn role(name: &str, chain: &[&str]) -> RoleConfig {
-    RoleConfig { name: name.into(), chain: chain.iter().map(|c| c.to_string()).collect(), degrade: Default::default(), spread: false, spread_timeout_secs: 120, trust_unhashed: false }
+    RoleConfig { name: name.into(), chain: chain.iter().map(|c| c.to_string()).collect(), degrade: Default::default(), spread: false, spread_timeout_secs: 120, trust_unhashed: false, body_defaults: Default::default() }
 }
 
 fn shared_model(id: &str, class: Class) -> ShareModel {
@@ -4665,4 +4665,80 @@ async fn share_status_reports_loading_busy_and_backup_without_host_details() {
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["x-cogitator-model"], "private-backup");
     h.finish().await;
+}
+
+/// A peer that answers chat requests with `content`, and keeps the bodies it was sent.
+async fn chat_peer(name: &str, content: &'static str) -> (cogitator_core::config::PeerConfig, std::sync::Arc<std::sync::Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
+    use axum::{Json, Router, routing::{get, post}};
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let router = Router::new()
+        .route("/v1/models", get(|| async { Json(json!({"data": [{"id": "seer"}]})) }))
+        .route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            seen.lock().unwrap().push(body);
+            async move { Json(json!({"choices": [{"index": 0, "finish_reason": "length", "message": {"role": "assistant", "content": content, "reasoning_content": "thinking"}}]})) }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (cogitator_core::config::PeerConfig { name: name.into(), url, urls: Vec::new(), key: None, key_file: None }, calls, server)
+}
+
+#[tokio::test]
+async fn an_empty_answer_goes_to_the_next_member_and_fails_when_every_member_is_empty() {
+    let (blank, blank_calls, blank_server) = chat_peer("blank", "  ").await;
+    let (full, full_calls, full_server) = chat_peer("full", "a red circle").await;
+    let mut describe = role("describe", &["seer@blank", "seer@full"]);
+    describe.body_defaults.insert("chat_template_kwargs".into(), json!({"enable_thinking": false}));
+    let only = role("mute", &["seer@blank"]);
+    let h = node("empty-reply", "front", vec![], vec![describe, only], vec![blank, full]).await;
+    for id in ["seer@blank", "seer@full"] { wait_for_peer_models(&h, id).await; }
+
+    let resp = h.chat("describe", json!({})).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-cogitator-host"], "full");
+    assert_eq!(resp.headers()["x-cogitator-chain-position"], "2/2");
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "a red circle");
+    // The role's default reaches every member, and a caller's own value is left alone.
+    assert_eq!(blank_calls.lock().unwrap()[0]["chat_template_kwargs"], json!({"enable_thinking": false}));
+    assert_eq!(full_calls.lock().unwrap()[0]["chat_template_kwargs"], json!({"enable_thinking": false}));
+    let resp = h.chat("describe", json!({"chat_template_kwargs": {"enable_thinking": true}})).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(full_calls.lock().unwrap()[1]["chat_template_kwargs"], json!({"enable_thinking": true}));
+
+    assert_error(h.chat("mute", json!({})).await, 502, "empty_reply").await;
+    // A streamed answer is passed through as it arrives, and a model asked for by name is not judged.
+    assert_eq!(h.chat("mute", json!({"stream": true})).await.status(), 200);
+    assert_eq!(h.chat("seer@blank", json!({})).await.status(), 200);
+
+    h.finish().await;
+    blank_server.abort();
+    full_server.abort();
+}
+
+#[tokio::test]
+async fn a_long_embedding_array_is_handed_out_in_batches_to_whichever_member_is_free() {
+    let slow = embedding_peer("a", "same", 300).await;
+    let fast = embedding_peer("b", "same", 1).await;
+    let pool = RoleConfig { spread: true, ..role("embed", &["vectors@a", "vectors@b"]) };
+    let h = node("embedding-batches", "front", vec![], vec![pool], vec![slow.config.clone(), fast.config.clone()]).await;
+    for id in ["vectors@a", "vectors@b"] { wait_for_peer_models(&h, id).await; }
+    let input: Vec<String> = (0..200).map(|i| i.to_string()).collect();
+    let response = h.client.post(format!("{}/v1/embeddings", h.base)).bearer_auth(&h.low).json(&json!({"model": "embed", "input": input})).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    let rows = body["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 200);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["index"], i);
+        assert_eq!(row["embedding"][0], i);
+    }
+    let sizes = |peer: &EmbeddingPeer| peer.calls.lock().unwrap().iter().map(|c| c["body"]["input"].as_array().unwrap().len()).collect::<Vec<_>>();
+    let (slow_sizes, fast_sizes) = (sizes(&slow), sizes(&fast));
+    assert!(fast_sizes.len() > slow_sizes.len(), "{slow_sizes:?} {fast_sizes:?}");
+    assert!(slow_sizes.iter().chain(&fast_sizes).all(|n| *n <= 32));
+    assert_eq!(slow_sizes.iter().chain(&fast_sizes).sum::<usize>(), 200);
+    h.finish().await;
+    for peer in [slow, fast] { peer.server.abort(); }
 }

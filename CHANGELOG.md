@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Roles accept `body_defaults`, request fields filled in when the caller leaves them out. `cogitator init` uses this to turn thinking off for the `describe` role.
+- A role no longer passes on an empty chat answer. The next model in the chain is tried, and if none returns text the request fails with 502 `empty_reply`. Before this, a thinking model could return HTTP 200 with no text.
+- Long embedding arrays split across machines are now handed out in batches of 32, so one slow machine no longer holds back the whole request.
 - AI agents can request, list, renew, and release memory leases through the MCP server, so local models make room for GPU work and load again afterward.
 - `cogitator lease -- <program>` runs a program with borrowed memory and releases the lease when the program exits. The program needs no code changes.
 - The Windows tray menu shows who holds a memory lease and how long is left, and can end it. It also lists the models that loaded again after a lease.

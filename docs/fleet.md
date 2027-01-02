@@ -45,6 +45,17 @@ spread = false
 
 The first member that can serve the request wins. A local member loads through the ledger, evicting if it has to, and a `model@peer` member is forwarded to the peer, which answers using its own name for the model. With `degrade = "ok"` a later member may answer, and the response carries `x-cogitator-degraded: true`. With `degrade = "refuse"` only the first model may answer, on any host that has it, and the request fails otherwise.
 
+A role entry can carry `body_defaults`, a set of request fields the gateway fills in when a request names that role and leaves them out. A field the caller sends is kept. Role defaults are applied before the engine's own `body_defaults`. `cogitator init` adds the default below to a role named `describe`, because a model left thinking can spend its whole token budget before writing any of the description.
+
+```toml
+[[roles]]
+name = "describe"
+chain = ["describe@studio", "gemma-4-e4b-it-qat"]
+body_defaults = { chat_template_kwargs = { enable_thinking = false } }
+```
+
+When a non-streamed `/v1/chat/completions` request names a role, a successful answer with no text, tool call, function call, refusal, or audio counts as a failure, and the gateway tries the next member in the chain. An answer that carries log probabilities is not judged. If no member returns text, the gateway answers 502 with error code `empty_reply`. Streamed answers and requests that name a model directly pass through unchanged.
+
 ### Embedding spread
 
 An embedding role can distribute requests across nodes:
@@ -64,7 +75,7 @@ The gateway rebuilds local capabilities for each request and reads peer capabili
 
 A member without a catalog weights hash is excluded by default. The role option `trust_unhashed = true` lets matching metadata with unknown hashes compare; its default is false. If no member is fingerprintable or no healthy member is eligible, the request falls back to the existing proxy chain and logs the reason once per role. The same fallback covers pending startup capabilities and the first five seconds after a failed capabilities fetch. A failed fetch keeps the peer's last good capabilities document.
 
-An input array of eight or more strings splits into contiguous chunks when at least two matching members are healthy. Each selected member gets at least one input. Split shares use inverse seconds per input rather than full-response latency, measured with the same moving average. Fractional remainders go in chain order on ties. The gateway copies a request template without its input and inserts only each chunk's slice. Chunks run concurrently, keep the caller's key class, and enter each node's normal admission and gate checks. Forwarding sends the caller's class explicitly, so a peer key can only lower the caller's class. Each attempt has a total timeout, including its response body, set by the role's `spread_timeout_secs` (default 120 seconds, valid range 1 through 3600). A request that another node forwarded uses local members only.
+An input array of eight or more strings is split when at least two matching members are healthy. With 32 or fewer inputs per healthy matching member, the array is cut into one contiguous chunk per selected member, and each of them gets at least one input. Chunks are sized by inverse seconds per input rather than full-response latency, measured with the same moving average, and fractional remainders go in chain order on ties. With more than 32 inputs per healthy matching member, the array is cut into batches of 32, and each member takes the next batch as soon as it finishes one. A member slower than expected then holds back one batch instead of a large share, and a member that fails or is skipped stops taking batches. For each chunk or batch, the gateway copies a request template without its input and inserts only that slice. These requests run concurrently across members, keep the caller's key class, and enter each node's normal admission and gate checks. Forwarding sends the caller's class explicitly, so a peer key can only lower it. Each attempt has a total timeout, including its response body, set by the role's `spread_timeout_secs` (default 120 seconds, valid range 1 through 3600). A request that another node forwarded uses local members only.
 
 Only connection errors, timeouts, non-elastic server errors, and malformed answers put a member in a 30-second cooldown. A success clears a failure only when its request started after that failure was recorded. A failed chunk retries once on another healthy matching member. Client errors, including 429, retain their upstream status, body, content type, and retry headers and do not retry or cool a member. An elastic engine's 503 can try another member without cooldown; peer capabilities identify elastic engines with `elastic = true`. A peer's 401 or 403 skips that member for this request and logs a configuration warning once per role without cooling the fleet. If retries exhaust an upstream error, the upstream status and body reach the client.
 

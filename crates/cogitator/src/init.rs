@@ -58,7 +58,12 @@ pub fn parse_role(text: &str) -> Result<RoleConfig, String> {
     if name.trim().is_empty() || chain.is_empty() {
         return Err(format!("role {text:?} needs a name and at least one model"));
     }
-    Ok(RoleConfig { name: name.trim().to_string(), chain, degrade, spread: false, spread_timeout_secs: 120, trust_unhashed: false })
+    // A description is a short answer: a model left thinking can spend the whole token budget before writing any of it.
+    let mut body_defaults = std::collections::BTreeMap::new();
+    if name.trim() == "describe" {
+        body_defaults.insert("chat_template_kwargs".to_string(), serde_json::json!({ "enable_thinking": false }));
+    }
+    Ok(RoleConfig { name: name.trim().to_string(), chain, degrade, spread: false, spread_timeout_secs: 120, trust_unhashed: false, body_defaults })
 }
 
 /// `name,url` or `name,url,key_file`.
@@ -303,6 +308,8 @@ mod tests {
         back.validate().unwrap();
         assert_eq!(back.peers[0].name, "alpha");
         assert_eq!(back.roles[1].degrade, Degrade::Refuse);
+        assert_eq!(back.roles[0].body_defaults["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(back.roles[1].body_defaults.is_empty());
         assert!(!text.contains("\\\\"), "paths use forward slashes: {text}");
     }
 
